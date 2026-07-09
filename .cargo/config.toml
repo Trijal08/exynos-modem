@@ -1,0 +1,6 @@
+# Default to the static-musl aarch64 target so `cargo build --release` yields
+# the binary the tegu initramfs ships. On a non-aarch64 host, install the target
+# (`rustup target add aarch64-unknown-linux-musl`) plus a suitable linker, or
+# pass --target explicitly.
+[build]
+target = "aarch64-unknown-linux-musl"

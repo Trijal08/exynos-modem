@@ -1,0 +1,19 @@
+[package]
+name = "exynos-modem"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace daemon for the Exynos s5300 modem's vendor channels"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+
+[[bin]]
+name = "exynos-modem"
+path = "src/main.rs"
+
+# Small, self-contained static binary for the minimal initramfs.
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
