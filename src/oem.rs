@@ -38,7 +38,7 @@ impl Oem {
             }
         };
         if self.verbose {
-            eprintln!("oem <= {:?}", req);
+            eprintln!("oem <= {}", describe(&req));
         }
 
         let replies = match &req.payload {
@@ -58,7 +58,7 @@ impl Oem {
             .into_iter()
             .map(|r| {
                 if self.verbose {
-                    eprintln!("oem => {:?}", r);
+                    eprintln!("oem => {}", describe(&r));
                 }
                 r.encode_to_vec()
             })
@@ -183,6 +183,49 @@ impl Oem {
         }
         Some(self.uecap_dir.join(filename))
     }
+}
+
+/// A concise one-line summary of a message for verbose logging -- never dumps
+/// the file bytes a response carries.
+fn describe(m: &ModemSvcMessage) -> String {
+    let kind = match ModemSvcMessageType::try_from(m.r#type) {
+        Ok(t) => format!("{:?}", t),
+        Err(_) => format!("type{}", m.r#type),
+    };
+    let payload = match &m.payload {
+        Some(Payload::UecapFileMessage(u)) => match &u.uecap_file_operation {
+            Some(uecap_file_message::UecapFileOperation::UecapFileReadRequest(r)) => {
+                format!("uecap read_request {} block {}", r.file_name, r.block_size)
+            }
+            Some(uecap_file_message::UecapFileOperation::UecapFileReadResponse(r)) => format!(
+                "uecap read_response offset {} len {} last {}",
+                r.offset,
+                r.data.len(),
+                r.last_block
+            ),
+            None => "uecap ?".into(),
+        },
+        Some(Payload::PropertyMessage(p)) => match &p.property {
+            Some(property_message::Property::ReadRequest(r)) => format!("prop read {}", r.property),
+            Some(property_message::Property::WriteRequest(w)) => {
+                format!("prop write {}={}", w.property, w.value)
+            }
+            Some(property_message::Property::ReadResponse(_)) => "prop read_response".into(),
+            Some(property_message::Property::WriteResponse(_)) => "prop write_response".into(),
+            None => "prop ?".into(),
+        },
+        Some(Payload::UserspacelogMessage(l)) => match &l.userspace_log {
+            Some(userspace_log_message::UserspaceLog::LogIndication(i)) => {
+                format!("log l{} {}", i.level, i.log)
+            }
+            None => "log ?".into(),
+        },
+        None => "no payload".into(),
+    };
+    format!(
+        "{} id {} token {:?}: {}",
+        kind, m.message_id, m.token, payload
+    )
 }
 
 fn uecap_chunk(
