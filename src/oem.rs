@@ -61,15 +61,18 @@ impl Oem {
             }
         };
 
-        replies
-            .into_iter()
-            .map(|r| {
-                if self.verbose {
-                    eprintln!("oem => {}", describe(&r));
-                }
-                r.encode_to_vec()
-            })
-            .collect()
+        // Log a concise reply summary, never one line per chunk: a uecap fetch
+        // is ~50 chunks, and blocking those eprintln!s onto the slow console
+        // before the writes even start delays the reply enough for the CP to
+        // park (the multi-chunk detail is in the handler's "served" line).
+        if self.verbose && !replies.is_empty() {
+            if replies.len() == 1 {
+                eprintln!("oem => {}", describe(&replies[0]));
+            } else {
+                eprintln!("oem => {} replies", replies.len());
+            }
+        }
+        replies.into_iter().map(|r| r.encode_to_vec()).collect()
     }
 
     fn handle_uecap(&self, req: &ModemSvcMessage, m: &UecapFileMessage) -> Vec<ModemSvcMessage> {
