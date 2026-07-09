@@ -49,7 +49,14 @@ impl Oem {
                 Vec::new()
             }
             None => {
-                eprintln!("oem: message_id {} with no handled payload", req.message_id);
+                // Some other GEMS message type (or one we don't decode) -- name
+                // it so an unexpected channel user is visible during bring-up.
+                eprintln!(
+                    "oem: unhandled {} (message_id {}, token {:?})",
+                    message_name(req.message_id),
+                    req.message_id,
+                    req.token
+                );
                 Vec::new()
             }
         };
@@ -220,12 +227,31 @@ fn describe(m: &ModemSvcMessage) -> String {
             }
             None => "log ?".into(),
         },
-        None => "no payload".into(),
+        // message_id == the payload's oneof field number, so it names the type
+        // even for messages we don't decode.
+        None => message_name(m.message_id).to_string(),
     };
     format!(
         "{} id {} token {:?}: {}",
         kind, m.message_id, m.token, payload
     )
+}
+
+/// Map a ModemSvcMessage message_id (== payload oneof field number) to its type
+/// name, for logging messages we don't decode.
+fn message_name(id: u32) -> &'static str {
+    match id {
+        5 => "modemstat_message",
+        6 => "extendedlog_message",
+        7 => "property_message",
+        8 => "userspacelog_message",
+        9 => "file_message",
+        10 => "modem_temperature_message",
+        11 => "modem_test_message",
+        12 => "uecap_file_message",
+        13 => "push_events_message",
+        _ => "unknown",
+    }
 }
 
 fn uecap_chunk(
