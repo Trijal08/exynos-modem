@@ -12,14 +12,21 @@ modem is ONLINE it streams UE-capability-config file requests on that channel;
 if nothing answers, the CP's internal LTE-RRC message queue overflows and the
 modem asserts (`PAL_QUEUE_FULL`) mid-traffic. The daemon:
 
-- **0x0c15** — serves the requested `*.binarypb` file from
-  `/vendor/firmware/uecapconfig`, chunked exactly as the CP asked (EOF is the
-  first short chunk).
-- **0x0715** — replies OK/empty to property queries.
-- **0x0815** — drains log indications (no reply).
+- **uecap file fetch** (message_id 12) — serves the requested `*.binarypb` from
+  `/vendor/firmware/uecapconfig`, chunked as the CP asked, with `last_block`
+  marking EOF.
+- **property** (message_id 7) — acks a property write / returns empty on read.
+- **log** (message_id 8) — drains log indications (no reply).
 
-The wire format (12-byte app header + nested protobuf) is documented inline in
-`src/proto.rs` / `src/oem.rs` and pinned by the tests.
+Each message is a `ModemSvcMessage` protobuf. The types are generated at build
+time by `prost`/`protox` (a pure-Rust `protoc`, so no system `protoc` is needed)
+from `proto/modem_svc.proto` — a trimmed subset of the descriptor-derived
+schema in `research/exynos-modem/*.proto`. Using the real schema means proto2
+`required` fields (e.g. the file response's `last_block`) are enforced by the
+type system. The tests pin the encoding byte-for-byte against frames captured
+from the stock `shared_modem_platform`.
+
+Pass `-v` for a verbose mode that logs each decoded request and reply.
 
 ## Scope / roadmap
 

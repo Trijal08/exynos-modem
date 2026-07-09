@@ -1,55 +1,82 @@
 //! The oem_ipc1 ("GEMS") protocol handler.
 //!
-//! Post-ONLINE the CP streams three request types on this channel.  The one
-//! that matters is the UE-capability-config file fetch (0x0c15): unanswered,
-//! the CP's internal LTE-RRC message queue overflows and the modem asserts
-//! (PAL_QUEUE_FULL) mid-traffic.  We also answer property queries (0x0715) with
-//! an empty/OK reply and drop log indications (0x0815).
+//! Every message on the channel is one `ModemSvcMessage` (proto/modem_svc.proto).
+//! `message_id` selects the payload: 12 = uecap file fetch, 7 = property, 8 =
+//! log.  The uecap fetch is the one that matters: unanswered, the CP's internal
+//! LTE-RRC message queue overflows and the modem asserts (PAL_QUEUE_FULL).
 
 use std::fs;
 use std::path::PathBuf;
 
-use crate::proto::*;
+use prost::Message;
+
+use crate::pb::modem_svc_message::Payload;
+use crate::pb::{
+    property_message, uecap_file_message, userspace_log_message, FileDirectory, ModemSvcMessage,
+    ModemSvcMessageType, ModemSvcResult, PropertyMessage, PropertyReadResponse,
+    PropertyWriteResponse, UecapFileMessage, UecapFileMessageResult, UecapFileReadResponse,
+    UserspaceLogMessage,
+};
 
 pub struct Oem {
     uecap_dir: PathBuf,
-}
-
-struct FetchReq {
-    chunk_size: usize,
-    filename: String,
+    verbose: bool,
 }
 
 impl Oem {
-    pub fn new(uecap_dir: PathBuf) -> Oem {
-        Oem { uecap_dir }
+    pub fn new(uecap_dir: PathBuf, verbose: bool) -> Oem {
+        Oem { uecap_dir, verbose }
     }
 
-    /// Handle one request; return the reply messages to write back (0 or more).
-    pub fn handle(&self, hdr: &AppHeader, payload: &[u8]) -> Vec<Vec<u8>> {
-        match hdr.cmd {
-            CMD_GETPROP => vec![getprop_reply(hdr)],
-            CMD_FILEFETCH => self.handle_fetch(hdr, payload),
-            CMD_LOG => {
-                if let Some(s) = log_text(payload) {
-                    eprintln!("oem: [log] {}", s);
-                }
-                Vec::new()
+    /// Decode one frame, dispatch, and return the encoded reply frames (0+).
+    pub fn handle(&self, frame: &[u8]) -> Vec<Vec<u8>> {
+        let req = match ModemSvcMessage::decode(frame) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!("oem: decode failed ({} bytes): {}", frame.len(), e);
+                return Vec::new();
             }
-            other => {
-                eprintln!("oem: unhandled cmd {:#06x} type {}", other, hdr.typ);
-                Vec::new()
-            }
+        };
+        if self.verbose {
+            eprintln!("oem <= {:?}", req);
         }
+
+        let replies = match &req.payload {
+            Some(Payload::UecapFileMessage(m)) => self.handle_uecap(&req, m),
+            Some(Payload::PropertyMessage(m)) => self.handle_property(&req, m),
+            Some(Payload::UserspacelogMessage(m)) => {
+                self.handle_log(m);
+                Vec::new()
+            }
+            None => {
+                eprintln!("oem: message_id {} with no handled payload", req.message_id);
+                Vec::new()
+            }
+        };
+
+        replies
+            .into_iter()
+            .map(|r| {
+                if self.verbose {
+                    eprintln!("oem => {:?}", r);
+                }
+                r.encode_to_vec()
+            })
+            .collect()
     }
 
-    fn handle_fetch(&self, hdr: &AppHeader, payload: &[u8]) -> Vec<Vec<u8>> {
-        let Some(req) = parse_fetch(payload) else {
-            eprintln!("oem: 0x0c15 request parse failed ({} bytes)", payload.len());
+    fn handle_uecap(&self, req: &ModemSvcMessage, m: &UecapFileMessage) -> Vec<ModemSvcMessage> {
+        use uecap_file_message::UecapFileOperation;
+        let Some(UecapFileOperation::UecapFileReadRequest(rr)) = &m.uecap_file_operation else {
+            eprintln!("oem: uecap message without a read request");
             return Vec::new();
         };
-        let Some(path) = self.resolve(&req.filename) else {
-            eprintln!("oem: rejected file request {:?}", req.filename);
+        if rr.file_dir != FileDirectory::UecapPath as i32 {
+            eprintln!("oem: uecap request for non-UECAP dir {}", rr.file_dir);
+            return Vec::new();
+        }
+        let Some(path) = self.resolve(&rr.file_name) else {
+            eprintln!("oem: rejected file request {:?}", rr.file_name);
             return Vec::new();
         };
         let data = match fs::read(&path) {
@@ -59,36 +86,90 @@ impl Oem {
                 return Vec::new();
             }
         };
+        let block = rr.block_size as usize;
+        if block == 0 {
+            eprintln!("oem: {} requested block_size 0", rr.file_name);
+            return Vec::new();
+        }
 
-        // One reply message per chunk.  EOF is implicit: the CP stops at the
-        // first chunk shorter than chunk_size, so a file that is an exact
-        // multiple of chunk_size needs a trailing zero-length chunk.
-        let cs = req.chunk_size;
+        // One reply per block; last_block marks EOF (an exact multiple of the
+        // block size ends on a full final block, no trailing empty block).  The
+        // response token increments per block from the request token.
         let n = data.len();
+        let base = req.token.unwrap_or(0);
         let mut msgs = Vec::new();
         let mut offset = 0usize;
         let mut i = 0u32;
         loop {
-            let datalen = std::cmp::min(cs, n - offset);
-            msgs.push(fetch_chunk(hdr.magic, hdr.seq.wrapping_add(i), offset, &data[offset..offset + datalen]));
-            offset += datalen;
+            let remaining = n - offset;
+            let len = remaining.min(block);
+            let last = len == remaining;
+            msgs.push(uecap_chunk(
+                req.message_id,
+                base.wrapping_add(i),
+                offset as u32,
+                data[offset..offset + len].to_vec(),
+                last,
+            ));
+            offset += len;
             i += 1;
-            if datalen < cs {
-                break;
-            }
-            if offset == n {
-                msgs.push(fetch_chunk(hdr.magic, hdr.seq.wrapping_add(i), offset, &[]));
+            if last {
                 break;
             }
         }
         eprintln!(
-            "oem: served {} ({} bytes) in {} chunk(s), chunk_size {}",
-            req.filename,
+            "oem: served {} ({} bytes) in {} block(s) of {}",
+            rr.file_name,
             n,
             msgs.len(),
-            cs
+            block
         );
         msgs
+    }
+
+    fn handle_property(&self, req: &ModemSvcMessage, m: &PropertyMessage) -> Vec<ModemSvcMessage> {
+        use property_message::Property;
+        let reply = match &m.property {
+            // The CP tells the AP a property value; ack with an empty write
+            // response (matches stock -- the value is not persisted here).
+            Some(Property::WriteRequest(w)) => {
+                if self.verbose {
+                    eprintln!("oem: property write {} = {:?}", w.property, w.value);
+                }
+                Property::WriteResponse(PropertyWriteResponse {})
+            }
+            // The CP asks for a property; none are set here, so return empty.
+            Some(Property::ReadRequest(r)) => {
+                if self.verbose {
+                    eprintln!("oem: property read {}", r.property);
+                }
+                Property::ReadResponse(PropertyReadResponse {
+                    value: String::new(),
+                })
+            }
+            other => {
+                eprintln!("oem: unexpected property message {:?}", other);
+                return Vec::new();
+            }
+        };
+        vec![ModemSvcMessage {
+            r#type: ModemSvcMessageType::Response as i32,
+            message_id: req.message_id,
+            token: req.token,
+            result: Some(ModemSvcResult::Success as i32),
+            payload: Some(Payload::PropertyMessage(PropertyMessage {
+                property: Some(reply),
+            })),
+        }]
+    }
+
+    fn handle_log(&self, m: &UserspaceLogMessage) {
+        use userspace_log_message::UserspaceLog;
+        if let Some(UserspaceLog::LogIndication(ind)) = &m.userspace_log {
+            if self.verbose {
+                eprintln!("oem: [cp log l{}] {}", ind.level, ind.log);
+            }
+        }
     }
 
     /// Map a requested filename to a path under the uecap dir.  Only a bare
@@ -104,143 +185,170 @@ impl Oem {
     }
 }
 
-/// Request: `field12 { field1 { field2 = chunk_size, field4 = filename } }`.
-fn parse_fetch(payload: &[u8]) -> Option<FetchReq> {
-    let inner12 = find_bytes(payload, 12)?;
-    let inner1 = find_bytes(inner12, 1)?;
-    let chunk_size = find_varint(inner1, 2)?;
-    let filename = std::str::from_utf8(find_bytes(inner1, 4)?).ok()?.to_string();
-    if chunk_size == 0 {
-        return None;
+fn uecap_chunk(
+    message_id: u32,
+    token: u32,
+    offset: u32,
+    data: Vec<u8>,
+    last_block: bool,
+) -> ModemSvcMessage {
+    use uecap_file_message::UecapFileOperation;
+    ModemSvcMessage {
+        r#type: ModemSvcMessageType::Response as i32,
+        message_id,
+        token: Some(token),
+        result: Some(ModemSvcResult::Success as i32),
+        payload: Some(Payload::UecapFileMessage(UecapFileMessage {
+            uecap_file_operation: Some(UecapFileOperation::UecapFileReadResponse(
+                UecapFileReadResponse {
+                    offset,
+                    data,
+                    result: Some(UecapFileMessageResult::UfmSuccess as i32),
+                    last_block,
+                },
+            )),
+        })),
     }
-    Some(FetchReq {
-        chunk_size: chunk_size as usize,
-        filename,
-    })
-}
-
-/// Reply to a property query: status 0 (OK) and an empty value.
-///   `20 00  3a 02 { 22 00 }`  (field4 = 0, field7 { field4 = "" })
-fn getprop_reply(hdr: &AppHeader) -> Vec<u8> {
-    let mut msg = Vec::new();
-    AppHeader {
-        typ: TYPE_RESPONSE,
-        cmd: CMD_GETPROP,
-        magic: hdr.magic,
-        seq: hdr.seq,
-    }
-    .write(&mut msg);
-    write_varint_field(&mut msg, 4, 0);
-    let mut inner = Vec::new();
-    write_bytes_field(&mut inner, 4, &[]);
-    write_bytes_field(&mut msg, 7, &inner);
-    msg
-}
-
-/// One file chunk:
-///   `20 00  62 { 12 { 08 <offset>  12 <data> } }`
-///   status 0, field12 { field2 { field1 = offset, field2 = data } }
-fn fetch_chunk(magic: [u8; 4], seq: u32, offset: usize, data: &[u8]) -> Vec<u8> {
-    let mut msg = Vec::new();
-    AppHeader {
-        typ: TYPE_RESPONSE,
-        cmd: CMD_FILEFETCH,
-        magic,
-        seq,
-    }
-    .write(&mut msg);
-    write_varint_field(&mut msg, 4, 0);
-
-    let mut c2 = Vec::new();
-    write_varint_field(&mut c2, 1, offset as u64);
-    write_bytes_field(&mut c2, 2, data);
-
-    let mut c1 = Vec::new();
-    write_bytes_field(&mut c1, 2, &c2);
-
-    write_bytes_field(&mut msg, 12, &c1);
-    msg
-}
-
-/// Best-effort extract of the ASCII string in a 0x0815 log indication:
-///   `field8 { field3 { field1 = 2, field2 = <ascii> } }`
-fn log_text(payload: &[u8]) -> Option<String> {
-    let f8 = find_bytes(payload, 8)?;
-    let f3 = find_bytes(f8, 3)?;
-    let s = find_bytes(f3, 2)?;
-    Some(String::from_utf8_lossy(s).into_owned())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pb::{PropertyMessage, PropertyWriteRequest, UecapFileReadRequest};
 
-    const MAGIC: [u8; 4] = [0x00, 0x00, 0x00, 0x1d];
+    // A real 0x0c15 request captured from the stock daemon (O2_DE.binarypb).
+    const O2_DE_REQ: &[u8] = &[
+        0x08, 0x01, 0x15, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x83, 0x00, 0x00, 0x00, 0x62, 0x1b, 0x0a,
+        0x19, 0x08, 0xa0, 0xc2, 0x1e, 0x10, 0xa0, 0x1f, 0x18, 0x03, 0x22, 0x0e, b'O', b'2', b'_',
+        b'D', b'E', b'.', b'b', b'i', b'n', b'a', b'r', b'y', b'p', b'b',
+    ];
 
     #[test]
-    fn getprop_reply_bytes() {
-        let hdr = AppHeader {
-            typ: TYPE_REQUEST,
-            cmd: CMD_GETPROP,
-            magic: MAGIC,
-            seq: 0x11223344,
+    fn decode_real_uecap_request() {
+        use uecap_file_message::UecapFileOperation;
+        let m = ModemSvcMessage::decode(O2_DE_REQ).expect("decode");
+        assert_eq!(m.r#type, ModemSvcMessageType::Request as i32);
+        assert_eq!(m.message_id, 12);
+        assert_eq!(m.token, Some(131));
+        let Some(Payload::UecapFileMessage(u)) = &m.payload else {
+            panic!("no uecap payload");
         };
-        // 08 02 15 07 | 00 00 00 1d | 44 33 22 11 | 20 00 3a 02 22 00
+        let Some(UecapFileOperation::UecapFileReadRequest(rr)) = &u.uecap_file_operation else {
+            panic!("no read request");
+        };
+        assert_eq!(rr.size, 500000);
+        assert_eq!(rr.block_size, 4000);
+        assert_eq!(rr.file_dir, FileDirectory::UecapPath as i32);
+        assert_eq!(rr.file_name, "O2_DE.binarypb");
+    }
+
+    #[test]
+    fn final_uecap_chunk_matches_stock_framing() {
+        // From the stock daemon: WILDCARD final chunk, token 56, offset 200000,
+        // datalen 2002, last_block=true. Framing must be byte-identical.
+        let msg = uecap_chunk(12, 56, 200_000, vec![0u8; 2002], true).encode_to_vec();
+        assert_eq!(msg.len(), 2033);
+        // header + result + field12(len 2016) + field2(len 2013) + offset + data-len
+        let prefix: &[u8] = &[
+            0x08, 0x02, 0x15, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x38, 0x00, 0x00, 0x00, 0x20, 0x00,
+            0x62, 0xe0, 0x0f, 0x12, 0xdd, 0x0f, 0x08, 0xc0, 0x9a, 0x0c, 0x12, 0xd2, 0x0f,
+        ];
+        assert_eq!(&msg[..prefix.len()], prefix);
+        // inner result=UFM_SUCCESS (18 00) + last_block=true (20 01)
+        assert_eq!(&msg[msg.len() - 4..], &[0x18, 0x00, 0x20, 0x01]);
+    }
+
+    #[test]
+    fn non_final_chunk_sets_last_block_false() {
+        // A required proto2 bool must be emitted even when false, else a proto2
+        // decoder rejects the message.
+        let msg = uecap_chunk(12, 6, 0, vec![0xaa; 4], false).encode_to_vec();
+        assert_eq!(&msg[msg.len() - 4..], &[0x18, 0x00, 0x20, 0x00]);
+    }
+
+    #[test]
+    fn property_write_reply_matches_stock() {
+        let oem = Oem::new(PathBuf::from("/vendor/firmware/uecapconfig"), false);
+        let req = ModemSvcMessage {
+            r#type: ModemSvcMessageType::Request as i32,
+            message_id: 7,
+            token: Some(4),
+            result: None,
+            payload: Some(Payload::PropertyMessage(PropertyMessage {
+                property: Some(property_message::Property::WriteRequest(PropertyWriteRequest {
+                    property: "persist.vendor.modem.experiment.volte_mif_off".into(),
+                    value: "1".into(),
+                })),
+            })),
+        };
+        let Some(Payload::PropertyMessage(pm)) = &req.payload else {
+            unreachable!()
+        };
+        let out = oem.handle_property(&req, pm);
+        assert_eq!(out.len(), 1);
+        // Stock reply: 08 02 15 07 00 00 00 1d 04 00 00 00 20 00 3a 02 22 00
         assert_eq!(
-            getprop_reply(&hdr),
+            out[0].encode_to_vec(),
             vec![
-                0x08, 0x02, 0x15, 0x07, 0x00, 0x00, 0x00, 0x1d, 0x44, 0x33, 0x22, 0x11, 0x20,
-                0x00, 0x3a, 0x02, 0x22, 0x00,
+                0x08, 0x02, 0x15, 0x07, 0x00, 0x00, 0x00, 0x1d, 0x04, 0x00, 0x00, 0x00, 0x20, 0x00,
+                0x3a, 0x02, 0x22, 0x00,
             ]
         );
     }
 
     #[test]
-    fn fetch_chunk_bytes() {
-        // offset 0, data "AB", seq 5
-        let msg = fetch_chunk(MAGIC, 5, 0, b"AB");
-        // header 08 02 15 0c 00 00 00 1d 05 00 00 00
-        // payload 20 00 62 08 12 06 08 00 12 02 41 42
-        assert_eq!(
-            msg,
-            vec![
-                0x08, 0x02, 0x15, 0x0c, 0x00, 0x00, 0x00, 0x1d, 0x05, 0x00, 0x00, 0x00, 0x20,
-                0x00, 0x62, 0x08, 0x12, 0x06, 0x08, 0x00, 0x12, 0x02, 0x41, 0x42,
-            ]
-        );
-    }
+    fn serves_file_in_blocks_and_reassembles() {
+        use uecap_file_message::UecapFileOperation;
+        // 9001 bytes, block 4000 -> 4000 + 4000 + 1001, last_block on #3.
+        let dir = std::env::temp_dir();
+        let name = "exynos_modem_test_reasm.binarypb";
+        let path = dir.join(name);
+        let content: Vec<u8> = (0..9001u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &content).unwrap();
 
-    #[test]
-    fn fetch_chunk_offset_varint() {
-        // offset 4000 = 0xFA0 encodes as varint a0 1f
-        let msg = fetch_chunk(MAGIC, 0, 4000, b"Z");
-        // ...62 09 12 07 08 a0 1f 12 01 5a
-        let tail = &msg[APP_HDR_LEN..];
-        assert_eq!(
-            tail,
-            &[0x20, 0x00, 0x62, 0x08, 0x12, 0x06, 0x08, 0xa0, 0x1f, 0x12, 0x01, 0x5a]
-        );
-    }
+        let oem = Oem::new(dir.clone(), false);
+        let req = ModemSvcMessage {
+            r#type: ModemSvcMessageType::Request as i32,
+            message_id: 12,
+            token: Some(6),
+            result: None,
+            payload: Some(Payload::UecapFileMessage(UecapFileMessage {
+                uecap_file_operation: Some(UecapFileOperation::UecapFileReadRequest(
+                    UecapFileReadRequest {
+                        size: 500000,
+                        block_size: 4000,
+                        file_dir: FileDirectory::UecapPath as i32,
+                        file_name: name.into(),
+                    },
+                )),
+            })),
+        };
+        let Some(Payload::UecapFileMessage(um)) = &req.payload else {
+            unreachable!()
+        };
+        let chunks = oem.handle_uecap(&req, um);
+        std::fs::remove_file(&path).ok();
 
-    #[test]
-    fn parse_fetch_roundtrip() {
-        // Build field12 { field1 { field2=4000, field4="X.binarypb" } }
-        let mut inner1 = Vec::new();
-        write_varint_field(&mut inner1, 2, 4000);
-        write_bytes_field(&mut inner1, 4, b"X.binarypb");
-        let mut inner12 = Vec::new();
-        write_bytes_field(&mut inner12, 1, &inner1);
-        let mut payload = Vec::new();
-        write_bytes_field(&mut payload, 12, &inner12);
-
-        let req = parse_fetch(&payload).expect("parse");
-        assert_eq!(req.chunk_size, 4000);
-        assert_eq!(req.filename, "X.binarypb");
+        assert_eq!(chunks.len(), 3);
+        let mut reassembled = Vec::new();
+        for (i, c) in chunks.iter().enumerate() {
+            assert_eq!(c.token, Some(6 + i as u32));
+            let Some(Payload::UecapFileMessage(m)) = &c.payload else {
+                panic!()
+            };
+            let Some(UecapFileOperation::UecapFileReadResponse(r)) = &m.uecap_file_operation else {
+                panic!()
+            };
+            assert_eq!(r.offset as usize, reassembled.len());
+            assert_eq!(r.last_block, i == 2);
+            reassembled.extend_from_slice(&r.data);
+        }
+        assert_eq!(reassembled, content);
     }
 
     #[test]
     fn resolve_rejects_traversal() {
-        let oem = Oem::new(PathBuf::from("/vendor/firmware/uecapconfig"));
+        let oem = Oem::new(PathBuf::from("/vendor/firmware/uecapconfig"), false);
         assert!(oem.resolve("WILDCARD.binarypb").is_some());
         assert!(oem.resolve("O2_DE.binarypb").is_some());
         assert!(oem.resolve("../secret.binarypb").is_none());
@@ -250,29 +358,36 @@ mod tests {
     }
 
     #[test]
-    fn exact_multiple_gets_trailing_empty_chunk() {
-        // A file whose length is an exact multiple of chunk_size must end with a
-        // zero-length chunk so the CP sees a short one.
-        let oem = Oem::new(std::env::temp_dir());
-        // 8 bytes, chunk_size 4 -> chunks: [0..4], [4..8], then empty.
-        let cs = 4usize;
-        let data = [0u8; 8];
-        let n = data.len();
-        let mut lens = Vec::new();
-        let mut offset = 0usize;
-        loop {
-            let datalen = std::cmp::min(cs, n - offset);
-            lens.push(datalen);
-            offset += datalen;
-            if datalen < cs {
-                break;
-            }
-            if offset == n {
-                lens.push(0);
-                break;
-            }
-        }
-        let _ = oem; // resolve/read not exercised here
-        assert_eq!(lens, vec![4, 4, 0]);
+    fn exact_multiple_ends_on_full_block() {
+        // 8 bytes, block 4 -> two full blocks, second is last_block; no empty tail.
+        let oem = Oem::new(std::env::temp_dir(), false);
+        let dir = std::env::temp_dir();
+        let name = "exynos_modem_test_exact.binarypb";
+        let path = dir.join(name);
+        std::fs::write(&path, [0u8; 8]).unwrap();
+        let req = ModemSvcMessage {
+            r#type: ModemSvcMessageType::Request as i32,
+            message_id: 12,
+            token: Some(0),
+            result: None,
+            payload: Some(Payload::UecapFileMessage(UecapFileMessage {
+                uecap_file_operation: Some(
+                    uecap_file_message::UecapFileOperation::UecapFileReadRequest(
+                        UecapFileReadRequest {
+                            size: 8,
+                            block_size: 4,
+                            file_dir: FileDirectory::UecapPath as i32,
+                            file_name: name.into(),
+                        },
+                    ),
+                ),
+            })),
+        };
+        let Some(Payload::UecapFileMessage(um)) = &req.payload else {
+            unreachable!()
+        };
+        let out = oem.handle_uecap(&req, um);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(out.len(), 2, "8 bytes / block 4 = 2 blocks, no empty tail");
     }
 }

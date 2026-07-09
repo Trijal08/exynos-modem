@@ -10,6 +10,15 @@ repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
 name = "exynos-modem"
 path = "src/main.rs"
 
+[dependencies]
+prost = "0.14"
+
+[build-dependencies]
+# protox is a pure-Rust protobuf compiler, so no system protoc is needed and the
+# static-musl build stays self-contained.
+prost-build = "0.14"
+protox = "0.9"
+
 # Small, self-contained static binary for the minimal initramfs.
 [profile.release]
 opt-level = "z"

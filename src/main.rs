@@ -7,11 +7,12 @@
 //! bring-up has been chasing.  Boot (cbd-lite) and RFS still run as separate
 //! binaries for now; they fold in here later.
 //!
-//! Usage: exynos-modem [oem-device [uecap-dir]]
+//! Usage: exynos-modem [-v] [oem-device [uecap-dir]]
 //!   defaults: /dev/umts_oem1  /vendor/firmware/uecapconfig
+//!   -v/--verbose: log each decoded request and reply
 
 mod oem;
-mod proto;
+mod pb;
 
 use std::fs::OpenOptions;
 use std::io::{self, Read, Write};
@@ -19,7 +20,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use oem::Oem;
-use proto::{AppHeader, APP_HDR_LEN};
 
 const DEFAULT_DEV: &str = "/dev/umts_oem1";
 const DEFAULT_UECAP: &str = "/vendor/firmware/uecapconfig";
@@ -27,15 +27,33 @@ const DEFAULT_UECAP: &str = "/vendor/firmware/uecapconfig";
 const MAX_MSG: usize = 8192;
 
 fn main() {
-    let mut args = std::env::args().skip(1);
-    let dev = args.next().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_DEV));
-    let uecap = args.next().map(PathBuf::from).unwrap_or_else(|| PathBuf::from(DEFAULT_UECAP));
+    let mut dev = None;
+    let mut uecap = None;
+    let mut verbose = false;
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "-v" | "--verbose" => verbose = true,
+            "-h" | "--help" => {
+                eprintln!("usage: exynos-modem [-v] [oem-device [uecap-dir]]");
+                return;
+            }
+            _ if dev.is_none() => dev = Some(PathBuf::from(arg)),
+            _ if uecap.is_none() => uecap = Some(PathBuf::from(arg)),
+            _ => {
+                eprintln!("exynos-modem: unexpected argument {:?}", arg);
+                return;
+            }
+        }
+    }
+    let dev = dev.unwrap_or_else(|| PathBuf::from(DEFAULT_DEV));
+    let uecap = uecap.unwrap_or_else(|| PathBuf::from(DEFAULT_UECAP));
 
-    let oem = Oem::new(uecap.clone());
+    let oem = Oem::new(uecap.clone(), verbose);
     eprintln!(
-        "exynos-modem: oem on {} serving {}",
+        "exynos-modem: oem on {} serving {}{}",
         dev.display(),
-        uecap.display()
+        uecap.display(),
+        if verbose { " (verbose)" } else { "" }
     );
 
     // The device node exists from s5300 probe but only carries traffic once the
@@ -60,20 +78,15 @@ fn serve(dev: &Path, oem: &Oem) -> io::Result<()> {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         };
-        let msg = &buf[..n];
-        let Some(hdr) = AppHeader::parse(msg) else {
-            eprintln!("oem: short/garbled frame ({} bytes)", n);
-            continue;
-        };
-        for out in oem.handle(&hdr, &msg[APP_HDR_LEN..]) {
+        for out in oem.handle(&buf[..n]) {
             write_frame(&mut f, &out)?;
         }
     }
 }
 
-/// Write one app message as exactly one frame.  The kernel wraps the whole
-/// buffer in one FMT frame and returns the full count or an error -- never a
-/// short write -- so this is a single write() per message; loop only for EINTR.
+/// Write one message as exactly one frame.  The kernel wraps the whole buffer in
+/// one FMT frame and returns the full count or an error -- never a short write --
+/// so this is a single write() per message; loop only for EINTR.
 fn write_frame(f: &mut impl Write, msg: &[u8]) -> io::Result<()> {
     loop {
         match f.write(msg) {
