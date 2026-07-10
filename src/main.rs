@@ -1,104 +1,164 @@
 //! exynos-modem: userspace daemon for the Exynos s5300 modem's vendor channels.
 //!
-//! Today it answers the CP's oem_ipc1 ("GEMS") channel on /dev/umts_oem1 -- the
-//! UE-capability-config file requests the CP streams once ONLINE.  Left
-//! unanswered the CP's internal LTE-RRC message queue overflows and the modem
-//! asserts (PAL_QUEUE_FULL) mid-traffic, which is the random crash the mainline
-//! bring-up has been chasing.  Boot (cbd-lite) and RFS still run as separate
-//! binaries for now; they fold in here later.
+//! One daemon owns the three userspace-serviced channels of the discrete
+//! Exynos-5300 modem, each on its own /dev node:
 //!
-//! Usage: exynos-modem [-v] [oem-device [uecap-dir]]
-//!   defaults: /dev/umts_oem1  /vendor/firmware/uecapconfig
-//!   -v/--verbose: log each decoded request and reply
+//!   * boot -- brings the cold CP to ONLINE (the std_dl image download +
+//!     handover), on /dev/umts_boot0.
+//!   * rfs  -- the Remote File System server (carrier config + NV), on the RFS
+//!     port (/dev/wwan0rfs0 today, /dev/umts_rfs0 once the kernel migrates it).
+//!   * oem  -- the "GEMS" channel (/dev/umts_oem1): the UE-capability-config
+//!     files the CP streams once ONLINE.  Left unanswered its internal LTE-RRC
+//!     queue overflows and the modem asserts (PAL_QUEUE_FULL) mid-traffic --
+//!     the random crash the mainline bring-up chased.
+//!
+//! Each channel is an independent device with no shared state, so each runs on
+//! its own thread (a blocking read/poll loop; boot is a one-shot sequence that
+//! then idles).  The oem+rfs readers are spawned before boot so they are already
+//! draining when the CP reaches ONLINE (a request lost to a late-opened node
+//! stalls the CP).
+//!
+//! Usage: exynos-modem [-v] [--boot-dev PATH|none] [--rfs-dev PATH|none]
+//!                     [--oem-gems-dev PATH|none] [--uecap-dir PATH]
+//!   With no arguments it runs all three on their default nodes.  `none`
+//!   disables that channel (e.g. --boot-dev none if the kernel driver boots the
+//!   CP itself, keeping only the rfs+oem handlers).
 
+mod boot;
 mod oem;
 mod pb;
+mod rfs;
 
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::thread;
 
-use oem::Oem;
+const DEFAULT_BOOT_DEV: &str = "/dev/umts_boot0";
+// WWAN_PORT_RFS on mainline today; becomes /dev/umts_rfs0 when the kernel
+// migrates the RFS port to a misc chardev (sd-modem-v2 cleanup).
+const DEFAULT_RFS_DEV: &str = "/dev/wwan0rfs0";
+const DEFAULT_OEM_DEV: &str = "/dev/umts_oem1";
+const DEFAULT_UECAP_DIR: &str = "/vendor/firmware/uecapconfig";
 
-const DEFAULT_DEV: &str = "/dev/umts_oem1";
-const DEFAULT_UECAP: &str = "/vendor/firmware/uecapconfig";
-// One read() returns one frame; the FMT ring caps a frame well under this.
-const MAX_MSG: usize = 8192;
+/// A per-channel device selection: the built-in default, an explicit path, or
+/// disabled (`none`).
+enum Dev {
+    Default,
+    Path(PathBuf),
+    Off,
+}
+
+impl Dev {
+    /// Resolve to the device path to serve, or None when disabled.
+    fn resolve(self, default: &str) -> Option<PathBuf> {
+        match self {
+            Dev::Default => Some(PathBuf::from(default)),
+            Dev::Path(p) => Some(p),
+            Dev::Off => None,
+        }
+    }
+}
+
+/// `none` (any case) disables the channel; anything else is a device path.
+fn parse_dev(v: OsString) -> Dev {
+    if v.to_str().is_some_and(|s| s.eq_ignore_ascii_case("none")) {
+        Dev::Off
+    } else {
+        Dev::Path(PathBuf::from(v))
+    }
+}
+
+struct Config {
+    boot: Dev,
+    rfs: Dev,
+    oem: Dev,
+    uecap_dir: PathBuf,
+    verbose: bool,
+}
+
+const HELP: &str = "\
+usage: exynos-modem [OPTIONS]
+
+Runs the Exynos s5300 modem's userspace channels; with no options it boots the
+CP and serves rfs + oem on their default nodes.
+
+  -v, --verbose          log decoded requests/replies on every channel
+      --boot-dev PATH     boot device node          (default /dev/umts_boot0)
+      --rfs-dev PATH      RFS port node             (default /dev/wwan0rfs0)
+      --oem-gems-dev PATH oem/GEMS node             (default /dev/umts_oem1)
+      --uecap-dir PATH    UE-cap config directory   (default /vendor/firmware/uecapconfig)
+  -h, --help              show this help
+
+Pass `none` to a --*-dev option to disable that channel, e.g. `--boot-dev none`
+to let the kernel driver boot the CP itself and keep only rfs + oem.";
+
+fn parse_args() -> Config {
+    use lexopt::prelude::*;
+
+    let mut cfg = Config {
+        boot: Dev::Default,
+        rfs: Dev::Default,
+        oem: Dev::Default,
+        uecap_dir: PathBuf::from(DEFAULT_UECAP_DIR),
+        verbose: false,
+    };
+    let mut parser = lexopt::Parser::from_env();
+    loop {
+        let arg = match parser.next() {
+            Ok(Some(a)) => a,
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("exynos-modem: {}", e);
+                std::process::exit(2);
+            }
+        };
+        let r = match arg {
+            Short('v') | Long("verbose") => {
+                cfg.verbose = true;
+                Ok(())
+            }
+            Short('h') | Long("help") => {
+                println!("{}", HELP);
+                std::process::exit(0);
+            }
+            Long("boot-dev") => parser.value().map(|v| cfg.boot = parse_dev(v)),
+            Long("rfs-dev") => parser.value().map(|v| cfg.rfs = parse_dev(v)),
+            Long("oem-gems-dev") => parser.value().map(|v| cfg.oem = parse_dev(v)),
+            Long("uecap-dir") => parser.value().map(|v| cfg.uecap_dir = PathBuf::from(v)),
+            _ => Err(arg.unexpected()),
+        };
+        if let Err(e) = r {
+            eprintln!("exynos-modem: {}", e);
+            std::process::exit(2);
+        }
+    }
+    cfg
+}
 
 fn main() {
-    let mut dev = None;
-    let mut uecap = None;
-    let mut verbose = false;
-    for arg in std::env::args().skip(1) {
-        match arg.as_str() {
-            "-v" | "--verbose" => verbose = true,
-            "-h" | "--help" => {
-                eprintln!("usage: exynos-modem [-v] [oem-device [uecap-dir]]");
-                return;
-            }
-            _ if dev.is_none() => dev = Some(PathBuf::from(arg)),
-            _ if uecap.is_none() => uecap = Some(PathBuf::from(arg)),
-            _ => {
-                eprintln!("exynos-modem: unexpected argument {:?}", arg);
-                return;
-            }
-        }
+    let cfg = parse_args();
+    let verbose = cfg.verbose;
+    let uecap_dir = cfg.uecap_dir;
+
+    let mut handles = Vec::new();
+
+    // Readers first: they open + block on read before boot drives the CP online,
+    // so no early request is lost.
+    if let Some(dev) = cfg.oem.resolve(DEFAULT_OEM_DEV) {
+        handles.push(thread::spawn(move || oem::run(&dev, uecap_dir, verbose)));
     }
-    let dev = dev.unwrap_or_else(|| PathBuf::from(DEFAULT_DEV));
-    let uecap = uecap.unwrap_or_else(|| PathBuf::from(DEFAULT_UECAP));
-
-    let oem = Oem::new(uecap.clone(), verbose);
-    eprintln!(
-        "exynos-modem: oem on {} serving {}{}",
-        dev.display(),
-        uecap.display(),
-        if verbose { " (verbose)" } else { "" }
-    );
-
-    // The device node exists from s5300 probe but only carries traffic once the
-    // CP is ONLINE; a read/write error (e.g. a CP crash+reboot cycle) just
-    // reopens and resumes.
-    loop {
-        match serve(&dev, &oem) {
-            Ok(()) => eprintln!("exynos-modem: {} closed, reopening", dev.display()),
-            Err(e) => eprintln!("exynos-modem: {}: {}, retrying", dev.display(), e),
-        }
-        std::thread::sleep(Duration::from_secs(1));
+    if let Some(dev) = cfg.rfs.resolve(DEFAULT_RFS_DEV) {
+        handles.push(thread::spawn(move || rfs::run(&dev, verbose)));
     }
-}
-
-fn serve(dev: &Path, oem: &Oem) -> io::Result<()> {
-    let mut f = OpenOptions::new().read(true).write(true).open(dev)?;
-    let mut buf = vec![0u8; MAX_MSG];
-    loop {
-        let n = match f.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        for out in oem.handle(&buf[..n]) {
-            write_frame(&mut f, &out)?;
-        }
+    if let Some(dev) = cfg.boot.resolve(DEFAULT_BOOT_DEV) {
+        handles.push(thread::spawn(move || boot::run(&dev)));
     }
-}
 
-/// Write one message as exactly one frame.  The kernel wraps the whole buffer in
-/// one FMT frame and returns the full count or an error -- never a short write --
-/// so this is a single write() per message; loop only for EINTR.
-fn write_frame(f: &mut impl Write, msg: &[u8]) -> io::Result<()> {
-    loop {
-        match f.write(msg) {
-            Ok(n) if n == msg.len() => return Ok(()),
-            Ok(n) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::Other,
-                    format!("short write {}/{}", n, msg.len()),
-                ))
-            }
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
+    if handles.is_empty() {
+        eprintln!("exynos-modem: all channels disabled, nothing to do");
+        return;
+    }
+    for h in handles {
+        let _ = h.join();
     }
 }

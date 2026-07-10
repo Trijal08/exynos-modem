@@ -5,8 +5,10 @@
 //! log.  The uecap fetch is the one that matters: unanswered, the CP's internal
 //! LTE-RRC message queue overflows and the modem asserts (PAL_QUEUE_FULL).
 
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use prost::Message;
 
@@ -17,6 +19,59 @@ use crate::pb::{
     PropertyWriteResponse, UecapFileMessage, UecapFileMessageResult, UecapFileReadResponse,
     UserspaceLogMessage,
 };
+
+// One read() returns one frame; the FMT ring caps a frame well under this.
+const MAX_MSG: usize = 8192;
+
+/// Serve the oem/GEMS channel forever, reopening on error.  The device node
+/// exists from s5300 probe but only carries traffic once the CP is ONLINE; a
+/// read/write error (e.g. a CP crash+reboot cycle) just reopens and resumes.
+pub fn run(dev: &Path, uecap_dir: PathBuf, verbose: bool) {
+    let oem = Oem::new(uecap_dir.clone(), verbose);
+    eprintln!(
+        "oem: serving {} on {}{}",
+        uecap_dir.display(),
+        dev.display(),
+        if verbose { " (verbose)" } else { "" }
+    );
+    loop {
+        match serve(dev, &oem) {
+            Ok(()) => eprintln!("oem: {} closed, reopening", dev.display()),
+            Err(e) => eprintln!("oem: {}: {}, retrying", dev.display(), e),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn serve(dev: &Path, oem: &Oem) -> io::Result<()> {
+    let mut f = OpenOptions::new().read(true).write(true).open(dev)?;
+    let mut buf = vec![0u8; MAX_MSG];
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        for out in oem.handle(&buf[..n]) {
+            write_frame(&mut f, &out)?;
+        }
+    }
+}
+
+/// Write one message as exactly one frame.  The kernel wraps the whole buffer in
+/// one FMT frame and returns the full count or an error -- never a short write --
+/// so this is a single write() per message; loop only for EINTR.
+fn write_frame(f: &mut impl Write, msg: &[u8]) -> io::Result<()> {
+    loop {
+        match f.write(msg) {
+            Ok(n) if n == msg.len() => return Ok(()),
+            Ok(n) => return Err(io::Error::other(format!("short write {}/{}", n, msg.len()))),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
 
 pub struct Oem {
     uecap_dir: PathBuf,

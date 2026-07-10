@@ -1,0 +1,422 @@
+//! Remote File System server for the s5300 RFS port.
+//!
+//! Answers the modem's file requests: it read-serves the carrier config the CP
+//! pulls after attach (/vendor/firmware/carrierconfig, path-whitelisted like
+//! downstream rfsd) so SETUP_DATA_CALL stops failing with "no carrier config",
+//! and it sinks the modem's NV writes to tmpfs (a re-derivable cache -- the CP
+//! recompiles NV every cold boot, so a volatile sink is functionally correct and
+//! keeps us off the device's flash).  NV reads come from the factory nv_*.bin
+//! the init mounts read-only under /mnt/vendor/efs.
+//!
+//! Wire framing (research/rfs-protocol.md, RE'd from downstream rfsd):
+//!   u16 cmd @0, u16 token @2, u32 len @4 (payload bytes), then payload.
+//! The kernel wraps/strips the 12-byte EXYNOS link header; we speak bare frames.
+//! Ported from modem/rfs-server.c (freestanding C).
+
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::time::Duration;
+
+const RFS_READ: u16 = 0x0001;
+const RFS_WRITE: u16 = 0x0002;
+const RFS_OP_STATUS: u16 = 0x0003;
+const RFS_OPEN: u16 = 0x0004;
+const RFS_CLOSE: u16 = 0x0005;
+const RFS_IO_REQUEST: u16 = 0x0006;
+const RFS_OPEN_FID: u16 = 0x0007;
+
+const CHUNK: usize = 2012; // downstream rfsd's chunk size
+const FRAME_MAX: usize = 4096;
+const MAXFID: usize = 32;
+const IO_READ: u32 = 1;
+const IO_WRITE: u32 = 2;
+
+fn le16(b: &[u8]) -> u16 {
+    u16::from_le_bytes([b[0], b[1]])
+}
+
+fn le32(b: &[u8]) -> u32 {
+    u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+}
+
+/// NV files served read-only from the factory efs mount (init mounts it ro).
+fn nv_path(fid: u32) -> Option<&'static str> {
+    match fid {
+        1 => Some("/mnt/vendor/efs/nv_normal.bin"),
+        2 => Some("/mnt/vendor/efs/nv_protected.bin"),
+        3 => Some("/mnt/vendor/efs/nv_user.bin"),
+        _ => None,
+    }
+}
+
+fn nv_sink(fid: u32) -> &'static str {
+    match fid {
+        1 => "/tmp/rfs-nv_normal.bin",
+        2 => "/tmp/rfs-nv_protected.bin",
+        3 => "/tmp/rfs-nv_user.bin",
+        _ => "/tmp/rfs-nv-x.bin",
+    }
+}
+
+/// Resolve + open an OPEN(path) request read-only, honouring the whitelist.
+fn open_path(path: &str) -> Option<File> {
+    if !path.contains("carrierconfig") && !path.contains("confpack") {
+        eprintln!("rfs: reject (not whitelisted): {}", path);
+        return None;
+    }
+    if let Ok(f) = File::open(path) {
+        return Some(f);
+    }
+    // Fallback: carrier config staged at /carrierconfig instead of the vendor
+    // path the modem names.
+    const CCPATH: &str = "/vendor/firmware/carrierconfig";
+    if let Some(rest) = path.strip_prefix(CCPATH) {
+        return File::open(format!("/carrierconfig{}", rest)).ok();
+    }
+    None
+}
+
+#[derive(Default)]
+struct Fent {
+    used: bool,
+    fd: Option<File>,  // open file (read source)
+    wfd: Option<File>, // tmpfs write sink
+    size: i64,         // file size reported at OPEN
+    roff: i64,         // read cursor
+    rremain: i64,      // bytes left to serve for the active read
+    woff: i64,         // write cursor
+    wremain: i64,      // bytes left to sink for the active write
+    token: u16,        // active IO_REQUEST token, echoed in chunks
+}
+
+struct Rfs {
+    dev: File,
+    verbose: bool,
+    files: Vec<Fent>,
+    txbuf: Vec<u8>,
+}
+
+impl Rfs {
+    fn new(dev: File, verbose: bool) -> Rfs {
+        let mut files = Vec::with_capacity(MAXFID);
+        files.resize_with(MAXFID, Fent::default);
+        Rfs {
+            dev,
+            verbose,
+            files,
+            txbuf: vec![0u8; 0x14 + CHUNK + 8],
+        }
+    }
+
+    /// Best-effort write to the port; a dead fd surfaces on the next read and
+    /// triggers a reconnect (matches the freestanding server, which ignores
+    /// write returns).
+    fn send(&mut self, buf: &[u8]) {
+        let _ = self.dev.write_all(buf);
+    }
+
+    fn op_status(&mut self, token: u16, fid: u32, extra: u32) {
+        let mut r = [0u8; 20];
+        r[0..2].copy_from_slice(&RFS_OP_STATUS.to_le_bytes());
+        r[2..4].copy_from_slice(&token.to_le_bytes());
+        r[4..8].copy_from_slice(&12u32.to_le_bytes()); // payload = status + fid + extra
+        r[8..12].copy_from_slice(&0u32.to_le_bytes()); // status 0 = success
+        r[12..16].copy_from_slice(&fid.to_le_bytes());
+        r[16..20].copy_from_slice(&extra.to_le_bytes()); // OPEN: file size; else 0
+        self.send(&r);
+    }
+
+    /// Send the next READ_RESP chunk for fid, or an OP_STATUS when done.
+    fn read_step(&mut self, fid: u32) {
+        let e = &mut self.files[fid as usize];
+        let clen = e.rremain.min(CHUNK as i64);
+        if clen <= 0 || e.fd.is_none() {
+            let token = e.token;
+            self.op_status(token, fid, 0);
+            return;
+        }
+        let roff = e.roff;
+        let token = e.token;
+        let f = e.fd.as_mut().unwrap();
+        let n = match f
+            .seek(SeekFrom::Start(roff as u64))
+            .and_then(|_| f.read(&mut self.txbuf[0x14..0x14 + clen as usize]))
+        {
+            Ok(n) if n > 0 => n,
+            _ => {
+                self.op_status(token, fid, 0);
+                return;
+            }
+        };
+        self.txbuf[0..2].copy_from_slice(&RFS_READ.to_le_bytes());
+        self.txbuf[2..4].copy_from_slice(&token.to_le_bytes());
+        self.txbuf[4..8].copy_from_slice(&(12 + n as u32).to_le_bytes());
+        self.txbuf[8..12].copy_from_slice(&fid.to_le_bytes());
+        self.txbuf[12..16].copy_from_slice(&(roff as u32).to_le_bytes());
+        self.txbuf[16..20].copy_from_slice(&(n as u32).to_le_bytes());
+        let end = 0x14 + n;
+        let frame = self.txbuf[..end].to_vec();
+        self.send(&frame);
+        if self.verbose {
+            eprintln!("rfs:   >> READ_RESP off={} clen={}", roff, n);
+        }
+        let e = &mut self.files[fid as usize];
+        e.roff += n as i64;
+        e.rremain -= n as i64;
+    }
+
+    /// Ask the modem for the next write chunk for fid.
+    fn write_req(&mut self, fid: u32) {
+        let e = &self.files[fid as usize];
+        let clen = e.wremain.min(CHUNK as i64) as u32;
+        let token = e.token;
+        let woff = e.woff as u32;
+        let mut r = [0u8; 20];
+        r[0..2].copy_from_slice(&RFS_WRITE.to_le_bytes());
+        r[2..4].copy_from_slice(&token.to_le_bytes());
+        r[4..8].copy_from_slice(&12u32.to_le_bytes());
+        r[8..12].copy_from_slice(&fid.to_le_bytes());
+        r[12..16].copy_from_slice(&woff.to_le_bytes());
+        r[16..20].copy_from_slice(&clen.to_le_bytes());
+        self.send(&r);
+    }
+
+    fn open_fid(&mut self, fid: u32) {
+        let src = nv_path(fid).and_then(|p| File::open(p).ok());
+        let size = file_size(&src);
+        let e = &mut self.files[fid as usize];
+        *e = Fent {
+            used: true,
+            fd: src,
+            size,
+            ..Fent::default()
+        };
+    }
+
+    fn handle(&mut self, f: &[u8]) {
+        let n = f.len();
+        let cmd = le16(f);
+        let token = le16(&f[2..]);
+        if self.verbose {
+            eprintln!("rfs:   << rx cmd={:#x} token={:#x} n={}", cmd, token, n);
+        }
+
+        match cmd {
+            RFS_OPEN => {
+                // 4: open a path read-only
+                if n < 0x10 {
+                    return;
+                }
+                let fid = le32(&f[8..]);
+                let mut plen = le32(&f[0xc..]) as usize;
+                if fid as usize >= MAXFID {
+                    return;
+                }
+                if 0x10 + plen > n {
+                    plen = n - 0x10;
+                }
+                let path = String::from_utf8_lossy(&f[0x10..0x10 + plen]).into_owned();
+                let src = open_path(&path);
+                let size = file_size(&src);
+                let served = src.is_some();
+                self.files[fid as usize] = Fent {
+                    used: true,
+                    fd: src,
+                    size,
+                    ..Fent::default()
+                };
+                eprintln!(
+                    "rfs: OPEN fid={} size={} {}",
+                    fid,
+                    size,
+                    if served { "(served)" } else { "(NOT FOUND)" }
+                );
+                self.op_status(token, fid, size as u32);
+            }
+            RFS_OPEN_FID => {
+                // 7: open an NV file by id
+                if n < 0xc {
+                    return;
+                }
+                let fid = le32(&f[8..]);
+                if fid as usize >= MAXFID {
+                    return;
+                }
+                self.open_fid(fid);
+                let size = self.files[fid as usize].size;
+                eprintln!("rfs: OPEN_FID fid={} size={}", fid, size);
+                self.op_status(token, fid, size as u32);
+            }
+            RFS_IO_REQUEST => {
+                // 6: start a read or write
+                if n < 0x18 {
+                    return;
+                }
+                let fid = le32(&f[8..]);
+                let off = le32(&f[0xc..]);
+                let iolen = le32(&f[0x10..]);
+                let iotype = le32(&f[0x14..]);
+                eprintln!(
+                    "rfs:   IO_REQ fid={} off={} len={} type={}",
+                    fid, off, iolen, iotype
+                );
+                // NV files (1/2/3) are implicitly open in downstream rfsd, so
+                // the CP may IO_REQUEST them without a preceding OPEN_FID.  Open
+                // on demand (read source = factory RO nv_*.bin).
+                if (fid as usize) < MAXFID && !self.files[fid as usize].used && nv_path(fid).is_some()
+                {
+                    self.open_fid(fid);
+                }
+                // Never leave a CP request unanswered: a silently dropped
+                // IO_REQUEST makes the CP wait/time out and can stall its IPC
+                // (seen blocking the SIT control channel).
+                if fid as usize >= MAXFID || !self.files[fid as usize].used {
+                    eprintln!("rfs:   unopened fid -> OP_STATUS");
+                    self.op_status(token, fid, 0);
+                    return;
+                }
+                self.files[fid as usize].token = token;
+                if iotype == IO_READ {
+                    let e = &mut self.files[fid as usize];
+                    e.roff = off as i64;
+                    e.rremain = iolen as i64;
+                    eprintln!("rfs: IO read fid={} len={}", fid, iolen);
+                    self.read_step(fid);
+                } else if iotype == IO_WRITE {
+                    // tmpfs sink -- no rw vendor mount (see module header).
+                    let sink = OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(nv_sink(fid))
+                        .ok();
+                    let e = &mut self.files[fid as usize];
+                    e.wfd = sink;
+                    e.woff = off as i64;
+                    e.wremain = iolen as i64;
+                    eprintln!("rfs: IO write fid={} len={} -> tmpfs", fid, iolen);
+                    self.write_req(fid);
+                } else {
+                    self.op_status(token, fid, 0);
+                }
+            }
+            RFS_READ => {
+                // 1: modem ack -> next chunk
+                if n < 0x10 {
+                    return;
+                }
+                let fid = le32(&f[0xc..]);
+                if fid as usize >= MAXFID || !self.files[fid as usize].used {
+                    return;
+                }
+                if self.files[fid as usize].rremain > 0 {
+                    self.read_step(fid);
+                } else {
+                    let token = self.files[fid as usize].token;
+                    self.op_status(token, fid, 0);
+                }
+            }
+            RFS_WRITE => {
+                // 2: modem data -> sink it
+                if n < 0x14 {
+                    return;
+                }
+                let fid = le32(&f[0xc..]);
+                if fid as usize >= MAXFID || !self.files[fid as usize].used {
+                    return;
+                }
+                let mut clen = le32(&f[0x10..]) as usize;
+                if 0x14 + clen > n {
+                    clen = n - 0x14;
+                }
+                let e = &mut self.files[fid as usize];
+                if let Some(w) = e.wfd.as_mut() {
+                    let _ = w.write_all(&f[0x14..0x14 + clen]);
+                }
+                e.woff += clen as i64;
+                e.wremain -= clen as i64;
+                if e.wremain > 0 {
+                    self.write_req(fid);
+                } else {
+                    let woff = e.woff;
+                    let token = e.token;
+                    e.wfd = None;
+                    eprintln!("rfs:   write done fid={} ({} bytes to tmpfs)", fid, woff);
+                    self.op_status(token, fid, 0);
+                }
+            }
+            RFS_CLOSE => {
+                // 5: close + ack
+                if n < 0xc {
+                    return;
+                }
+                let fid = le32(&f[8..]);
+                if (fid as usize) < MAXFID && self.files[fid as usize].used {
+                    self.files[fid as usize] = Fent::default();
+                }
+                self.op_status(token, fid, 0);
+            }
+            RFS_OP_STATUS => {} // 3: modem ack -- consume
+            _ => eprintln!("rfs: unknown cmd={}", cmd),
+        }
+    }
+}
+
+fn file_size(f: &Option<File>) -> i64 {
+    match f {
+        Some(f) => f.metadata().map(|m| m.len() as i64).unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// poll(POLLIN, ms): >0 revents, 0 timeout, <0 error.
+fn poll_in(fd: std::os::unix::io::RawFd, ms: i32) -> i32 {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let r = unsafe { libc::poll(&mut pfd, 1, ms) };
+    if r < 0 {
+        return r;
+    }
+    if r == 0 {
+        return 0;
+    }
+    pfd.revents as i32
+}
+
+/// Serve the RFS port forever, reopening on error (fresh CP => fresh fid table).
+pub fn run(dev: &Path, verbose: bool) {
+    eprintln!("rfs: serving on {}", dev.display());
+    loop {
+        match OpenOptions::new().read(true).write(true).open(dev) {
+            Ok(f) => serve(Rfs::new(f, verbose)),
+            Err(e) => eprintln!("rfs: {}: {}, retrying", dev.display(), e),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn serve(mut rfs: Rfs) {
+    let fd = rfs.dev.as_raw_fd();
+    let mut frame = vec![0u8; FRAME_MAX];
+    loop {
+        let r = poll_in(fd, 5000);
+        if r < 0 {
+            break;
+        }
+        if r == 0 {
+            continue;
+        }
+        match rfs.dev.read(&mut frame) {
+            Ok(0) => break,
+            Ok(got) if got >= 8 => rfs.handle(&frame[..got]),
+            Ok(_) => {} // short frame, ignore
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+}

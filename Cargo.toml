@@ -12,6 +12,11 @@ path = "src/main.rs"
 
 [dependencies]
 prost = "0.14"
+# Tiny zero-dependency argument parser -- keeps the static binary small (clap's
+# derive would dominate the ~400 KB image).
+lexopt = "0.3"
+# Raw ioctl()/poll() for the boot module's std_dl handshake on /dev/umts_boot0.
+libc = "0.2"
 
 [build-dependencies]
 # protox is a pure-Rust protobuf compiler, so no system protoc is needed and the
