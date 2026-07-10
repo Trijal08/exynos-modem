@@ -35,9 +35,7 @@ use std::path::PathBuf;
 use std::thread;
 
 const DEFAULT_BOOT_DEV: &str = "/dev/umts_boot0";
-// WWAN_PORT_RFS on mainline today; becomes /dev/umts_rfs0 when the kernel
-// migrates the RFS port to a misc chardev (sd-modem-v2 cleanup).
-const DEFAULT_RFS_DEV: &str = "/dev/wwan0rfs0";
+const DEFAULT_RFS_DEV: &str = "/dev/umts_rfs0";
 const DEFAULT_OEM_DEV: &str = "/dev/umts_oem1";
 const DEFAULT_UECAP_DIR: &str = "/vendor/firmware/uecapconfig";
 
@@ -87,7 +85,7 @@ CP and serves rfs + oem on their default nodes.
   -v, --verbose          log decoded requests/replies on every channel
       --model MODEL       CP model to boot          (default 5300; supported: 5300)
       --boot-dev PATH     boot device node          (default /dev/umts_boot0)
-      --rfs-dev PATH      RFS port node             (default /dev/wwan0rfs0)
+      --rfs-dev PATH      RFS file channel node     (default /dev/umts_rfs0)
       --oem-gems-dev PATH oem/GEMS node             (default /dev/umts_oem1)
       --uecap-dir PATH    UE-cap config directory   (default /vendor/firmware/uecapconfig)
   -h, --help              show this help
