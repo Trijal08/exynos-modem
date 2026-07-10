@@ -128,6 +128,50 @@ fn toc_find(toc: &[u8], name: &str) -> Option<TocEntry> {
     None
 }
 
+/// Extract the firmware version from an INFO section: "info" magic at 0, a u32
+/// length at 0x10, the version string at 0x14 (e.g. "g5300t-251202-260127-...").
+fn parse_info_version(buf: &[u8]) -> Option<String> {
+    if buf.len() < 0x14 || &buf[..4] != b"info" {
+        return None;
+    }
+    let vlen = le32(&buf[0x10..]) as usize;
+    if 0x14 + vlen > buf.len() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&buf[0x14..0x14 + vlen]).into_owned())
+}
+
+/// The model token (before the first '-') must name the s5300, so we never
+/// stream the hardcoded s5300 stage layout at a different-generation modem.
+fn version_is_s5300(version: &str) -> bool {
+    version
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("5300")
+}
+
+/// Confirm modem.bin is an s5300 image before streaming it.  The section set,
+/// download order and stage numbers below are hardcoded for the s5300, so a
+/// mismatched image must be rejected rather than mis-streamed.
+fn verify_modem_is_s5300(img: &mut File, toc: &[u8]) -> io::Result<String> {
+    let info =
+        toc_find(toc, "INFO").ok_or_else(|| err("no INFO section -- unrecognised modem image"))?;
+    let mut buf = vec![0u8; info.size as usize];
+    img.seek(SeekFrom::Start(info.offset as u64))?;
+    img.read_exact(&mut buf).map_err(|_| err("INFO read fail"))?;
+    let version =
+        parse_info_version(&buf).ok_or_else(|| err("INFO unparseable -- unrecognised modem image"))?;
+    if !version_is_s5300(&version) {
+        return Err(err(format!(
+            "modem image is '{}', not an s5300 -- refusing to stream it",
+            version
+        )));
+    }
+    Ok(version)
+}
+
 fn ioctl_ptr(fd: RawFd, req: u32, arg: *mut libc::c_void) -> i32 {
     unsafe { libc::ioctl(fd, req as _, arg) }
 }
@@ -403,6 +447,10 @@ fn boot(dev_path: &Path) -> io::Result<File> {
     let mut toc = [0u8; TOC_BYTES];
     img.read_exact(&mut toc).map_err(|_| err("TOC read fail"))?;
 
+    // Reject a different-generation image before streaming the s5300 layout.
+    let version = verify_modem_is_s5300(&mut img, &toc)?;
+    eprintln!("boot: s5300 modem image {}", version);
+
     let boot = toc_find(&toc, "BOOT").ok_or_else(|| err("no BOOT in TOC"))?;
     if boot.size as usize > 0x20000 {
         return Err(err("oversized BOOT in TOC"));
@@ -553,6 +601,33 @@ mod tests {
         // cpsig: 64 bytes then a null terminator (the last byte of the struct).
         assert_eq!(&b[96..160], &cpsha);
         assert_eq!(b[160], 0);
+    }
+
+    #[test]
+    fn identifies_s5300_from_info() {
+        // Build an INFO section like tegu's: "info" magic, u32 len at 0x10, the
+        // version string at 0x14.
+        let ver = b"g5300t-251202-260127-B-14784800";
+        let mut info = Vec::new();
+        info.extend_from_slice(b"info\0\0\0\0"); // 0x00 magic
+        info.extend_from_slice(&[0u8; 4]); // 0x08
+        info.extend_from_slice(&0x50u32.to_le_bytes()); // 0x0c
+        info.extend_from_slice(&(ver.len() as u32).to_le_bytes()); // 0x10 len
+        info.extend_from_slice(ver); // 0x14 string
+
+        assert_eq!(
+            parse_info_version(&info).as_deref(),
+            Some("g5300t-251202-260127-B-14784800")
+        );
+        assert!(version_is_s5300("g5300t-251202-260127-B-14784800"));
+        // A different generation is rejected...
+        assert!(!version_is_s5300("g5400t-251202-260127-B-14784800"));
+        assert!(!version_is_s5300("g5123-000"));
+        // ...and a build number that merely contains 5300 does not false-accept
+        // (only the model token before the first '-' is checked).
+        assert!(!version_is_s5300("g5124-53000000"));
+        // Bad magic is unparseable.
+        assert!(parse_info_version(b"xxxx\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").is_none());
     }
 
     #[test]
