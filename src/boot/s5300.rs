@@ -1,0 +1,340 @@
+//! s5300-specific CP boot: brings the cold Exynos-5300 to ONLINE on the boot
+//! node, as a recipe over the shared std_dl transport in super::common.
+//!
+//! Ported from modem/cbd-lite.c (RE'd from the vendor `cbd`).  The sequence:
+//! build the handover, verify the image is an s5300, then HANDOVER_BLOCK_INFO +
+//! POWER_ON + LOAD_CP_IMAGE (PBL) + START_CP_BOOTLOADER, then a std_dl download
+//! of TOC/MAIN/VSS/APM (from modem.bin) + NV_NORM/NV_PROT/REPLAY (separate
+//! files) as stages 1..7, then a 0xa400 finish and COMPLETE_NORMAL_BOOTUP.
+//!
+//! Upstream-ideal is kernel-driven boot via request_firmware (like MHI); kept in
+//! userspace for now so the driver stays transport-only (see exynos-modem-daemon.md §1.2).
+
+use std::fs::File;
+use std::io::{self, Read, Seek, SeekFrom};
+use std::os::unix::io::AsRawFd;
+use std::path::Path;
+use std::time::Duration;
+
+use super::common::*;
+
+const HANDOVER_SIZE: usize = 161; // sizeof(t_handover_block_info)
+
+/// Read the factory image + per-device NV straight from the mounted vendor
+/// partitions -- the same paths /vendor/bin/cbd uses -- so nothing device-
+/// specific is baked into the initramfs.
+const MODEM_PATH: &str = "/mnt/vendor/modem_img/images/default/modem.bin";
+// Optional baked blob, used only as a bring-up cross-check
+// (check_handover_against_baked): the block is built live from runtime sources
+// now, so no per-device blob needs to be staged.
+const HANDOVER_PATH: &str = "/lib/firmware/tegu/cp_handover.bin";
+
+// Runtime handover sources (§5b).  The IMEIs are injected into /chosen by the
+// Android bootloader; cpsha is a factory blob on the persist partition.
+const IMEI1_PATH: &str = "/proc/device-tree/chosen/config/imei1";
+const IMEI2_PATH: &str = "/proc/device-tree/chosen/config/imei2";
+const CPSHA_PATH: &str = "/mnt/vendor/persist/modem/cpsha";
+// The HW/RF-variant identifiers (platform/major/minor/modem_sku/modem_hw/rf_sub/
+// rfid/product/stage/variant) are 4-byte big-endian cells under here.
+const PLAT_DIR: &str = "/proc/device-tree/chosen/plat";
+
+/// modem.bin sections streamed after TOC (stage 1), in download order.
+const IMAGE_SECS: [&str; 3] = ["MAIN", "VSS", "APM"];
+/// Per-device sections streamed from separate vendor files after the modem.bin
+/// sections (hw-captured cbd order).  REPLAY is regenerated fresh each boot by
+/// the init into tmpfs (MAIN rejects a stale on-disk archive).
+const NV_SECS: [(&str, &str); 3] = [
+    ("NV_NORM", "/mnt/vendor/efs/nv_normal.bin"),
+    ("NV_PROT", "/mnt/vendor/efs/nv_protected.bin"),
+    ("REPLAY", "/tmp/replay_region.bin"),
+];
+
+/// The model token (before the first '-') must name the s5300, so we never
+/// stream the hardcoded s5300 stage layout at a different-generation modem.
+fn version_is_s5300(version: &str) -> bool {
+    version
+        .split('-')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .contains("5300")
+}
+
+/// Confirm modem.bin is an s5300 image (its INFO version names the s5300) before
+/// streaming the hardcoded s5300 section/stage layout at the CP.
+fn verify_modem_is_s5300(img: &mut File, toc: &[u8]) -> io::Result<String> {
+    let info =
+        toc_find(toc, "INFO").ok_or_else(|| err("no INFO section -- unrecognised modem image"))?;
+    let mut buf = vec![0u8; info.size as usize];
+    img.seek(SeekFrom::Start(info.offset as u64))?;
+    img.read_exact(&mut buf).map_err(|_| err("INFO read fail"))?;
+    let version = parse_info_version(&buf)
+        .ok_or_else(|| err("INFO unparseable -- unrecognised modem image"))?;
+    if !version_is_s5300(&version) {
+        return Err(err(format!(
+            "modem image is '{}', not an s5300 -- refusing to stream it",
+            version
+        )));
+    }
+    Ok(version)
+}
+
+/// The HW/RF-variant identifiers the handover block carries, read from
+/// chosen/plat/* (the same ones the CP later keys RF selection on).
+struct PlatIds {
+    platform: u32,
+    major: u32,
+    minor: u32,
+    modem_sku: u32,
+    modem_hw: u32,
+    rf_sub: u32,
+    rfid: u32,
+    product: u32,
+    stage: u32,
+    variant: u32,
+}
+
+/// Build the 161-byte t_handover_block_info from runtime sources (§5b).  Only
+/// imei1/imei2 (cpid) and cpsha (cpsig) are device-specific; the variant
+/// identifiers come from chosen/plat/*.  reserved[3]=0 -- the 0x6816544d seen on
+/// a baked blob is a userdebug-only debug marker the CP ignores.  Bails with a
+/// descriptive error if any source is missing (nothing is silently defaulted).
+fn build_handover() -> io::Result<Vec<u8>> {
+    let plat = |name: &str| -> io::Result<u32> {
+        let path = format!("{}/{}", PLAT_DIR, name);
+        read_dt_u32_be(&path).ok_or_else(|| err(format!("missing/invalid {}", path)))
+    };
+    let ids = PlatIds {
+        platform: plat("platform")?,
+        major: plat("major")?,
+        minor: plat("minor")?,
+        modem_sku: plat("modem_sku")?,
+        modem_hw: plat("modem_hw")?,
+        rf_sub: plat("rf_sub")?,
+        rfid: plat("rfid")?,
+        product: plat("product")?,
+        stage: plat("stage")?,
+        variant: plat("variant")?,
+    };
+    let imei1 = read_dt_string(IMEI1_PATH).ok_or_else(|| err(format!("missing {}", IMEI1_PATH)))?;
+    let imei2 = read_dt_string(IMEI2_PATH).ok_or_else(|| err(format!("missing {}", IMEI2_PATH)))?;
+    let cpsha = std::fs::read(CPSHA_PATH).map_err(|e| err(format!("{}: {}", CPSHA_PATH, e)))?;
+    if cpsha.len() < 64 {
+        return Err(err(format!(
+            "{} too short ({} bytes, need 64)",
+            CPSHA_PATH,
+            cpsha.len()
+        )));
+    }
+    Ok(assemble_handover(&ids, &imei1, &imei2, &cpsha))
+}
+
+/// Lay out the 161-byte block.  Field offsets are §5b of exynos-modem-daemon.md;
+/// version=1 and revision/cpinfo/reserved[3]=0 are firmware constants (no
+/// chosen/plat node backs them).
+fn assemble_handover(ids: &PlatIds, imei1: &[u8], imei2: &[u8], cpsha: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; HANDOVER_SIZE];
+    put_u32(&mut b, 0, 1); // version (constant)
+    put_u32(&mut b, 4, ids.platform); // project_id
+    // revision @8 = 0 (no chosen/plat node on tegu)
+    put_u32(&mut b, 12, ids.major); // major_id
+    put_u32(&mut b, 16, ids.minor); // minor_id
+    put_u32(&mut b, 20, ids.modem_sku); // modem_sku
+    put_u32(&mut b, 24, ids.modem_hw); // modem_hw
+    // cpinfo @28,32,36 = 0
+    put_u32(&mut b, 40, ids.rf_sub); // rf_sub
+    put_u32(&mut b, 44, ids.rfid); // rf_config
+    put_u32(&mut b, 48, ids.product); // reserved[0]
+    put_u32(&mut b, 52, ids.stage); // reserved[1]
+    put_u32(&mut b, 56, ids.variant); // reserved[2]
+    // reserved[3] @60 = 0 (production; the userdebug 0x6816544d marker is dropped)
+    put_cstr(&mut b, 64, 16, imei1); // cpid[0]
+    put_cstr(&mut b, 80, 16, imei2); // cpid[1]
+    let n = cpsha.len().min(64);
+    b[96..96 + n].copy_from_slice(&cpsha[..n]); // cpsig (64 hex + trailing \0)
+    b
+}
+
+/// Bring-up aid: compare a built block against a staged baked cp_handover.bin (if
+/// present) -- the only expected difference is reserved[3] (baked userdebug
+/// 0x6816544d vs our production 0).  Anything else means a runtime source is off.
+fn check_handover_against_baked(built: &[u8]) {
+    let Ok(baked) = std::fs::read(HANDOVER_PATH) else {
+        return;
+    };
+    if baked.len() < HANDOVER_SIZE {
+        return;
+    }
+    let diffs: Vec<usize> = (0..HANDOVER_SIZE).filter(|&i| built[i] != baked[i]).collect();
+    if diffs.is_empty() {
+        eprintln!("boot: dynamic handover byte-identical to baked blob");
+    } else if diffs.iter().all(|&i| (60..64).contains(&i)) {
+        eprintln!("boot: dynamic handover matches baked except reserved[3] (expected)");
+    } else {
+        eprintln!(
+            "boot: WARNING dynamic handover differs from baked at offsets {:?}",
+            diffs
+        );
+    }
+}
+
+fn boot(dev_path: &Path) -> io::Result<File> {
+    // Build the handover first so a missing device input (imei/cpsha/plat id)
+    // fails fast, before touching the 100 MB image.
+    let ho = build_handover()?;
+    eprintln!("boot: built handover block from runtime sources");
+    check_handover_against_baked(&ho);
+
+    let mut img =
+        File::open(MODEM_PATH).map_err(|e| err(format!("cannot open {}: {}", MODEM_PATH, e)))?;
+    let mut toc = [0u8; TOC_BYTES];
+    img.read_exact(&mut toc).map_err(|_| err("TOC read fail"))?;
+
+    // Reject a different-generation image before streaming the s5300 layout.
+    let version = verify_modem_is_s5300(&mut img, &toc)?;
+    eprintln!("boot: s5300 modem image {}", version);
+
+    let boot = toc_find(&toc, "BOOT").ok_or_else(|| err("no BOOT in TOC"))?;
+    if boot.size as usize > 0x20000 {
+        return Err(err("oversized BOOT in TOC"));
+    }
+    let mut pbl = vec![0u8; boot.size as usize];
+    img.seek(SeekFrom::Start(boot.offset as u64))?;
+    img.read_exact(&mut pbl).map_err(|_| err("BOOT read fail"))?;
+    eprintln!("boot: BOOT {:#x} bytes @ file {:#x}", boot.size, boot.offset);
+
+    let mut dev = open_boot_dev(dev_path)?;
+    let fd = dev.as_raw_fd();
+    eprintln!("boot: opened {}", dev_path.display());
+
+    stage_handover(fd, &ho);
+    power_on(fd)?;
+    load_cp_image(fd, &pbl, boot.load)?;
+    start_bootloader(fd)?;
+
+    // The cold CP now runs its SIT download server.  cbd streams 7 sections with
+    // a sequential stage nibble 1..7, then a 0xa400 finish: TOC(1)/MAIN(2)/
+    // VSS(3)/APM(4) from modem.bin, then NV_NORM(5)/NV_PROT(6)/REPLAY(7).
+    let mut frame = vec![0u8; 12 + MSS];
+    let toc0 = toc_entry(&toc, 0).1;
+    dl_section(&mut dev, fd, &mut img, toc0.offset, toc0.size, 1, 0, &mut frame)?;
+    for (s, name) in IMAGE_SECS.iter().enumerate() {
+        let e = toc_find(&toc, name).ok_or_else(|| err(format!("missing TOC section {}", name)))?;
+        let crc = if s == 0 { e.crc } else { 0 }; // CRC-verify MAIN only
+        dl_section(&mut dev, fd, &mut img, e.offset, e.size, 2 + s as u32, crc, &mut frame)?;
+    }
+    for (s, (toc_name, path)) in NV_SECS.iter().enumerate() {
+        let e = toc_find(&toc, toc_name)
+            .ok_or_else(|| err(format!("missing TOC section {}", toc_name)))?;
+        let mut nv = File::open(path).map_err(|e| err(format!("cannot open {}: {}", path, e)))?;
+        dl_section(&mut dev, fd, &mut nv, 0, e.size, 5 + s as u32, 0, &mut frame)?;
+    }
+
+    // IOCTL_REQ_SECURITY is a SHMEM-modem step; on our LINKDEV_PCIE s5300 cpif
+    // never assigns ld->security_req so cbd never calls it -- the discrete CP
+    // self-verifies in BL1 (RSA + anti-rollback) and via the per-section CRC.
+
+    finish(&mut dev, fd)?;
+    eprintln!("boot: images streamed");
+
+    complete_bootup(fd)?;
+    // The CP transitions to ONLINE on its own from here; no need to poll status.
+    // (A future crash monitor can poll IOCTL_GET_CP_STATUS and reload on a fault.)
+    eprintln!("boot: CP boot complete, holding boot fd");
+    Ok(dev)
+}
+
+/// Boot the CP once, then hold the boot fd open forever (closing it can reset
+/// the CP).  A boot failure is logged; the other channels keep running.
+pub fn run(dev: &Path) {
+    eprintln!("boot: booting s5300 CP on {}", dev.display());
+    match boot(dev) {
+        Ok(_held) => loop {
+            std::thread::sleep(Duration::from_secs(3600));
+        },
+        Err(e) => eprintln!("boot: FAILED: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::boot::common::le32;
+
+    fn le32_at(b: &[u8], off: usize) -> u32 {
+        le32(&b[off..])
+    }
+
+    // Distinct per-field values so a swapped offset is caught.
+    const IDS: PlatIds = PlatIds {
+        platform: 0x06,
+        major: 0x11,
+        minor: 0x12,
+        modem_sku: 0x20,
+        modem_hw: 0x24,
+        rf_sub: 0x28,
+        rfid: 0x2c,
+        product: 0x30,
+        stage: 0x34,
+        variant: 0x38,
+    };
+
+    #[test]
+    fn handover_layout_matches_5b() {
+        let imei1 = b"123456789012345";
+        let imei2 = b"123456789012346";
+        let cpsha = [b'a'; 64];
+        let b = assemble_handover(&IDS, imei1, imei2, &cpsha);
+
+        assert_eq!(b.len(), HANDOVER_SIZE); // 161
+        // Constants.
+        assert_eq!(le32_at(&b, 0), 1); // version
+        assert_eq!(le32_at(&b, 8), 0); // revision (no plat node)
+        assert_eq!(le32_at(&b, 28), 0); // cpinfo[0]
+        assert_eq!(le32_at(&b, 32), 0); // cpinfo[1]
+        assert_eq!(le32_at(&b, 36), 0); // cpinfo[2]
+        assert_eq!(le32_at(&b, 60), 0); // reserved[3] (production, not the userdebug marker)
+        // Each chosen/plat identifier lands at its handover offset (§5b).
+        assert_eq!(le32_at(&b, 4), IDS.platform); // project_id
+        assert_eq!(le32_at(&b, 12), IDS.major); // major_id
+        assert_eq!(le32_at(&b, 16), IDS.minor); // minor_id
+        assert_eq!(le32_at(&b, 20), IDS.modem_sku); // modem_sku
+        assert_eq!(le32_at(&b, 24), IDS.modem_hw); // modem_hw
+        assert_eq!(le32_at(&b, 40), IDS.rf_sub); // rf_sub
+        assert_eq!(le32_at(&b, 44), IDS.rfid); // rf_config
+        assert_eq!(le32_at(&b, 48), IDS.product); // reserved[0]
+        assert_eq!(le32_at(&b, 52), IDS.stage); // reserved[1]
+        assert_eq!(le32_at(&b, 56), IDS.variant); // reserved[2]
+        // cpid[0]/cpid[1]: 15-digit IMEI, null-padded in a 16-byte field.
+        assert_eq!(&b[64..79], imei1);
+        assert_eq!(b[79], 0);
+        assert_eq!(&b[80..95], imei2);
+        assert_eq!(b[95], 0);
+        // cpsig: 64 bytes then a null terminator (the last byte of the struct).
+        assert_eq!(&b[96..160], &cpsha);
+        assert_eq!(b[160], 0);
+    }
+
+    #[test]
+    fn model_token_gates_generation() {
+        assert!(version_is_s5300("g5300t-251202-260127-B-14784800"));
+        // A different generation is rejected...
+        assert!(!version_is_s5300("g5400t-251202-260127-B-14784800"));
+        assert!(!version_is_s5300("g5123-000"));
+        // ...and a build number that merely contains 5300 does not false-accept
+        // (only the model token before the first '-' is checked).
+        assert!(!version_is_s5300("g5124-53000000"));
+    }
+
+    #[test]
+    fn handover_truncates_overlong_imei() {
+        // A field never overflows and stays null-terminated even for a 16-char
+        // input (put_cstr caps at cap-1 = 15).
+        let long = b"1234567890123450000";
+        let b = assemble_handover(&IDS, long, b"", &[0u8; 64]);
+        assert_eq!(&b[64..79], &long[..15]);
+        assert_eq!(b[79], 0);
+        // Empty imei2 leaves the field all-zero.
+        assert!(b[80..96].iter().all(|&c| c == 0));
+    }
+}

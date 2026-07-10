@@ -18,8 +18,9 @@
 //! draining when the CP reaches ONLINE (a request lost to a late-opened node
 //! stalls the CP).
 //!
-//! Usage: exynos-modem [-v] [--boot-dev PATH|none] [--rfs-dev PATH|none]
-//!                     [--oem-gems-dev PATH|none] [--uecap-dir PATH]
+//! Usage: exynos-modem [-v] [--model MODEL] [--boot-dev PATH|none]
+//!                     [--rfs-dev PATH|none] [--oem-gems-dev PATH|none]
+//!                     [--uecap-dir PATH]
 //!   With no arguments it runs all three on their default nodes.  `none`
 //!   disables that channel (e.g. --boot-dev none if the kernel driver boots the
 //!   CP itself, keeping only the rfs+oem handlers).
@@ -69,6 +70,7 @@ fn parse_dev(v: OsString) -> Dev {
 }
 
 struct Config {
+    model: boot::Model,
     boot: Dev,
     rfs: Dev,
     oem: Dev,
@@ -83,6 +85,7 @@ Runs the Exynos s5300 modem's userspace channels; with no options it boots the
 CP and serves rfs + oem on their default nodes.
 
   -v, --verbose          log decoded requests/replies on every channel
+      --model MODEL       CP model to boot          (default 5300; supported: 5300)
       --boot-dev PATH     boot device node          (default /dev/umts_boot0)
       --rfs-dev PATH      RFS port node             (default /dev/wwan0rfs0)
       --oem-gems-dev PATH oem/GEMS node             (default /dev/umts_oem1)
@@ -96,6 +99,7 @@ fn parse_args() -> Config {
     use lexopt::prelude::*;
 
     let mut cfg = Config {
+        model: boot::Model::S5300,
         boot: Dev::Default,
         rfs: Dev::Default,
         oem: Dev::Default,
@@ -121,6 +125,23 @@ fn parse_args() -> Config {
                 println!("{}", HELP);
                 std::process::exit(0);
             }
+            Long("model") => match parser.value() {
+                Ok(v) => match boot::Model::parse(&v.to_string_lossy()) {
+                    Some(m) => {
+                        cfg.model = m;
+                        Ok(())
+                    }
+                    None => {
+                        eprintln!(
+                            "exynos-modem: unsupported --model {:?} (supported: {})",
+                            v,
+                            boot::Model::SUPPORTED
+                        );
+                        std::process::exit(2);
+                    }
+                },
+                Err(e) => Err(e),
+            },
             Long("boot-dev") => parser.value().map(|v| cfg.boot = parse_dev(v)),
             Long("rfs-dev") => parser.value().map(|v| cfg.rfs = parse_dev(v)),
             Long("oem-gems-dev") => parser.value().map(|v| cfg.oem = parse_dev(v)),
@@ -139,6 +160,7 @@ fn main() {
     let cfg = parse_args();
     let verbose = cfg.verbose;
     let uecap_dir = cfg.uecap_dir;
+    let model = cfg.model;
 
     let mut handles = Vec::new();
 
@@ -151,7 +173,7 @@ fn main() {
         handles.push(thread::spawn(move || rfs::run(&dev, verbose)));
     }
     if let Some(dev) = cfg.boot.resolve(DEFAULT_BOOT_DEV) {
-        handles.push(thread::spawn(move || boot::run(&dev)));
+        handles.push(thread::spawn(move || boot::run(model, &dev)));
     }
 
     if handles.is_empty() {
