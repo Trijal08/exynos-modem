@@ -37,6 +37,8 @@ const MAGIC: u32 = b'o' as u32;
 const IOCTL_POWER_ON: u32 = io(MAGIC, 0x19);
 const IOCTL_START_CP_BOOTLOADER: u32 = iow(MAGIC, 0x22, 4); // sizeof(boot_mode)
 const IOCTL_COMPLETE_NORMAL_BOOTUP: u32 = io(MAGIC, 0x23);
+// Reserved for future crash detection (poll status -> reload the CP on a crash).
+#[allow(dead_code)]
 const IOCTL_GET_CP_STATUS: u32 = io(MAGIC, 0x27);
 const IOCTL_LOAD_CP_IMAGE: u32 = iow(MAGIC, 0x40, 28); // sizeof(cp_image), packed
 const IOCTL_HANDOVER_BLOCK_INFO: u32 = io(MAGIC, 0x57);
@@ -348,13 +350,9 @@ fn boot(dev_path: &Path) -> io::Result<File> {
     eprintln!("boot: images streamed");
 
     step_none(fd, IOCTL_COMPLETE_NORMAL_BOOTUP, "IOCTL_COMPLETE_NORMAL_BOOTUP")?;
-
-    for i in 0..30 {
-        let st = ioctl_none(fd, IOCTL_GET_CP_STATUS);
-        eprintln!("boot: cp_status[{}] = {}", i, st);
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    eprintln!("boot: done, holding fd open");
+    // The CP transitions to ONLINE on its own from here; no need to poll status.
+    // (A future crash monitor can poll IOCTL_GET_CP_STATUS and reload on a fault.)
+    eprintln!("boot: CP boot complete, holding boot fd");
     Ok(dev)
 }
 

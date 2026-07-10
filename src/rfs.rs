@@ -246,7 +246,9 @@ impl Rfs {
                 }
                 self.open_fid(fid);
                 let size = self.files[fid as usize].size;
-                eprintln!("rfs: OPEN_FID fid={} size={}", fid, size);
+                if self.verbose {
+                    eprintln!("rfs: OPEN_FID fid={} size={}", fid, size);
+                }
                 self.op_status(token, fid, size as u32);
             }
             RFS_IO_REQUEST => {
@@ -258,10 +260,12 @@ impl Rfs {
                 let off = le32(&f[0xc..]);
                 let iolen = le32(&f[0x10..]);
                 let iotype = le32(&f[0x14..]);
-                eprintln!(
-                    "rfs:   IO_REQ fid={} off={} len={} type={}",
-                    fid, off, iolen, iotype
-                );
+                if self.verbose {
+                    eprintln!(
+                        "rfs:   IO_REQ fid={} off={} len={} type={}",
+                        fid, off, iolen, iotype
+                    );
+                }
                 // NV files (1/2/3) are implicitly open in downstream rfsd, so
                 // the CP may IO_REQUEST them without a preceding OPEN_FID.  Open
                 // on demand (read source = factory RO nv_*.bin).
@@ -282,7 +286,9 @@ impl Rfs {
                     let e = &mut self.files[fid as usize];
                     e.roff = off as i64;
                     e.rremain = iolen as i64;
-                    eprintln!("rfs: IO read fid={} len={}", fid, iolen);
+                    if self.verbose {
+                        eprintln!("rfs: IO read fid={} len={}", fid, iolen);
+                    }
                     self.read_step(fid);
                 } else if iotype == IO_WRITE {
                     // tmpfs sink -- no rw vendor mount (see module header).
@@ -296,7 +302,9 @@ impl Rfs {
                     e.wfd = sink;
                     e.woff = off as i64;
                     e.wremain = iolen as i64;
-                    eprintln!("rfs: IO write fid={} len={} -> tmpfs", fid, iolen);
+                    if self.verbose {
+                        eprintln!("rfs: IO write fid={} len={} -> tmpfs", fid, iolen);
+                    }
                     self.write_req(fid);
                 } else {
                     self.op_status(token, fid, 0);
