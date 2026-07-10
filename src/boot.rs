@@ -52,10 +52,19 @@ const TOC_BYTES: usize = 0x400; // 32 records x 32 bytes
 /// partitions -- the same paths /vendor/bin/cbd uses -- so nothing device-
 /// specific is baked into the initramfs.
 const MODEM_PATH: &str = "/mnt/vendor/modem_img/images/default/modem.bin";
-// TODO(§5b): build the handover block at runtime from chosen/config/imei{1,2} +
-// chosen/plat/* + /mnt/vendor/persist/modem/cpsha (reserved[3]=0) instead of
-// baking a per-device blob.  For now consume the same file cbd-lite did.
+// Optional baked blob, used only as a bring-up cross-check
+// (check_handover_against_baked): the block is built live from runtime sources
+// now, so no per-device blob needs to be staged.
 const HANDOVER_PATH: &str = "/lib/firmware/tegu/cp_handover.bin";
+
+// Runtime handover sources (§5b).  The IMEIs are injected into /chosen by the
+// Android bootloader; cpsha is a factory blob on the persist partition.
+const IMEI1_PATH: &str = "/proc/device-tree/chosen/config/imei1";
+const IMEI2_PATH: &str = "/proc/device-tree/chosen/config/imei2";
+const CPSHA_PATH: &str = "/mnt/vendor/persist/modem/cpsha";
+// The HW/RF-variant identifiers (platform/major/minor/modem_sku/modem_hw/rf_sub/
+// rfid/product/stage/variant) are 4-byte big-endian cells under here.
+const PLAT_DIR: &str = "/proc/device-tree/chosen/plat";
 
 /// modem.bin sections streamed after TOC (stage 1), in download order.
 const IMAGE_SECS: [&str; 3] = ["MAIN", "VSS", "APM"];
@@ -258,7 +267,137 @@ fn dl_section(
     Ok(())
 }
 
+fn put_u32(b: &mut [u8], off: usize, v: u32) {
+    b[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+/// Copy a C string into a fixed field, null-padded (buffer is pre-zeroed, so the
+/// field is always null-terminated as long as s is shorter than cap).
+fn put_cstr(b: &mut [u8], off: usize, cap: usize, s: &[u8]) {
+    let n = s.len().min(cap - 1);
+    b[off..off + n].copy_from_slice(&s[..n]);
+}
+
+/// Read a device-tree string property, stripped of its null terminator + padding.
+fn read_dt_string(path: &str) -> Option<Vec<u8>> {
+    let raw = std::fs::read(path).ok()?;
+    let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
+    let trimmed = raw[..end].trim_ascii();
+    (!trimmed.is_empty()).then(|| trimmed.to_vec())
+}
+
+/// Read a 4-byte big-endian device-tree cell (chosen/plat/*).
+fn read_dt_u32_be(path: &str) -> Option<u32> {
+    let raw = std::fs::read(path).ok()?;
+    (raw.len() == 4).then(|| u32::from_be_bytes([raw[0], raw[1], raw[2], raw[3]]))
+}
+
+/// The HW/RF-variant identifiers the handover block carries, read from
+/// chosen/plat/* (the same ones the CP later keys RF selection on).
+struct PlatIds {
+    platform: u32,
+    major: u32,
+    minor: u32,
+    modem_sku: u32,
+    modem_hw: u32,
+    rf_sub: u32,
+    rfid: u32,
+    product: u32,
+    stage: u32,
+    variant: u32,
+}
+
+/// Build the 161-byte t_handover_block_info from runtime sources (§5b).  Only
+/// imei1/imei2 (cpid) and cpsha (cpsig) are device-specific; the variant
+/// identifiers come from chosen/plat/*.  reserved[3]=0 -- the 0x6816544d seen on
+/// a baked blob is a userdebug-only debug marker the CP ignores.  Bails with a
+/// descriptive error if any source is missing (nothing is silently defaulted).
+fn build_handover() -> io::Result<Vec<u8>> {
+    let plat = |name: &str| -> io::Result<u32> {
+        let path = format!("{}/{}", PLAT_DIR, name);
+        read_dt_u32_be(&path).ok_or_else(|| err(format!("missing/invalid {}", path)))
+    };
+    let ids = PlatIds {
+        platform: plat("platform")?,
+        major: plat("major")?,
+        minor: plat("minor")?,
+        modem_sku: plat("modem_sku")?,
+        modem_hw: plat("modem_hw")?,
+        rf_sub: plat("rf_sub")?,
+        rfid: plat("rfid")?,
+        product: plat("product")?,
+        stage: plat("stage")?,
+        variant: plat("variant")?,
+    };
+    let imei1 = read_dt_string(IMEI1_PATH).ok_or_else(|| err(format!("missing {}", IMEI1_PATH)))?;
+    let imei2 = read_dt_string(IMEI2_PATH).ok_or_else(|| err(format!("missing {}", IMEI2_PATH)))?;
+    let cpsha = std::fs::read(CPSHA_PATH).map_err(|e| err(format!("{}: {}", CPSHA_PATH, e)))?;
+    if cpsha.len() < 64 {
+        return Err(err(format!(
+            "{} too short ({} bytes, need 64)",
+            CPSHA_PATH,
+            cpsha.len()
+        )));
+    }
+    Ok(assemble_handover(&ids, &imei1, &imei2, &cpsha))
+}
+
+/// Lay out the 161-byte block.  Field offsets are §5b of exynos-modem-daemon.md;
+/// version=1 and revision/cpinfo/reserved[3]=0 are firmware constants (no
+/// chosen/plat node backs them).
+fn assemble_handover(ids: &PlatIds, imei1: &[u8], imei2: &[u8], cpsha: &[u8]) -> Vec<u8> {
+    let mut b = vec![0u8; HANDOVER_SIZE];
+    put_u32(&mut b, 0, 1); // version (constant)
+    put_u32(&mut b, 4, ids.platform); // project_id
+    // revision @8 = 0 (no chosen/plat node on tegu)
+    put_u32(&mut b, 12, ids.major); // major_id
+    put_u32(&mut b, 16, ids.minor); // minor_id
+    put_u32(&mut b, 20, ids.modem_sku); // modem_sku
+    put_u32(&mut b, 24, ids.modem_hw); // modem_hw
+    // cpinfo @28,32,36 = 0
+    put_u32(&mut b, 40, ids.rf_sub); // rf_sub
+    put_u32(&mut b, 44, ids.rfid); // rf_config
+    put_u32(&mut b, 48, ids.product); // reserved[0]
+    put_u32(&mut b, 52, ids.stage); // reserved[1]
+    put_u32(&mut b, 56, ids.variant); // reserved[2]
+    // reserved[3] @60 = 0 (production; the userdebug 0x6816544d marker is dropped)
+    put_cstr(&mut b, 64, 16, imei1); // cpid[0]
+    put_cstr(&mut b, 80, 16, imei2); // cpid[1]
+    let n = cpsha.len().min(64);
+    b[96..96 + n].copy_from_slice(&cpsha[..n]); // cpsig (64 hex + trailing \0)
+    b
+}
+
+/// Bring-up aid: compare a built block against a staged baked cp_handover.bin (if
+/// present) -- the only expected difference is reserved[3] (baked userdebug
+/// 0x6816544d vs our production 0).  Anything else means a runtime source is off.
+fn check_handover_against_baked(built: &[u8]) {
+    let Ok(baked) = std::fs::read(HANDOVER_PATH) else {
+        return;
+    };
+    if baked.len() < HANDOVER_SIZE {
+        return;
+    }
+    let diffs: Vec<usize> = (0..HANDOVER_SIZE).filter(|&i| built[i] != baked[i]).collect();
+    if diffs.is_empty() {
+        eprintln!("boot: dynamic handover byte-identical to baked blob");
+    } else if diffs.iter().all(|&i| (60..64).contains(&i)) {
+        eprintln!("boot: dynamic handover matches baked except reserved[3] (expected)");
+    } else {
+        eprintln!(
+            "boot: WARNING dynamic handover differs from baked at offsets {:?}",
+            diffs
+        );
+    }
+}
+
 fn boot(dev_path: &Path) -> io::Result<File> {
+    // Build the handover first so a missing device input (imei/cpsha/plat id)
+    // fails fast, before touching the 100 MB image.
+    let ho = build_handover()?;
+    eprintln!("boot: built handover block from runtime sources");
+    check_handover_against_baked(&ho);
+
     let mut img = File::open(MODEM_PATH)
         .map_err(|e| err(format!("cannot open {}: {}", MODEM_PATH, e)))?;
     let mut toc = [0u8; TOC_BYTES];
@@ -273,11 +412,6 @@ fn boot(dev_path: &Path) -> io::Result<File> {
     img.read_exact(&mut pbl).map_err(|_| err("BOOT read fail"))?;
     eprintln!("boot: BOOT {:#x} bytes @ file {:#x}", boot.size, boot.offset);
 
-    // Handover blob is optional; the kernel copies HANDOVER_SIZE bytes.
-    let ho = std::fs::read(HANDOVER_PATH)
-        .ok()
-        .filter(|v| v.len() >= HANDOVER_SIZE);
-
     let mut dev = OpenOptions::new()
         .read(true)
         .write(true)
@@ -286,18 +420,13 @@ fn boot(dev_path: &Path) -> io::Result<File> {
     let fd = dev.as_raw_fd();
     eprintln!("boot: opened {}", dev_path.display());
 
-    match &ho {
-        Some(ho) => {
-            // Best-effort like cbd (return ignored).
-            let _ = step_ptr(
-                fd,
-                IOCTL_HANDOVER_BLOCK_INFO,
-                ho.as_ptr() as *mut libc::c_void,
-                "IOCTL_HANDOVER_BLOCK_INFO",
-            );
-        }
-        None => eprintln!("boot: no handover blob, skipping"),
-    }
+    // Stage the handover block (best-effort ioctl like cbd, return ignored).
+    let _ = step_ptr(
+        fd,
+        IOCTL_HANDOVER_BLOCK_INFO,
+        ho.as_ptr() as *mut libc::c_void,
+        "IOCTL_HANDOVER_BLOCK_INFO",
+    );
 
     step_none(fd, IOCTL_POWER_ON, "IOCTL_POWER_ON")?;
 
@@ -365,5 +494,76 @@ pub fn run(dev: &Path) {
             std::thread::sleep(Duration::from_secs(3600));
         },
         Err(e) => eprintln!("boot: FAILED: {}", e),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn le32_at(b: &[u8], off: usize) -> u32 {
+        le32(&b[off..])
+    }
+
+    // Distinct per-field values so a swapped offset is caught.
+    const IDS: PlatIds = PlatIds {
+        platform: 0x06,
+        major: 0x11,
+        minor: 0x12,
+        modem_sku: 0x20,
+        modem_hw: 0x24,
+        rf_sub: 0x28,
+        rfid: 0x2c,
+        product: 0x30,
+        stage: 0x34,
+        variant: 0x38,
+    };
+
+    #[test]
+    fn handover_layout_matches_5b() {
+        let imei1 = b"123456789012345";
+        let imei2 = b"123456789012346";
+        let cpsha = [b'a'; 64];
+        let b = assemble_handover(&IDS, imei1, imei2, &cpsha);
+
+        assert_eq!(b.len(), HANDOVER_SIZE); // 161
+        // Constants.
+        assert_eq!(le32_at(&b, 0), 1); // version
+        assert_eq!(le32_at(&b, 8), 0); // revision (no plat node)
+        assert_eq!(le32_at(&b, 28), 0); // cpinfo[0]
+        assert_eq!(le32_at(&b, 32), 0); // cpinfo[1]
+        assert_eq!(le32_at(&b, 36), 0); // cpinfo[2]
+        assert_eq!(le32_at(&b, 60), 0); // reserved[3] (production, not the userdebug marker)
+        // Each chosen/plat identifier lands at its handover offset (§5b).
+        assert_eq!(le32_at(&b, 4), IDS.platform); // project_id
+        assert_eq!(le32_at(&b, 12), IDS.major); // major_id
+        assert_eq!(le32_at(&b, 16), IDS.minor); // minor_id
+        assert_eq!(le32_at(&b, 20), IDS.modem_sku); // modem_sku
+        assert_eq!(le32_at(&b, 24), IDS.modem_hw); // modem_hw
+        assert_eq!(le32_at(&b, 40), IDS.rf_sub); // rf_sub
+        assert_eq!(le32_at(&b, 44), IDS.rfid); // rf_config
+        assert_eq!(le32_at(&b, 48), IDS.product); // reserved[0]
+        assert_eq!(le32_at(&b, 52), IDS.stage); // reserved[1]
+        assert_eq!(le32_at(&b, 56), IDS.variant); // reserved[2]
+        // cpid[0]/cpid[1]: 15-digit IMEI, null-padded in a 16-byte field.
+        assert_eq!(&b[64..79], imei1);
+        assert_eq!(b[79], 0);
+        assert_eq!(&b[80..95], imei2);
+        assert_eq!(b[95], 0);
+        // cpsig: 64 bytes then a null terminator (the last byte of the struct).
+        assert_eq!(&b[96..160], &cpsha);
+        assert_eq!(b[160], 0);
+    }
+
+    #[test]
+    fn handover_truncates_overlong_imei() {
+        // A field never overflows and stays null-terminated even for a 16-char
+        // input (put_cstr caps at cap-1 = 15).
+        let long = b"1234567890123450000";
+        let b = assemble_handover(&IDS, long, b"", &[0u8; 64]);
+        assert_eq!(&b[64..79], &long[..15]);
+        assert_eq!(b[79], 0);
+        // Empty imei2 leaves the field all-zero.
+        assert!(b[80..96].iter().all(|&c| c == 0));
     }
 }
