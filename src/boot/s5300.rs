@@ -4,14 +4,15 @@
 //! Ported from modem/cbd-lite.c (RE'd from the vendor `cbd`).  The sequence:
 //! build the handover, verify the image is an s5300, then HANDOVER_BLOCK_INFO +
 //! POWER_ON + LOAD_CP_IMAGE (PBL) + START_CP_BOOTLOADER, then a std_dl download
-//! of TOC/MAIN/VSS/APM (from modem.bin) + NV_NORM/NV_PROT/REPLAY (separate
-//! files) as stages 1..7, then a 0xa400 finish and COMPLETE_NORMAL_BOOTUP.
+//! of TOC/MAIN/VSS/APM (from modem.bin) + NV_NORM/NV_PROT (from the efs
+//! partition) + REPLAY (rebuilt in-process) as stages 1..7, then a 0xa400 finish
+//! and COMPLETE_NORMAL_BOOTUP.
 //!
 //! Upstream-ideal is kernel-driven boot via request_firmware (like MHI); kept in
 //! userspace for now so the driver stays transport-only (see exynos-modem-daemon.md §1.2).
 
 use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Cursor, Read, Seek, SeekFrom};
 use std::os::unix::io::AsRawFd;
 use std::path::Path;
 use std::time::Duration;
@@ -40,14 +41,19 @@ const PLAT_DIR: &str = "/proc/device-tree/chosen/plat";
 
 /// modem.bin sections streamed after TOC (stage 1), in download order.
 const IMAGE_SECS: [&str; 3] = ["MAIN", "VSS", "APM"];
-/// Per-device sections streamed from separate vendor files after the modem.bin
-/// sections (hw-captured cbd order).  REPLAY is regenerated fresh each boot by
-/// the init into tmpfs (MAIN rejects a stale on-disk archive).
-const NV_SECS: [(&str, &str); 3] = [
+/// Per-device sections streamed from vendor files after the modem.bin sections
+/// (hw-captured cbd order): NV_NORM then NV_PROT, read straight from the RO efs
+/// partition.  REPLAY follows as stage 7 but is rebuilt in-process (build_replay),
+/// not read from a file.
+const NV_SECS: [(&str, &str); 2] = [
     ("NV_NORM", "/mnt/vendor/efs/nv_normal.bin"),
     ("NV_PROT", "/mnt/vendor/efs/nv_protected.bin"),
-    ("REPLAY", "/tmp/replay_region.bin"),
 ];
+
+/// The CP's anti-rollback REPLAY archive.  cbd keeps it at this RO path already
+/// padded to the TOC section size (0x80000); the daemon reads that copy and pads
+/// it in memory, never writing to the RO vendor partition.
+const REPLAY_PATH: &str = "/mnt/vendor/modem_userdata/replay_region.bin";
 
 /// The model token (before the first '-') must name the s5300, so we never
 /// stream the hardcoded s5300 stage layout at a different-generation modem.
@@ -178,6 +184,31 @@ fn check_handover_against_baked(built: &[u8]) {
     }
 }
 
+/// Assemble the REPLAY payload the CP expects at stage 7: the on-disk
+/// anti-rollback archive padded to the TOC section size, which is exactly what
+/// cbd streams (it keeps replay_region.bin padded to 0x80000 via
+/// `lseek size-1; write 1B`).  A missing archive yields an all-zero padded block
+/// -- the same fallback cbd uses -- which the CP accepts (REPLAY carries no TOC
+/// CRC).
+fn build_replay(size: usize) -> io::Result<Vec<u8>> {
+    let buf = match std::fs::read(REPLAY_PATH) {
+        Ok(b) => b,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            eprintln!("boot: no {} -- using empty (padded) REPLAY", REPLAY_PATH);
+            Vec::new()
+        }
+        Err(e) => return Err(err(format!("cannot read {}: {}", REPLAY_PATH, e))),
+    };
+    Ok(pad_replay(buf, size))
+}
+
+/// Pad (or clamp) the archive to exactly `size` bytes: cbd streams the
+/// TOC-declared REPLAY length regardless of the on-disk file's own size.
+fn pad_replay(mut buf: Vec<u8>, size: usize) -> Vec<u8> {
+    buf.resize(size, 0);
+    buf
+}
+
 fn boot(dev_path: &Path) -> io::Result<File> {
     // Build the handover first so a missing device input (imei/cpsha/plat id)
     // fails fast, before touching the 100 MB image.
@@ -229,6 +260,12 @@ fn boot(dev_path: &Path) -> io::Result<File> {
         let mut nv = File::open(path).map_err(|e| err(format!("cannot open {}: {}", path, e)))?;
         dl_section(&mut dev, fd, &mut nv, 0, e.size, 5 + s as u32, 0, &mut frame)?;
     }
+
+    // REPLAY (stage 7): the anti-rollback archive, rebuilt in-process from the RO
+    // vendor copy and streamed from memory (build_replay / REPLAY_PATH).
+    let e = toc_find(&toc, "REPLAY").ok_or_else(|| err("missing TOC section REPLAY"))?;
+    let mut replay = Cursor::new(build_replay(e.size as usize)?);
+    dl_section(&mut dev, fd, &mut replay, 0, e.size, 7, 0, &mut frame)?;
 
     // IOCTL_REQ_SECURITY is a SHMEM-modem step; on our LINKDEV_PCIE s5300 cpif
     // never assigns ld->security_req so cbd never calls it -- the discrete CP
@@ -313,6 +350,16 @@ mod tests {
         // cpsig: 64 bytes then a null terminator (the last byte of the struct).
         assert_eq!(&b[96..160], &cpsha);
         assert_eq!(b[160], 0);
+    }
+
+    #[test]
+    fn replay_padded_and_clamped_to_toc_size() {
+        // A short archive is zero-padded up to the TOC size...
+        assert_eq!(pad_replay(vec![1, 2, 3], 8), vec![1, 2, 3, 0, 0, 0, 0, 0]);
+        // ...an oversized one is clamped down to it...
+        assert_eq!(pad_replay(vec![9; 12], 8), vec![9; 8]);
+        // ...and a missing (empty) archive becomes an all-zero block.
+        assert_eq!(pad_replay(Vec::new(), 4), vec![0, 0, 0, 0]);
     }
 
     #[test]

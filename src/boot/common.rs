@@ -244,10 +244,10 @@ fn udl_req_resp(dev: &mut File, fd: RawFd, req: u32, exp: u32) -> io::Result<()>
 /// END).  With verify_crc nonzero, send the 0xa3-class CRC-verify frame after the
 /// data so the PBL can validate the section -- cbd does this for MAIN only.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn dl_section(
+pub(crate) fn dl_section<S: Read + Seek>(
     dev: &mut File,
     fd: RawFd,
-    src: &mut File,
+    src: &mut S,
     file_off: u32,
     total: u32,
     stage: u32,
