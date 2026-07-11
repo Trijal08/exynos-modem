@@ -13,7 +13,7 @@
 
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 use std::time::Duration;
 
@@ -209,7 +209,72 @@ fn pad_replay(mut buf: Vec<u8>, size: usize) -> Vec<u8> {
     buf
 }
 
-fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
+/// Where the full crash records land; tmpfs -- diagnostics, not an archive.
+const CRASH_RECORD_DIR: &str = "/tmp";
+
+/// Extract the decoded ASCII JSON record from a raw srinfo read: "SRINFO\0\0"
+/// magic (8 bytes) + a 12-byte header whose last u32 is the JSON length, then
+/// the JSON itself at +0x14.
+fn srinfo_json(buf: &[u8]) -> io::Result<&[u8]> {
+    if buf.len() < 0x14 || &buf[..6] != b"SRINFO" {
+        return Err(err("srinfo not decoded (no SRINFO magic)"));
+    }
+    let jlen = le32(&buf[0x10..]) as usize;
+    if jlen == 0 || 0x14 + jlen > buf.len() {
+        return Err(err(format!("srinfo JSON length {} out of range", jlen)));
+    }
+    Ok(&buf[0x14..0x14 + jlen])
+}
+
+/// Pull a string field's value out of the record without a JSON parser -- the
+/// record is flat ASCII `"name":"value"` pairs, matching how cbd reads it.
+fn json_field<'a>(json: &'a [u8], name: &str) -> Option<&'a str> {
+    let json = std::str::from_utf8(json).ok()?;
+    let pat = format!("\"{}\":\"", name);
+    let val = &json[json.find(&pat)? + pat.len()..];
+    Some(val[..val.find('"')?].trim_end())
+}
+
+/// Read the decoded crash record (IOCTL_GET_SRINFO), log its crash cause and
+/// persist the full JSON -- crash cause, call stack, blackbox, dumppc -- to
+/// /tmp/modem_crash_<unix ts>.json for offline analysis (e.g. call-stack
+/// addresses vs modem.bin).
+fn save_crash_record(fd: RawFd) -> io::Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = get_srinfo(fd, &mut buf)?;
+    let json = srinfo_json(&buf[..n])?;
+
+    match json_field(json, "crash cause") {
+        Some(cause) => eprintln!("boot: CP crash reason: {}", cause),
+        None => eprintln!("boot: crash record has no crash-cause field"),
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = format!("{}/modem_crash_{}.json", CRASH_RECORD_DIR, ts);
+    std::fs::write(&path, json)?;
+    eprintln!("boot: crash record saved to {}", path);
+    Ok(())
+}
+
+/// cbd's crash-reason path: dump-boot the crashed CP so its ROM minidump agent
+/// decodes the crash record into srinfo, then read it back, log the cause and
+/// persist the record.  Only reset(dump) + LOAD PBL + START -- no handover,
+/// POWER_ON or section download, since those would clobber the crash record
+/// before it is decoded.  The ~1 s settle matches cbd's wait between
+/// CP_BOOTLOADER_END and GET_SRINFO.
+fn dump_crash_reason(fd: RawFd, pbl: &[u8], load: u32) -> io::Result<()> {
+    eprintln!("boot: dump-boot to decode the crash reason");
+    cp_reset(fd, true)?;
+    load_cp_image(fd, pbl, load)?;
+    start_bootloader(fd, CP_BOOT_MODE_DUMP)?;
+    std::thread::sleep(Duration::from_millis(1000));
+    save_crash_record(fd)
+}
+
+fn boot(dev_path: &Path, reset: bool, dump_reason: bool) -> io::Result<File> {
     // Build the handover first so a missing device input (imei/cpsha/plat id)
     // fails fast, before touching the 100 MB image.
     let ho = build_handover()?;
@@ -239,6 +304,15 @@ fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
     eprintln!("boot: opened {}", dev_path.display());
 
     if reset {
+        // After a supervised crash (once, not on retries -- cbd dump-boots a
+        // crash exactly once): dump-boot the CP so its ROM minidump agent
+        // decodes the crash record into srinfo and the kernel logs the reason.
+        // Best-effort -- on failure we still recover below.
+        if dump_reason {
+            if let Err(e) = dump_crash_reason(fd, &pbl, boot.load) {
+                eprintln!("boot: crash-reason dump-boot failed: {} (recovering anyway)", e);
+            }
+        }
         // A re-boot without a CP reset stalls the PBL download at boot_stage 0
         // (the crashed CP never re-enters its ROM download server).  Reset it
         // first, as cbd does before every POWER_RESET-path boot.
@@ -249,7 +323,7 @@ fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
     stage_handover(fd, &ho);
     power_on(fd)?;
     load_cp_image(fd, &pbl, boot.load)?;
-    start_bootloader(fd)?;
+    start_bootloader(fd, CP_BOOT_MODE_NORMAL)?;
 
     // The cold CP now runs its SIT download server.  cbd streams 7 sections with
     // a sequential stage nibble 1..7, then a 0xa400 finish: TOC(1)/MAIN(2)/
@@ -297,17 +371,21 @@ pub fn run(dev: &Path) {
     eprintln!("boot: booting s5300 CP on {}", dev.display());
     // The RC probe already reset the CP for the cold boot; every attempt after
     // that resets it first (boot() does the reset), since a re-boot without a
-    // reset stalls the PBL download at boot_stage 0.
+    // reset stalls the PBL download at boot_stage 0.  The crash-reason
+    // dump-boot runs once per supervised crash -- not on failed-boot retries,
+    // where there is no fresh crash record to decode.
     let mut reset_first = false;
+    let mut crashed = false;
     loop {
-        match boot(dev, reset_first) {
+        match boot(dev, reset_first, crashed) {
             Ok(held) => {
-                supervise(&held);
+                crashed = supervise(&held);
                 eprintln!("boot: CP down, re-booting");
                 drop(held);
             }
             Err(e) => {
                 eprintln!("boot: FAILED: {}; retrying in 5s", e);
+                crashed = false;
                 std::thread::sleep(Duration::from_secs(5));
             }
         }
@@ -317,7 +395,8 @@ pub fn run(dev: &Path) {
 
 /// Block until the CP crashes: wait for it to reach ONLINE, then for it to leave
 /// ONLINE.  Returns early if it never reaches ONLINE (a silently failed boot).
-fn supervise(held: &File) {
+/// True = a supervised crash (there is a crash record to decode).
+fn supervise(held: &File) -> bool {
     let fd = held.as_raw_fd();
     let mut online = false;
     let mut waited = 0u32;
@@ -330,12 +409,12 @@ fn supervise(held: &File) {
             }
         } else if online {
             eprintln!("boot: CP left ONLINE (status {}) -- crash", st);
-            return;
+            return true;
         } else {
             waited += 1;
             if waited > 30 {
                 eprintln!("boot: CP never reached ONLINE (status {}), re-booting", st);
-                return;
+                return false;
             }
         }
         std::thread::sleep(Duration::from_secs(1));
@@ -399,6 +478,32 @@ mod tests {
         // cpsig: 64 bytes then a null terminator (the last byte of the struct).
         assert_eq!(&b[96..160], &cpsha);
         assert_eq!(b[160], 0);
+    }
+
+    #[test]
+    fn srinfo_record_parses() {
+        // Layout from a live capture (research/re/modem-crash-2026-07-11):
+        // "SRINFO\0\0" + 12-byte header (last u32 = JSON len) + flat ASCII JSON.
+        let json: &[u8] = br#"[{"time ":"1-0 0:0:0","crash cause":"pal_msg.c,PAL_QUEUE_FULL(LTERRC, LTEL2LTx, LteRrc) ","call stack":"14_0_0"},{"dumppc":"41E165B4_"}]"#;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"SRINFO\0\0");
+        buf.extend_from_slice(&[0u8; 8]);
+        buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(json);
+        buf.extend_from_slice(&[0u8; 32]); // trailing region bytes
+
+        let got = srinfo_json(&buf).unwrap();
+        assert_eq!(got, json);
+        // The cause comes out whitespace-trimmed (the record pads it).
+        assert_eq!(
+            json_field(got, "crash cause"),
+            Some("pal_msg.c,PAL_QUEUE_FULL(LTERRC, LTEL2LTx, LteRrc)")
+        );
+        assert_eq!(json_field(got, "dumppc"), Some("41E165B4_"));
+        assert_eq!(json_field(got, "nope"), None);
+        // Undecoded (no magic) and truncated records are rejected.
+        assert!(srinfo_json(b"\x8a\x52\xcd\x30 encoded garbage").is_err());
+        assert!(srinfo_json(&buf[..0x14 + json.len() - 1]).is_err());
     }
 
     #[test]

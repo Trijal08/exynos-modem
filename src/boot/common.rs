@@ -24,6 +24,9 @@ const fn io(t: u32, nr: u32) -> u32 {
 const fn iow(t: u32, nr: u32, sz: u32) -> u32 {
     (1 << 30) | (sz << 16) | (t << 8) | nr
 }
+const fn iowr(t: u32, nr: u32, sz: u32) -> u32 {
+    (3 << 30) | (sz << 16) | (t << 8) | nr
+}
 
 const MAGIC: u32 = b'o' as u32;
 const IOCTL_POWER_ON: u32 = io(MAGIC, 0x19);
@@ -34,6 +37,7 @@ const IOCTL_COMPLETE_NORMAL_BOOTUP: u32 = io(MAGIC, 0x23);
 #[allow(dead_code)]
 pub(crate) const IOCTL_GET_CP_STATUS: u32 = io(MAGIC, 0x27);
 const IOCTL_LOAD_CP_IMAGE: u32 = iow(MAGIC, 0x40, 28); // sizeof(cp_image), packed
+const IOCTL_GET_SRINFO: u32 = iowr(MAGIC, 0x45, 16); // sizeof(s5300_srinfo)
 const IOCTL_HANDOVER_BLOCK_INFO: u32 = io(MAGIC, 0x57);
 
 pub(crate) const MSS: usize = 0xc000; // std_dl payload/frame (cbd's 0xC000, hw-confirmed)
@@ -126,14 +130,38 @@ pub(crate) fn get_cp_status(fd: RawFd) -> i32 {
 }
 
 /// CP reset primitive (kernel IOCTL_CP_RESET, cbd's POWER_RESET).  dump=true
-/// puts the CP ROM in dump mode so the kernel reads the crash reason out of
-/// srinfo; dump=false is a plain reset that readies the CP for a re-boot.
+/// asserts the dump GPIO so a following PBL load+start boots the ROM's minidump
+/// agent (which decodes the crash record into srinfo); dump=false is a plain
+/// reset that readies the CP for a re-boot.
 pub(crate) fn cp_reset(fd: RawFd, dump: bool) -> io::Result<()> {
     let r = ioctl_int(fd, IOCTL_CP_RESET, dump as libc::c_ulong);
     if r < 0 {
         return Err(err(format!("IOCTL_CP_RESET(dump={}) FAILED ret {}", dump, r)));
     }
     Ok(())
+}
+
+/// IOCTL_GET_SRINFO transfer descriptor (kernel struct s5300_srinfo).
+#[repr(C)]
+struct SrinfoReq {
+    buf: u64,
+    len: u32,
+    reserved: u32,
+}
+
+/// Copy the raw srinfo region (the CP's crash record) into `out`; returns the
+/// number of bytes the kernel copied (capped at the 3 MB region size).
+pub(crate) fn get_srinfo(fd: RawFd, out: &mut [u8]) -> io::Result<usize> {
+    let mut req = SrinfoReq {
+        buf: out.as_mut_ptr() as u64,
+        len: out.len() as u32,
+        reserved: 0,
+    };
+    let r = ioctl_ptr(fd, IOCTL_GET_SRINFO, &mut req as *mut SrinfoReq as *mut libc::c_void);
+    if r < 0 {
+        return Err(err(format!("IOCTL_GET_SRINFO FAILED ret {}", r)));
+    }
+    Ok(req.len as usize)
 }
 
 /// poll(POLLIN, ms): >0 revents, 0 timeout, <0 error.
@@ -215,12 +243,17 @@ pub(crate) fn load_cp_image(fd: RawFd, binary: &[u8], m_offset: u32) -> io::Resu
     )
 }
 
-pub(crate) fn start_bootloader(fd: RawFd) -> io::Result<()> {
-    let bm: i32 = 0; // CP_BOOT_MODE_NORMAL
+/// Downstream enum cp_boot_mode indices carried in the START arg.  The mainline
+/// kernel currently ignores the index (the daemon's ioctl sequence selects the
+/// mode), but send the truthful one like cbd does.
+pub(crate) const CP_BOOT_MODE_NORMAL: i32 = 0;
+pub(crate) const CP_BOOT_MODE_DUMP: i32 = 1;
+
+pub(crate) fn start_bootloader(fd: RawFd, mode: i32) -> io::Result<()> {
     step_ptr(
         fd,
         IOCTL_START_CP_BOOTLOADER,
-        &bm as *const i32 as *mut libc::c_void,
+        &mode as *const i32 as *mut libc::c_void,
         "IOCTL_START_CP_BOOTLOADER",
     )
 }
