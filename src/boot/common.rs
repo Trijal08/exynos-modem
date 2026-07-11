@@ -30,7 +30,7 @@ const fn iowr(t: u32, nr: u32, sz: u32) -> u32 {
 
 const MAGIC: u32 = b'o' as u32;
 const IOCTL_POWER_ON: u32 = io(MAGIC, 0x19);
-const IOCTL_CP_RESET: u32 = io(MAGIC, 0x21); // arg != 0 => dump mode
+const IOCTL_CP_RESET: u32 = io(MAGIC, 0x21); // arg: ResetMode (0 warm, 1 dump, 2 cold)
 const IOCTL_START_CP_BOOTLOADER: u32 = iow(MAGIC, 0x22, 4); // sizeof(boot_mode)
 const IOCTL_COMPLETE_NORMAL_BOOTUP: u32 = io(MAGIC, 0x23);
 // Reserved for future crash detection (poll status -> reload the CP on a crash).
@@ -122,6 +122,7 @@ fn ioctl_int(fd: RawFd, req: u32, arg: libc::c_ulong) -> i32 {
 }
 
 /// CP status the kernel returns from IOCTL_GET_CP_STATUS (enum modem_state).
+pub(crate) const CP_STATE_OFFLINE: i32 = 0;
 pub(crate) const CP_STATE_ONLINE: i32 = 4;
 
 /// Read the CP status; the kernel returns enum modem_state as the ioctl result.
@@ -129,14 +130,26 @@ pub(crate) fn get_cp_status(fd: RawFd) -> i32 {
     ioctl_none(fd, IOCTL_GET_CP_STATUS)
 }
 
-/// CP reset primitive (kernel IOCTL_CP_RESET, cbd's POWER_RESET).  dump=true
-/// asserts the dump GPIO so a following PBL load+start boots the ROM's minidump
-/// agent (which decodes the crash record into srinfo); dump=false is a plain
-/// reset that readies the CP for a re-boot.
-pub(crate) fn cp_reset(fd: RawFd, dump: bool) -> io::Result<()> {
-    let r = ioctl_int(fd, IOCTL_CP_RESET, dump as libc::c_ulong);
+/// Which GPIO reset the kernel runs for IOCTL_CP_RESET (downstream
+/// modem_ctrl_s5100.c parity): Warm is the wreset pulse, the crash-recovery
+/// reset; Dump is the wreset with DUMP_NOTI high, so a following PBL
+/// load+start boots the ROM's minidump agent (which decodes the crash record
+/// into srinfo); Cold is the full power-off/on cycle -- downstream's only
+/// reset for a CP that is NOT crashed (a warm wreset of a running CP leaves
+/// the endpoint half-alive, the boot stuck at boot_stage 0), and the recovery
+/// bottom when a warm-reset re-boot already failed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ResetMode {
+    Warm = 0,
+    Dump = 1,
+    Cold = 2,
+}
+
+/// CP reset primitive (kernel IOCTL_CP_RESET, cbd's POWER_RESET).
+pub(crate) fn cp_reset(fd: RawFd, mode: ResetMode) -> io::Result<()> {
+    let r = ioctl_int(fd, IOCTL_CP_RESET, mode as libc::c_ulong);
     if r < 0 {
-        return Err(err(format!("IOCTL_CP_RESET(dump={}) FAILED ret {}", dump, r)));
+        return Err(err(format!("IOCTL_CP_RESET({:?}) FAILED ret {}", mode, r)));
     }
     Ok(())
 }

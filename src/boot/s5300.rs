@@ -267,14 +267,14 @@ fn save_crash_record(fd: RawFd) -> io::Result<()> {
 /// CP_BOOTLOADER_END and GET_SRINFO.
 fn dump_crash_reason(fd: RawFd, pbl: &[u8], load: u32) -> io::Result<()> {
     eprintln!("boot: dump-boot to decode the crash reason");
-    cp_reset(fd, true)?;
+    cp_reset(fd, ResetMode::Dump)?;
     load_cp_image(fd, pbl, load)?;
     start_bootloader(fd, CP_BOOT_MODE_DUMP)?;
     std::thread::sleep(Duration::from_millis(1000));
     save_crash_record(fd)
 }
 
-fn boot(dev_path: &Path, reset: bool, dump_reason: bool) -> io::Result<File> {
+fn boot(dev_path: &Path, reset: Option<ResetMode>, dump_reason: bool) -> io::Result<File> {
     // Build the handover first so a missing device input (imei/cpsha/plat id)
     // fails fast, before touching the 100 MB image.
     let ho = build_handover()?;
@@ -303,7 +303,7 @@ fn boot(dev_path: &Path, reset: bool, dump_reason: bool) -> io::Result<File> {
     let fd = dev.as_raw_fd();
     eprintln!("boot: opened {}", dev_path.display());
 
-    if reset {
+    if let Some(mode) = reset {
         // After a supervised crash (once, not on retries -- cbd dump-boots a
         // crash exactly once): dump-boot the CP so its ROM minidump agent
         // decodes the crash record into srinfo and the kernel logs the reason.
@@ -316,8 +316,8 @@ fn boot(dev_path: &Path, reset: bool, dump_reason: bool) -> io::Result<File> {
         // A re-boot without a CP reset stalls the PBL download at boot_stage 0
         // (the crashed CP never re-enters its ROM download server).  Reset it
         // first, as cbd does before every POWER_RESET-path boot.
-        eprintln!("boot: resetting the CP before re-boot");
-        cp_reset(fd, false)?;
+        eprintln!("boot: {:?}-resetting the CP before re-boot", mode);
+        cp_reset(fd, mode)?;
     }
 
     stage_handover(fd, &ho);
@@ -368,28 +368,55 @@ fn boot(dev_path: &Path, reset: bool, dump_reason: bool) -> io::Result<File> {
 /// re-boot.  This is cbd's crash-reload loop; on mainline the GEMS root cause is
 /// answered by the oem channel, so recovery fires only on genuine faults.
 pub fn run(dev: &Path) {
-    eprintln!("boot: booting s5300 CP on {}", dev.display());
-    // The RC probe already reset the CP for the cold boot; every attempt after
-    // that resets it first (boot() does the reset), since a re-boot without a
-    // reset stalls the PBL download at boot_stage 0.  The crash-reason
-    // dump-boot runs once per supervised crash -- not on failed-boot retries,
-    // where there is no fresh crash record to decode.
-    let mut reset_first = false;
+    // Reset policy (downstream modem_ctrl_s5100.c parity): None only for the
+    // cold boot right after the RC probe's own reset; Warm after a supervised
+    // crash (power_reset_dump_cp); Cold everywhere else -- a daemon restart
+    // that finds the CP mid-boot, and every failed-boot retry (a warm wreset
+    // of a non-crashed CP leaves the endpoint half-alive and the retry loop
+    // never converges, hw-observed).  The crash-reason dump-boot runs once per
+    // supervised crash -- not on failed-boot retries, where there is no fresh
+    // crash record to decode.
+    let mut reset: Option<ResetMode> = None;
     let mut crashed = false;
+
+    // A daemon restart is not a fresh CP.  Adopt an already-ONLINE CP instead
+    // of re-booting it -- a boot on a live CP stalls at boot_stage 0, and a
+    // reset would drop the bearers for nothing; the oem/rfs threads are
+    // already draining its channels.  Any other non-OFFLINE state (a daemon
+    // killed mid-boot) gets the cold reset before the first boot.
+    match open_boot_dev(dev) {
+        Ok(held) => match get_cp_status(held.as_raw_fd()) {
+            CP_STATE_ONLINE => {
+                eprintln!("boot: CP already ONLINE -- adopting it (daemon restart)");
+                crashed = supervise(&held);
+                eprintln!("boot: CP down, re-booting");
+                reset = Some(ResetMode::Warm);
+            }
+            CP_STATE_OFFLINE => {}
+            st => {
+                eprintln!("boot: CP in state {} at startup -- cold-resetting", st);
+                reset = Some(ResetMode::Cold);
+            }
+        },
+        Err(e) => eprintln!("boot: startup status probe failed: {}", e),
+    }
+
+    eprintln!("boot: booting s5300 CP on {}", dev.display());
     loop {
-        match boot(dev, reset_first, crashed) {
+        match boot(dev, reset, crashed) {
             Ok(held) => {
                 crashed = supervise(&held);
                 eprintln!("boot: CP down, re-booting");
                 drop(held);
+                reset = Some(ResetMode::Warm);
             }
             Err(e) => {
                 eprintln!("boot: FAILED: {}; retrying in 5s", e);
                 crashed = false;
                 std::thread::sleep(Duration::from_secs(5));
+                reset = Some(ResetMode::Cold);
             }
         }
-        reset_first = true;
     }
 }
 
