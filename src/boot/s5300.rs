@@ -209,7 +209,7 @@ fn pad_replay(mut buf: Vec<u8>, size: usize) -> Vec<u8> {
     buf
 }
 
-fn boot(dev_path: &Path) -> io::Result<File> {
+fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
     // Build the handover first so a missing device input (imei/cpsha/plat id)
     // fails fast, before touching the 100 MB image.
     let ho = build_handover()?;
@@ -237,6 +237,14 @@ fn boot(dev_path: &Path) -> io::Result<File> {
     let mut dev = open_boot_dev(dev_path)?;
     let fd = dev.as_raw_fd();
     eprintln!("boot: opened {}", dev_path.display());
+
+    if reset {
+        // A re-boot without a CP reset stalls the PBL download at boot_stage 0
+        // (the crashed CP never re-enters its ROM download server).  Reset it
+        // first, as cbd does before every POWER_RESET-path boot.
+        eprintln!("boot: resetting the CP before re-boot");
+        cp_reset(fd, false)?;
+    }
 
     stage_handover(fd, &ho);
     power_on(fd)?;
@@ -281,15 +289,56 @@ fn boot(dev_path: &Path) -> io::Result<File> {
     Ok(dev)
 }
 
-/// Boot the CP once, then hold the boot fd open forever (closing it can reset
-/// the CP).  A boot failure is logged; the other channels keep running.
+/// Boot the CP, then supervise it: on a crash, reset the CP (dump mode first so
+/// the kernel surfaces the crash reason from srinfo, then a plain reset) and
+/// re-boot.  This is cbd's crash-reload loop; on mainline the GEMS root cause is
+/// answered by the oem channel, so recovery fires only on genuine faults.
 pub fn run(dev: &Path) {
     eprintln!("boot: booting s5300 CP on {}", dev.display());
-    match boot(dev) {
-        Ok(_held) => loop {
-            std::thread::sleep(Duration::from_secs(3600));
-        },
-        Err(e) => eprintln!("boot: FAILED: {}", e),
+    // The RC probe already reset the CP for the cold boot; every attempt after
+    // that resets it first (boot() does the reset), since a re-boot without a
+    // reset stalls the PBL download at boot_stage 0.
+    let mut reset_first = false;
+    loop {
+        match boot(dev, reset_first) {
+            Ok(held) => {
+                supervise(&held);
+                eprintln!("boot: CP down, re-booting");
+                drop(held);
+            }
+            Err(e) => {
+                eprintln!("boot: FAILED: {}; retrying in 5s", e);
+                std::thread::sleep(Duration::from_secs(5));
+            }
+        }
+        reset_first = true;
+    }
+}
+
+/// Block until the CP crashes: wait for it to reach ONLINE, then for it to leave
+/// ONLINE.  Returns early if it never reaches ONLINE (a silently failed boot).
+fn supervise(held: &File) {
+    let fd = held.as_raw_fd();
+    let mut online = false;
+    let mut waited = 0u32;
+    loop {
+        let st = get_cp_status(fd);
+        if st == CP_STATE_ONLINE {
+            if !online {
+                online = true;
+                eprintln!("boot: CP ONLINE, supervising for crashes");
+            }
+        } else if online {
+            eprintln!("boot: CP left ONLINE (status {}) -- crash", st);
+            return;
+        } else {
+            waited += 1;
+            if waited > 30 {
+                eprintln!("boot: CP never reached ONLINE (status {}), re-booting", st);
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
     }
 }
 

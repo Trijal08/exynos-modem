@@ -27,6 +27,7 @@ const fn iow(t: u32, nr: u32, sz: u32) -> u32 {
 
 const MAGIC: u32 = b'o' as u32;
 const IOCTL_POWER_ON: u32 = io(MAGIC, 0x19);
+const IOCTL_CP_RESET: u32 = io(MAGIC, 0x21); // arg != 0 => dump mode
 const IOCTL_START_CP_BOOTLOADER: u32 = iow(MAGIC, 0x22, 4); // sizeof(boot_mode)
 const IOCTL_COMPLETE_NORMAL_BOOTUP: u32 = io(MAGIC, 0x23);
 // Reserved for future crash detection (poll status -> reload the CP on a crash).
@@ -109,6 +110,30 @@ fn ioctl_ptr(fd: RawFd, req: u32, arg: *mut libc::c_void) -> i32 {
 
 fn ioctl_none(fd: RawFd, req: u32) -> i32 {
     ioctl_ptr(fd, req, std::ptr::null_mut())
+}
+
+/// An ioctl carrying an integer flag in the arg slot (for _IO commands).
+fn ioctl_int(fd: RawFd, req: u32, arg: libc::c_ulong) -> i32 {
+    unsafe { libc::ioctl(fd, req as _, arg) }
+}
+
+/// CP status the kernel returns from IOCTL_GET_CP_STATUS (enum modem_state).
+pub(crate) const CP_STATE_ONLINE: i32 = 4;
+
+/// Read the CP status; the kernel returns enum modem_state as the ioctl result.
+pub(crate) fn get_cp_status(fd: RawFd) -> i32 {
+    ioctl_none(fd, IOCTL_GET_CP_STATUS)
+}
+
+/// CP reset primitive (kernel IOCTL_CP_RESET, cbd's POWER_RESET).  dump=true
+/// puts the CP ROM in dump mode so the kernel reads the crash reason out of
+/// srinfo; dump=false is a plain reset that readies the CP for a re-boot.
+pub(crate) fn cp_reset(fd: RawFd, dump: bool) -> io::Result<()> {
+    let r = ioctl_int(fd, IOCTL_CP_RESET, dump as libc::c_ulong);
+    if r < 0 {
+        return Err(err(format!("IOCTL_CP_RESET(dump={}) FAILED ret {}", dump, r)));
+    }
+    Ok(())
 }
 
 /// poll(POLLIN, ms): >0 revents, 0 timeout, <0 error.
