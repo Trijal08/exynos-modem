@@ -34,6 +34,7 @@ const IOCTL_COMPLETE_NORMAL_BOOTUP: u32 = io(MAGIC, 0x23);
 #[allow(dead_code)]
 pub(crate) const IOCTL_GET_CP_STATUS: u32 = io(MAGIC, 0x27);
 const IOCTL_LOAD_CP_IMAGE: u32 = iow(MAGIC, 0x40, 28); // sizeof(cp_image), packed
+const IOCTL_LOG_CP_CRASH_REASON: u32 = io(MAGIC, 0x55);
 const IOCTL_HANDOVER_BLOCK_INFO: u32 = io(MAGIC, 0x57);
 
 pub(crate) const MSS: usize = 0xc000; // std_dl payload/frame (cbd's 0xC000, hw-confirmed)
@@ -126,12 +127,24 @@ pub(crate) fn get_cp_status(fd: RawFd) -> i32 {
 }
 
 /// CP reset primitive (kernel IOCTL_CP_RESET, cbd's POWER_RESET).  dump=true
-/// puts the CP ROM in dump mode so the kernel reads the crash reason out of
-/// srinfo; dump=false is a plain reset that readies the CP for a re-boot.
+/// asserts the dump GPIO so a following PBL load+start boots the ROM's minidump
+/// agent (which decodes the crash record into srinfo); dump=false is a plain
+/// reset that readies the CP for a re-boot.
 pub(crate) fn cp_reset(fd: RawFd, dump: bool) -> io::Result<()> {
     let r = ioctl_int(fd, IOCTL_CP_RESET, dump as libc::c_ulong);
     if r < 0 {
         return Err(err(format!("IOCTL_CP_RESET(dump={}) FAILED ret {}", dump, r)));
+    }
+    Ok(())
+}
+
+/// Ask the kernel to read + log the CP crash reason from srinfo.  Only meaningful
+/// after a dump-mode boot has let the CP decode its crash record (see s5300's
+/// dump_crash_reason); otherwise the kernel just reports "not decoded yet".
+pub(crate) fn log_cp_crash_reason(fd: RawFd) -> io::Result<()> {
+    let r = ioctl_none(fd, IOCTL_LOG_CP_CRASH_REASON);
+    if r < 0 {
+        return Err(err(format!("IOCTL_LOG_CP_CRASH_REASON FAILED ret {}", r)));
     }
     Ok(())
 }

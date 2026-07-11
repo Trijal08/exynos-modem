@@ -13,7 +13,7 @@
 
 use std::fs::File;
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::Path;
 use std::time::Duration;
 
@@ -209,6 +209,20 @@ fn pad_replay(mut buf: Vec<u8>, size: usize) -> Vec<u8> {
     buf
 }
 
+/// cbd's crash-reason path: dump-boot the crashed CP so its ROM minidump agent
+/// decodes the crash record into srinfo, then have the kernel read + log it.
+/// Only reset(dump) + LOAD PBL + START -- no handover, POWER_ON or section
+/// download, since those would clobber the crash record before it is decoded.
+/// The ~1 s settle matches cbd's wait between CP_BOOTLOADER_END and GET_SRINFO.
+fn dump_crash_reason(fd: RawFd, pbl: &[u8], load: u32) -> io::Result<()> {
+    eprintln!("boot: dump-boot to decode the crash reason");
+    cp_reset(fd, true)?;
+    load_cp_image(fd, pbl, load)?;
+    start_bootloader(fd)?;
+    std::thread::sleep(Duration::from_millis(1000));
+    log_cp_crash_reason(fd)
+}
+
 fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
     // Build the handover first so a missing device input (imei/cpsha/plat id)
     // fails fast, before touching the 100 MB image.
@@ -239,6 +253,12 @@ fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
     eprintln!("boot: opened {}", dev_path.display());
 
     if reset {
+        // A crash: first dump-boot the CP so its ROM minidump agent decodes the
+        // crash record into srinfo and the kernel logs the reason (cbd's
+        // minidump path).  Best-effort -- on failure we still recover below.
+        if let Err(e) = dump_crash_reason(fd, &pbl, boot.load) {
+            eprintln!("boot: crash-reason dump-boot failed: {} (recovering anyway)", e);
+        }
         // A re-boot without a CP reset stalls the PBL download at boot_stage 0
         // (the crashed CP never re-enters its ROM download server).  Reset it
         // first, as cbd does before every POWER_RESET-path boot.
