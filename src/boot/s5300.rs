@@ -209,18 +209,69 @@ fn pad_replay(mut buf: Vec<u8>, size: usize) -> Vec<u8> {
     buf
 }
 
+/// Where the full crash records land; tmpfs -- diagnostics, not an archive.
+const CRASH_RECORD_DIR: &str = "/tmp";
+
+/// Extract the decoded ASCII JSON record from a raw srinfo read: "SRINFO\0\0"
+/// magic (8 bytes) + a 12-byte header whose last u32 is the JSON length, then
+/// the JSON itself at +0x14.
+fn srinfo_json(buf: &[u8]) -> io::Result<&[u8]> {
+    if buf.len() < 0x14 || &buf[..6] != b"SRINFO" {
+        return Err(err("srinfo not decoded (no SRINFO magic)"));
+    }
+    let jlen = le32(&buf[0x10..]) as usize;
+    if jlen == 0 || 0x14 + jlen > buf.len() {
+        return Err(err(format!("srinfo JSON length {} out of range", jlen)));
+    }
+    Ok(&buf[0x14..0x14 + jlen])
+}
+
+/// Pull a string field's value out of the record without a JSON parser -- the
+/// record is flat ASCII `"name":"value"` pairs, matching how cbd reads it.
+fn json_field<'a>(json: &'a [u8], name: &str) -> Option<&'a str> {
+    let json = std::str::from_utf8(json).ok()?;
+    let pat = format!("\"{}\":\"", name);
+    let val = &json[json.find(&pat)? + pat.len()..];
+    Some(val[..val.find('"')?].trim_end())
+}
+
+/// Read the decoded crash record (IOCTL_GET_SRINFO), log its crash cause and
+/// persist the full JSON -- crash cause, call stack, blackbox, dumppc -- to
+/// /tmp/modem_crash_<unix ts>.json for offline analysis (e.g. call-stack
+/// addresses vs modem.bin).
+fn save_crash_record(fd: RawFd) -> io::Result<()> {
+    let mut buf = vec![0u8; 64 * 1024];
+    let n = get_srinfo(fd, &mut buf)?;
+    let json = srinfo_json(&buf[..n])?;
+
+    match json_field(json, "crash cause") {
+        Some(cause) => eprintln!("boot: CP crash reason: {}", cause),
+        None => eprintln!("boot: crash record has no crash-cause field"),
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let path = format!("{}/modem_crash_{}.json", CRASH_RECORD_DIR, ts);
+    std::fs::write(&path, json)?;
+    eprintln!("boot: crash record saved to {}", path);
+    Ok(())
+}
+
 /// cbd's crash-reason path: dump-boot the crashed CP so its ROM minidump agent
-/// decodes the crash record into srinfo, then have the kernel read + log it.
-/// Only reset(dump) + LOAD PBL + START -- no handover, POWER_ON or section
-/// download, since those would clobber the crash record before it is decoded.
-/// The ~1 s settle matches cbd's wait between CP_BOOTLOADER_END and GET_SRINFO.
+/// decodes the crash record into srinfo, then read it back, log the cause and
+/// persist the record.  Only reset(dump) + LOAD PBL + START -- no handover,
+/// POWER_ON or section download, since those would clobber the crash record
+/// before it is decoded.  The ~1 s settle matches cbd's wait between
+/// CP_BOOTLOADER_END and GET_SRINFO.
 fn dump_crash_reason(fd: RawFd, pbl: &[u8], load: u32) -> io::Result<()> {
     eprintln!("boot: dump-boot to decode the crash reason");
     cp_reset(fd, true)?;
     load_cp_image(fd, pbl, load)?;
     start_bootloader(fd, CP_BOOT_MODE_DUMP)?;
     std::thread::sleep(Duration::from_millis(1000));
-    log_cp_crash_reason(fd)
+    save_crash_record(fd)
 }
 
 fn boot(dev_path: &Path, reset: bool, dump_reason: bool) -> io::Result<File> {
@@ -427,6 +478,32 @@ mod tests {
         // cpsig: 64 bytes then a null terminator (the last byte of the struct).
         assert_eq!(&b[96..160], &cpsha);
         assert_eq!(b[160], 0);
+    }
+
+    #[test]
+    fn srinfo_record_parses() {
+        // Layout from a live capture (research/re/modem-crash-2026-07-11):
+        // "SRINFO\0\0" + 12-byte header (last u32 = JSON len) + flat ASCII JSON.
+        let json: &[u8] = br#"[{"time ":"1-0 0:0:0","crash cause":"pal_msg.c,PAL_QUEUE_FULL(LTERRC, LTEL2LTx, LteRrc) ","call stack":"14_0_0"},{"dumppc":"41E165B4_"}]"#;
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"SRINFO\0\0");
+        buf.extend_from_slice(&[0u8; 8]);
+        buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(json);
+        buf.extend_from_slice(&[0u8; 32]); // trailing region bytes
+
+        let got = srinfo_json(&buf).unwrap();
+        assert_eq!(got, json);
+        // The cause comes out whitespace-trimmed (the record pads it).
+        assert_eq!(
+            json_field(got, "crash cause"),
+            Some("pal_msg.c,PAL_QUEUE_FULL(LTERRC, LTEL2LTx, LteRrc)")
+        );
+        assert_eq!(json_field(got, "dumppc"), Some("41E165B4_"));
+        assert_eq!(json_field(got, "nope"), None);
+        // Undecoded (no magic) and truncated records are rejected.
+        assert!(srinfo_json(b"\x8a\x52\xcd\x30 encoded garbage").is_err());
+        assert!(srinfo_json(&buf[..0x14 + json.len() - 1]).is_err());
     }
 
     #[test]
