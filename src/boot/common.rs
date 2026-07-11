@@ -228,12 +228,17 @@ pub(crate) fn load_cp_image(fd: RawFd, binary: &[u8], m_offset: u32) -> io::Resu
     )
 }
 
-pub(crate) fn start_bootloader(fd: RawFd) -> io::Result<()> {
-    let bm: i32 = 0; // CP_BOOT_MODE_NORMAL
+/// Downstream enum cp_boot_mode indices carried in the START arg.  The mainline
+/// kernel currently ignores the index (the daemon's ioctl sequence selects the
+/// mode), but send the truthful one like cbd does.
+pub(crate) const CP_BOOT_MODE_NORMAL: i32 = 0;
+pub(crate) const CP_BOOT_MODE_DUMP: i32 = 1;
+
+pub(crate) fn start_bootloader(fd: RawFd, mode: i32) -> io::Result<()> {
     step_ptr(
         fd,
         IOCTL_START_CP_BOOTLOADER,
-        &bm as *const i32 as *mut libc::c_void,
+        &mode as *const i32 as *mut libc::c_void,
         "IOCTL_START_CP_BOOTLOADER",
     )
 }

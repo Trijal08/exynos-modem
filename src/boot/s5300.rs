@@ -218,12 +218,12 @@ fn dump_crash_reason(fd: RawFd, pbl: &[u8], load: u32) -> io::Result<()> {
     eprintln!("boot: dump-boot to decode the crash reason");
     cp_reset(fd, true)?;
     load_cp_image(fd, pbl, load)?;
-    start_bootloader(fd)?;
+    start_bootloader(fd, CP_BOOT_MODE_DUMP)?;
     std::thread::sleep(Duration::from_millis(1000));
     log_cp_crash_reason(fd)
 }
 
-fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
+fn boot(dev_path: &Path, reset: bool, dump_reason: bool) -> io::Result<File> {
     // Build the handover first so a missing device input (imei/cpsha/plat id)
     // fails fast, before touching the 100 MB image.
     let ho = build_handover()?;
@@ -253,11 +253,14 @@ fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
     eprintln!("boot: opened {}", dev_path.display());
 
     if reset {
-        // A crash: first dump-boot the CP so its ROM minidump agent decodes the
-        // crash record into srinfo and the kernel logs the reason (cbd's
-        // minidump path).  Best-effort -- on failure we still recover below.
-        if let Err(e) = dump_crash_reason(fd, &pbl, boot.load) {
-            eprintln!("boot: crash-reason dump-boot failed: {} (recovering anyway)", e);
+        // After a supervised crash (once, not on retries -- cbd dump-boots a
+        // crash exactly once): dump-boot the CP so its ROM minidump agent
+        // decodes the crash record into srinfo and the kernel logs the reason.
+        // Best-effort -- on failure we still recover below.
+        if dump_reason {
+            if let Err(e) = dump_crash_reason(fd, &pbl, boot.load) {
+                eprintln!("boot: crash-reason dump-boot failed: {} (recovering anyway)", e);
+            }
         }
         // A re-boot without a CP reset stalls the PBL download at boot_stage 0
         // (the crashed CP never re-enters its ROM download server).  Reset it
@@ -269,7 +272,7 @@ fn boot(dev_path: &Path, reset: bool) -> io::Result<File> {
     stage_handover(fd, &ho);
     power_on(fd)?;
     load_cp_image(fd, &pbl, boot.load)?;
-    start_bootloader(fd)?;
+    start_bootloader(fd, CP_BOOT_MODE_NORMAL)?;
 
     // The cold CP now runs its SIT download server.  cbd streams 7 sections with
     // a sequential stage nibble 1..7, then a 0xa400 finish: TOC(1)/MAIN(2)/
@@ -317,17 +320,21 @@ pub fn run(dev: &Path) {
     eprintln!("boot: booting s5300 CP on {}", dev.display());
     // The RC probe already reset the CP for the cold boot; every attempt after
     // that resets it first (boot() does the reset), since a re-boot without a
-    // reset stalls the PBL download at boot_stage 0.
+    // reset stalls the PBL download at boot_stage 0.  The crash-reason
+    // dump-boot runs once per supervised crash -- not on failed-boot retries,
+    // where there is no fresh crash record to decode.
     let mut reset_first = false;
+    let mut crashed = false;
     loop {
-        match boot(dev, reset_first) {
+        match boot(dev, reset_first, crashed) {
             Ok(held) => {
-                supervise(&held);
+                crashed = supervise(&held);
                 eprintln!("boot: CP down, re-booting");
                 drop(held);
             }
             Err(e) => {
                 eprintln!("boot: FAILED: {}; retrying in 5s", e);
+                crashed = false;
                 std::thread::sleep(Duration::from_secs(5));
             }
         }
@@ -337,7 +344,8 @@ pub fn run(dev: &Path) {
 
 /// Block until the CP crashes: wait for it to reach ONLINE, then for it to leave
 /// ONLINE.  Returns early if it never reaches ONLINE (a silently failed boot).
-fn supervise(held: &File) {
+/// True = a supervised crash (there is a crash record to decode).
+fn supervise(held: &File) -> bool {
     let fd = held.as_raw_fd();
     let mut online = false;
     let mut waited = 0u32;
@@ -350,12 +358,12 @@ fn supervise(held: &File) {
             }
         } else if online {
             eprintln!("boot: CP left ONLINE (status {}) -- crash", st);
-            return;
+            return true;
         } else {
             waited += 1;
             if waited > 30 {
                 eprintln!("boot: CP never reached ONLINE (status {}), re-booting", st);
-                return;
+                return false;
             }
         }
         std::thread::sleep(Duration::from_secs(1));
