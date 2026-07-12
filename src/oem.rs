@@ -20,8 +20,10 @@ use crate::pb::{
     UserspaceLogMessage,
 };
 
-// One read() returns one frame; the FMT ring caps a frame well under this.
-const MAX_MSG: usize = 8192;
+// The kernel reassembles one EXYNOS multi-frame packet per read().  Its link
+// header has an 8-bit fragment countdown, so the largest possible message is
+// 256 full 2036-byte payload fragments (a 2048-byte FMT frame minus header).
+const MAX_MSG: usize = 256 * (2048 - 12);
 
 /// Serve the oem/GEMS channel forever, reopening on error.  The device node
 /// exists from s5300 probe but only carries traffic once the CP is ONLINE; a
