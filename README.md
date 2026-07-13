@@ -1,53 +1,29 @@
-# exynos-modem
+# exynos-modem workspace
 
-Userspace daemon for the Exynos s5300 ("Shannon") modem's vendor channels, as
-used by the mainline-Linux bring-up of the Google Tensor G4 (Pixel 9a). The
-kernel side is the `s5300_modem` WWAN driver, which exposes the modem's
-transport channels; this daemon speaks the vendor protocols on top of them.
+Userspace pieces for the Exynos s5300 ("Shannon") modem on the mainline-Linux
+bring-up of the Google Tensor G4 (Pixel 9a). A Cargo workspace of peer crates:
 
-## What it does today
+- **`crates/exynos-modem`** — the daemon that answers the CP's vendor channels
+  (GEMS/OEM on `oem_ipc1`, RFS, boot supervision + crash recovery). The analog
+  of Qualcomm's `rmtfs`. See its own README for details.
+- **`crates/samsung-sit`** — a pure, I/O-free codec for the SIT (Exynos RIL)
+  wire protocol: bytes ⟷ typed structs, no transport, no GLib. Consumed today
+  via a C FFI shim from ModemManager's `samsung-sit` plugin (so the plugin keeps
+  owning the `wwan0sit*` ports and the async/mainloop) and natively by any
+  future Rust modem daemon. Written with [`binrw`] for declarative binary
+  layouts.
 
-Answers the CP's **oem_ipc1** ("GEMS") channel on `/dev/umts_oem1`. Once the
-modem is ONLINE it streams UE-capability-config file requests on that channel;
-if nothing answers, the CP's internal LTE-RRC message queue overflows and the
-modem asserts (`PAL_QUEUE_FULL`) mid-traffic. The daemon:
-
-- **uecap file fetch** (message_id 12) — serves the requested `*.binarypb` from
-  `/vendor/firmware/uecapconfig`, chunked as the CP asked, with `last_block`
-  marking EOF.
-- **property** (message_id 7) — acks a property write / returns empty on read.
-- **log** (message_id 8) — drains log indications (no reply).
-
-Each message is a `ModemSvcMessage` protobuf. The types are generated at build
-time by `prost`/`protox` (a pure-Rust `protoc`, so no system `protoc` is needed)
-from `proto/modem_svc.proto` — a trimmed subset of the descriptor-derived
-schema in `research/exynos-modem/*.proto`. Using the real schema means proto2
-`required` fields (e.g. the file response's `last_block`) are enforced by the
-type system. The tests pin the encoding byte-for-byte against frames captured
-from the stock `shared_modem_platform`.
-
-Pass `-v` for a verbose mode that logs each decoded request and reply.
-
-## Scope / roadmap
-
-Boot (`cbd-lite`) and RFS still run as separate binaries. The plan is to fold
-both into this daemon (single event loop over the modem's `/dev` nodes,
-dynamically built handover block), so it becomes the one Exynos-modem daemon —
-the analog of Qualcomm's `rmtfs`.
+Planned: **`crates/samsung-sit-ffi`** — a `#[repr(C)]` static library exposing
+`samsung-sit` to the ModemManager C plugin; the FFI boundary mirrors the
+plugin's existing `mm-sit-protocol.h`, so the transport/orchestration C is left
+untouched.
 
 ## Build
 
 ```sh
 rustup target add aarch64-unknown-linux-musl   # once
-cargo build --release                          # -> target/aarch64-unknown-linux-musl/release/exynos-modem
+cargo build --release                          # all crates -> static musl
 cargo test                                     # wire-format tests
 ```
 
-The result is a static musl binary suitable for a minimal initramfs.
-
-## Run
-
-```sh
-exynos-modem [oem-device [uecap-dir]]
-# defaults: /dev/umts_oem1  /vendor/firmware/uecapconfig
-```
+[`binrw`]: https://crates.io/crates/binrw

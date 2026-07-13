@@ -1,0 +1,25 @@
+[package]
+name = "exynos-modem"
+version = "0.1.0"
+edition = "2021"
+description = "Userspace daemon for the Exynos s5300 modem's vendor channels"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+
+[[bin]]
+name = "exynos-modem"
+path = "src/main.rs"
+
+[dependencies]
+prost = "0.14"
+# Tiny zero-dependency argument parser -- keeps the static binary small (clap's
+# derive would dominate the ~400 KB image).
+lexopt = "0.3"
+# Raw ioctl()/poll() for the boot module's std_dl handshake on /dev/umts_boot0.
+libc = "0.2"
+
+[build-dependencies]
+# protox is a pure-Rust protobuf compiler, so no system protoc is needed and the
+# static-musl build stays self-contained.
+prost-build = "0.14"
+protox = "0.9"

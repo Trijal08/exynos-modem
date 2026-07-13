@@ -1,0 +1,13 @@
+[package]
+name = "samsung-sit"
+version = "0.1.0"
+edition = "2021"
+description = "Pure codec for the Samsung SIT (Exynos RIL) wire protocol"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+
+[dependencies]
+# Declarative, byte-native binary read/write. SIT is entirely byte-aligned, so
+# binrw's addressing (sequential fields + absolute seeks) fits it directly and
+# stays far lighter than a bit-level parser. Revisit if the static binary grows.
+binrw = "0.15"

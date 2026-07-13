@@ -1,0 +1,269 @@
+//! Pure, I/O-free codec for the Samsung SIT wire protocol -- the application
+//! layer the Exynos "Shannon" modem's RIL speaks over the WWAN SIT ports
+//! (`wwan0sit0`/`wwan0sit1`).
+//!
+//! This crate owns *only* bytes <-> typed structs. It never touches a file
+//! descriptor, a mainloop, or GLib. Transport -- opening the SIT ports, matching
+//! responses to tokens, routing unsolicited indications, command timeouts --
+//! stays in the caller. Every builder maps one request id and every parser one
+//! response/indication id; the types are idiomatic Rust and get reshaped for C
+//! at the FFI boundary in a separate crate.
+//!
+//! Wire layouts are reverse-engineered from the downstream RIL library
+//! (`vendor.radio.protocol.sit.*.so`) and pinned against captured frames.
+
+use binrw::{BinRead, BinWrite};
+
+mod builders;
+mod cell_info;
+mod data_call;
+mod radio;
+mod registration;
+mod signal;
+mod sim;
+mod slot_status;
+
+pub use builders::{
+    build_carrier_manifest, build_deactivate_data_call, build_device_info,
+    build_get_data_call_list, build_oem_config, build_query, build_set_ap_system_time,
+    build_set_data_profile, build_set_fast_dormancy_info, build_set_indication_filter,
+    build_set_initial_attach_apn, build_set_logical_slot_mapping, build_set_modem_config,
+    build_set_preferred_modem, build_set_radio_power, build_set_screen_state,
+    build_setup_data_call, LogicalSlotMapping,
+};
+pub use cell_info::{parse_cell_info_list, CellInfoLte};
+pub use data_call::{parse_data_call, DataCall, IpPair};
+pub use radio::{parse_radio_state, RadioState};
+pub use registration::{parse_operator, parse_registration, Operator, Registration};
+pub use signal::{parse_signal, GsmSignal, LteSignal, Nr5gSignal, Signal, WcdmaSignal};
+pub use sim::{parse_carrier_sim_info, parse_sim_status, CarrierSimInfo, SimStatus};
+pub use slot_status::{parse_sim_slot_status, SimPort, SimSlot, SimSlotStatus};
+
+/// 8-byte SIT application header that prefixes every message, both directions.
+pub const HEADER_SIZE: usize = 8;
+/// 4-byte status word that follows the header in every *response*.
+pub const STATUS_SIZE: usize = 4;
+/// Longest APN the CP accepts in a data profile / setup request.
+pub const MAX_APN_LEN: usize = 100;
+/// The slot-status table always carries this many physical-slot records.
+pub const MAX_SLOTS: usize = 4;
+/// Maximum ports per physical slot (modern MEP layout).
+pub const MAX_PORTS: usize = 4;
+/// SHA-1 length carried in the carrier-config manifest.
+pub const SHA1_LEN: usize = 20;
+
+/// SIT message type (first header byte).
+pub mod msg_type {
+    pub const REQUEST: u8 = 0;
+    pub const RESPONSE: u8 = 1;
+    pub const INDICATION: u8 = 2;
+}
+
+/// SIT message ids the crate builds or parses (full inventory in
+/// `research/sit-protocol.md`).
+pub mod msg_id {
+    pub const GET_SIM_STATUS: u16 = 0x0200;
+    pub const GET_SIM_SLOT_STATUS: u16 = 0x024d;
+    pub const SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
+    pub const SET_LOGICAL_SLOT_MAPPING: u16 = 0x0250;
+    pub const SETUP_DATA_CALL: u16 = 0x0600;
+    pub const DEACTIVATE_DATA_CALL: u16 = 0x0601;
+    pub const GET_DATA_CALL_LIST: u16 = 0x0602;
+    pub const SET_INITIAL_ATTACH_APN: u16 = 0x0603;
+    pub const DATA_CALL_LIST_CHANGED: u16 = 0x0604;
+    pub const SET_FAST_DORMANCY_INFO: u16 = 0x0605;
+    pub const SET_DATA_PROFILE: u16 = 0x0613;
+    pub const GET_VOICE_REGISTRATION: u16 = 0x0700;
+    pub const GET_DATA_REGISTRATION: u16 = 0x0701;
+    pub const GET_OPERATOR: u16 = 0x0702;
+    pub const GET_CELL_INFO_LIST: u16 = 0x070c;
+    pub const SERVING_NETWORK: u16 = 0x070e;
+    pub const SET_PREFERRED_DATA_MODEM: u16 = 0x0740;
+    pub const SET_RADIO_POWER: u16 = 0x0800;
+    pub const GET_RADIO_POWER: u16 = 0x0801;
+    pub const RADIO_STATE_CHANGED: u16 = 0x0802;
+    pub const GET_SIGNAL_STRENGTH: u16 = 0x0900;
+    pub const SET_SCREEN_STATE: u16 = 0x0902;
+    pub const SIGNAL_STRENGTH_CHANGED: u16 = 0x0906;
+    pub const DEVICE_INFO: u16 = 0x0922;
+    pub const SET_INDICATION_FILTER: u16 = 0x0928;
+    pub const SET_MODEM_CONFIG: u16 = 0x093f;
+    pub const SET_AP_SYSTEM_TIME: u16 = 0x0949;
+    pub const CARRIER_CONFIG_MANIFEST: u16 = 0x4600;
+    pub const CARRIER_CONFIG_SIM_INFO: u16 = 0x4602;
+    pub const OEM_CONFIG: u16 = 0x4605;
+}
+
+/// The 8-byte application header. Dense and sequential.
+#[derive(Debug, Clone, PartialEq, Eq, BinRead, BinWrite)]
+#[brw(little)]
+pub struct SitHeader {
+    pub msg_type: u8,
+    pub reserved: u8,
+    pub id: u16,
+    /// Total frame length *including* this header.
+    pub length: u16,
+    pub token: u16,
+}
+
+impl SitHeader {
+    /// Parse just the header off the front of a frame.
+    pub fn parse(frame: &[u8]) -> Result<Self, SitError> {
+        SitHeader::read(&mut binrw::io::Cursor::new(frame)).map_err(binrw_err)
+    }
+
+    /// Serialize the 8-byte header.
+    pub fn to_bytes(&self) -> Result<Vec<u8>, SitError> {
+        let mut cur = binrw::io::Cursor::new(Vec::with_capacity(HEADER_SIZE));
+        self.write(&mut cur).map_err(binrw_err)?;
+        Ok(cur.into_inner())
+    }
+}
+
+/// Errors this codec can produce.
+#[derive(Debug)]
+pub enum SitError {
+    /// A data request needs a non-empty APN.
+    ApnRequired,
+    /// A fixed string field (APN/model/build/directory) exceeds its wire slot.
+    ArgTooLong(&'static str),
+    /// A count/index argument is out of range.
+    ArgOutOfRange(&'static str),
+    /// The frame's message id was not the one being parsed.
+    UnexpectedMessage { want: u16, got: u16 },
+    /// A response parser was handed a non-response frame.
+    NotAResponse,
+    /// An indication parser was handed a non-indication frame.
+    NotAnIndication,
+    /// The CP reported a non-zero transport status.
+    TransportStatus(u16),
+    /// The frame ended before a required field.
+    Truncated,
+    /// The slot-status count byte exceeds [`MAX_SLOTS`].
+    TooManySlots(u8),
+    /// A length-prefixed field exceeds its wire slot / the layout is unknown.
+    FieldTooLong(&'static str),
+    /// An unrecognized/unsupported layout size, record type, or field value;
+    /// `what` names the axis and `value` is the offending number.
+    Unsupported { what: &'static str, value: usize },
+    /// A generic malformed-frame condition.
+    Malformed(&'static str),
+    /// The frame was malformed / truncated (binrw parser).
+    Binrw(String),
+}
+
+impl std::fmt::Display for SitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SitError::ApnRequired => write!(f, "an APN is required"),
+            SitError::ArgTooLong(what) => write!(f, "SIT {what} is too long for its field"),
+            SitError::ArgOutOfRange(what) => write!(f, "SIT {what} is out of range"),
+            SitError::UnexpectedMessage { want, got } => {
+                write!(f, "expected SIT message 0x{want:04x}, got 0x{got:04x}")
+            }
+            SitError::NotAResponse => write!(f, "SIT message is not a response"),
+            SitError::NotAnIndication => write!(f, "SIT message is not an indication"),
+            SitError::TransportStatus(s) => write!(f, "SIT transport error status {s}"),
+            SitError::Truncated => write!(f, "SIT frame is truncated"),
+            SitError::TooManySlots(n) => write!(f, "SIT slot status reports {n} slots"),
+            SitError::FieldTooLong(field) => write!(f, "SIT {field} field exceeds its wire slot"),
+            SitError::Unsupported { what, value } => {
+                write!(f, "unsupported SIT {what} ({value})")
+            }
+            SitError::Malformed(what) => write!(f, "malformed SIT {what}"),
+            SitError::Binrw(e) => write!(f, "malformed SIT frame: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for SitError {}
+
+pub(crate) fn binrw_err(e: binrw::Error) -> SitError {
+    SitError::Binrw(e.to_string())
+}
+
+/// Wrap a request body in the 8-byte SIT header. Serializing a fixed header of
+/// `u8`/`u16` fields cannot fail.
+pub(crate) fn frame_header(id: u16, token: u16, body: &[u8]) -> Vec<u8> {
+    let total = HEADER_SIZE + body.len();
+    let hdr = SitHeader {
+        msg_type: msg_type::REQUEST,
+        reserved: 0,
+        id,
+        length: total as u16,
+        token,
+    };
+    let mut out = hdr
+        .to_bytes()
+        .expect("SIT header serialization is infallible");
+    out.extend_from_slice(body);
+    out
+}
+
+// ---- little-endian slice readers (bounds-checked) ----
+
+pub(crate) fn le16(b: &[u8], off: usize) -> Result<u16, SitError> {
+    Ok(u16::from_le_bytes([
+        *b.get(off).ok_or(SitError::Truncated)?,
+        *b.get(off + 1).ok_or(SitError::Truncated)?,
+    ]))
+}
+
+pub(crate) fn le32(b: &[u8], off: usize) -> Result<u32, SitError> {
+    Ok(u32::from_le_bytes([
+        *b.get(off).ok_or(SitError::Truncated)?,
+        *b.get(off + 1).ok_or(SitError::Truncated)?,
+        *b.get(off + 2).ok_or(SitError::Truncated)?,
+        *b.get(off + 3).ok_or(SitError::Truncated)?,
+    ]))
+}
+
+/// Peek the declared total frame length (including the header) from a possibly
+/// partial buffer, for stream reassembly on the transport side. Needs at least
+/// the 8-byte header.
+pub fn frame_length(buf: &[u8]) -> Result<u16, SitError> {
+    if buf.len() < HEADER_SIZE {
+        return Err(SitError::Truncated);
+    }
+    let len = le16(buf, 4)?;
+    if (len as usize) < HEADER_SIZE {
+        return Err(SitError::Malformed("frame length"));
+    }
+    Ok(len)
+}
+
+/// Validate that a frame matches one of the allowed `(id, msg_type)` pairs and --
+/// for a response -- carries a zero transport status word. This is the shared
+/// preamble behind every parser: whichever parser the caller reaches for, a
+/// wrong id, wrong direction, or CP error status maps to the same
+/// `UnexpectedMessage` / `NotAResponse` / `NotAnIndication` / `TransportStatus`
+/// error. Returns the parsed header so a caller accepting several ids can branch
+/// on `hdr.id`.
+pub(crate) fn expect_message(frame: &[u8], allowed: &[(u16, u8)]) -> Result<SitHeader, SitError> {
+    let hdr = SitHeader::parse(frame)?;
+    let Some(&(_, kind)) = allowed.iter().find(|(id, _)| *id == hdr.id) else {
+        return Err(SitError::UnexpectedMessage {
+            want: allowed[0].0,
+            got: hdr.id,
+        });
+    };
+    if hdr.msg_type != kind {
+        return Err(if kind == msg_type::RESPONSE {
+            SitError::NotAResponse
+        } else {
+            SitError::NotAnIndication
+        });
+    }
+    if kind == msg_type::RESPONSE {
+        let status = le16(frame, HEADER_SIZE)?;
+        if status != 0 {
+            return Err(SitError::TransportStatus(status));
+        }
+    }
+    Ok(hdr)
+}
+
+/// Convenience wrapper over [`expect_message`] for the common single-id response.
+pub(crate) fn expect_ok_response(frame: &[u8], want: u16) -> Result<SitHeader, SitError> {
+    expect_message(frame, &[(want, msg_type::RESPONSE)])
+}
