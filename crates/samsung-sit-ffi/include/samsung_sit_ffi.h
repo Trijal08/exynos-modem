@@ -1,0 +1,386 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 The exynos-modem authors */
+
+/*
+ * C ABI for the samsung-sit codec (Rust). GENERATED from the #[repr(C)] types
+ * in ../src/ by build.rs (cbindgen) -- do not edit by hand. GLib-free: builders
+ * return a heap byte buffer via out-params, parsers fill a caller-provided
+ * struct, errors are a status code plus samsung_sit_last_error_message(). A
+ * GLib-based caller re-wraps these into its own GByteArray/GError types behind a
+ * thin C adapter.
+ *
+ * Contract for every function:
+ *   - out-pointers must be non-null (else SAMSUNG_SIT_STATUS_NULL_POINTER);
+ *   - on any non-OK return, out-params are left untouched;
+ *   - byte buffers from samsung_sit_build_* are freed with samsung_sit_buf_free;
+ *   - the cell-info array is freed with samsung_sit_cell_info_list_free.
+ */
+
+#ifndef SAMSUNG_SIT_FFI_H
+#define SAMSUNG_SIT_FFI_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/*
+ SIM-slot table dimensions, surfaced to C for the fixed-size arrays in
+ [`SamsungSitSimSlotStatus`]. Defined here (not imported) so the generated
+ header carries their `#define`s; the asserts keep them locked to the codec.
+ */
+#define SAMSUNG_SIT_MAX_SIM_SLOTS 4
+
+#define SAMSUNG_SIT_MAX_SIM_PORTS 4
+
+/*
+ Result code returned by every FFI entry point. `Ok` is 0; the rest mirror
+ [`SitError`], with three extra codes for FFI-boundary faults.
+ */
+typedef enum {
+    SAMSUNG_SIT_STATUS_OK = 0,
+    SAMSUNG_SIT_STATUS_APN_REQUIRED = 1,
+    SAMSUNG_SIT_STATUS_ARG_TOO_LONG = 2,
+    SAMSUNG_SIT_STATUS_ARG_OUT_OF_RANGE = 3,
+    SAMSUNG_SIT_STATUS_UNEXPECTED_MESSAGE = 4,
+    SAMSUNG_SIT_STATUS_NOT_A_RESPONSE = 5,
+    SAMSUNG_SIT_STATUS_NOT_AN_INDICATION = 6,
+    SAMSUNG_SIT_STATUS_TRANSPORT_STATUS = 7,
+    SAMSUNG_SIT_STATUS_TRUNCATED = 8,
+    SAMSUNG_SIT_STATUS_TOO_MANY_SLOTS = 9,
+    SAMSUNG_SIT_STATUS_FIELD_TOO_LONG = 10,
+    SAMSUNG_SIT_STATUS_UNSUPPORTED = 11,
+    SAMSUNG_SIT_STATUS_MALFORMED = 12,
+    SAMSUNG_SIT_STATUS_BINRW = 13,
+    /*
+     A required pointer argument was null.
+     */
+    SAMSUNG_SIT_STATUS_NULL_POINTER = 14,
+    /*
+     A C string argument was not valid UTF-8.
+     */
+    SAMSUNG_SIT_STATUS_UTF8 = 15,
+} SamsungSitStatus;
+
+/*
+ Radio power state exposed to C.
+ */
+typedef enum {
+    SAMSUNG_SIT_RADIO_STATE_UNKNOWN = 0,
+    SAMSUNG_SIT_RADIO_STATE_OFF = 1,
+    SAMSUNG_SIT_RADIO_STATE_ON = 2,
+} SamsungSitRadioState;
+
+/*
+ Input mapping entry for `samsung_sit_build_set_logical_slot_mapping`.
+ */
+typedef struct {
+    uint8_t physical_slot_id;
+    uint8_t port_id;
+} SamsungSitLogicalSlotMapping;
+
+typedef struct {
+    uint8_t card_state;
+    uint8_t universal_pin_state;
+    uint8_t gsm_umts_app_index;
+    uint8_t cdma_app_index;
+    uint8_t ims_app_index;
+    uint8_t app_count;
+    uint8_t present;
+} SamsungSitSimStatus;
+
+typedef struct {
+    uint8_t state;
+    uint8_t radio_technology;
+    uint8_t registered;
+} SamsungSitRegistration;
+
+typedef struct {
+    char plmn[7];
+    char operator_short[33];
+    char operator_long[65];
+} SamsungSitOperator;
+
+typedef struct {
+    uint8_t version;
+    uint16_t rat_mask;
+    uint8_t has_gsm;
+    int32_t gsm_signal_strength;
+    int32_t gsm_bit_error_rate;
+    int32_t gsm_timing_advance;
+    uint8_t has_wcdma;
+    int32_t wcdma_signal_strength;
+    int32_t wcdma_bit_error_rate;
+    int32_t wcdma_rscp;
+    int32_t wcdma_ecno;
+    uint8_t has_lte;
+    int32_t lte_signal_strength;
+    int32_t lte_rsrp;
+    int32_t lte_rsrq;
+    int32_t lte_rssnr;
+    int32_t lte_cqi_table_index;
+    int32_t lte_cqi;
+    int32_t lte_timing_advance;
+    uint8_t has_nr5g;
+    int32_t nr5g_ss_rsrp;
+    int32_t nr5g_ss_rsrq;
+    int32_t nr5g_ss_sinr;
+    int32_t nr5g_csi_rsrp;
+    int32_t nr5g_csi_rsrq;
+    int32_t nr5g_csi_sinr;
+    int32_t nr5g_timing_advance;
+} SamsungSitSignal;
+
+/*
+ An address slot carrying either or both families (binary octets). The caller
+ formats these into whatever string form it needs.
+ */
+typedef struct {
+    uint8_t has_v4;
+    uint8_t v4[4];
+    uint8_t has_v6;
+    uint8_t v6[16];
+} SamsungSitIpPair;
+
+typedef struct {
+    uint16_t cause;
+    uint8_t cid;
+    uint8_t active;
+    SamsungSitIpPair address;
+    SamsungSitIpPair dns[2];
+    SamsungSitIpPair gateway;
+    uint32_t mtu;
+} SamsungSitDataCall;
+
+typedef struct {
+    char iccid[21];
+    char imsi[16];
+} SamsungSitCarrierSimInfo;
+
+typedef struct {
+    uint8_t iccid_len;
+    uint8_t iccid[10];
+    uint8_t logical_slot_id;
+    uint8_t state;
+} SamsungSitSimPort;
+
+typedef struct {
+    uint8_t card_state;
+    uint8_t atr_len;
+    uint8_t atr[33];
+    uint8_t eid_len;
+    uint8_t eid[16];
+    uint8_t port_count;
+    SamsungSitSimPort ports[SAMSUNG_SIT_MAX_SIM_PORTS];
+} SamsungSitSimSlot;
+
+typedef struct {
+    uint8_t legacy;
+    uint8_t slot_count;
+    SamsungSitSimSlot slots[SAMSUNG_SIT_MAX_SIM_SLOTS];
+} SamsungSitSimSlotStatus;
+
+typedef struct {
+    uint8_t registered;
+    uint8_t connection_status;
+    char operator_id[7];
+    uint32_t ci;
+    uint32_t physical_ci;
+    uint32_t tac;
+    uint32_t earfcn;
+    uint32_t bandwidth;
+    int32_t rsrp;
+    int32_t rsrq;
+    int32_t rssnr;
+    int32_t timing_advance;
+} SamsungSitCellInfoLte;
+
+#ifdef __cplusplus
+extern "C" {
+#endif // __cplusplus
+
+/*
+ The full text of the last codec error on this thread, or null if none. The
+ pointer is owned by the shim and valid only until the next call on this
+ thread; copy it before then.
+ */
+const char *samsung_sit_last_error_message(void);
+
+/*
+ A static, human-readable name for a status code (never null).
+ */
+const char *samsung_sit_status_name(SamsungSitStatus status);
+
+/*
+ Free a buffer produced by a `samsung_sit_build_*` function.
+ */
+void samsung_sit_buf_free(uint8_t *ptr, size_t len);
+
+/*
+ Peek the declared total length of a (possibly partial) frame, for stream
+ reassembly. Needs at least the 8-byte header.
+ */
+SamsungSitStatus samsung_sit_frame_peek_length(const uint8_t *data,
+                                               size_t len,
+                                               uint16_t *out_length);
+
+/*
+ Wrap an arbitrary body in the 8-byte SIT request header.
+ */
+SamsungSitStatus samsung_sit_build_request(uint16_t id,
+                                           uint16_t token,
+                                           const uint8_t *body,
+                                           size_t body_len,
+                                           uint8_t **out,
+                                           size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_query(uint16_t id,
+                                         uint16_t token,
+                                         uint8_t **out,
+                                         size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_set_radio_power(uint16_t token,
+                                                   SamsungSitRadioState state,
+                                                   uint8_t **out,
+                                                   size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_set_preferred_modem(uint16_t token,
+                                                       uint8_t modem_index,
+                                                       uint8_t **out,
+                                                       size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_set_data_profile(uint16_t token,
+                                                    const char *apn,
+                                                    uint8_t **out,
+                                                    size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_set_initial_attach_apn(uint16_t token,
+                                                          const char *apn,
+                                                          uint8_t **out,
+                                                          size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_setup_data_call(uint16_t token,
+                                                   const char *apn,
+                                                   uint8_t **out,
+                                                   size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_deactivate_data_call(uint16_t token,
+                                                        uint8_t cid,
+                                                        uint8_t reason,
+                                                        uint8_t **out,
+                                                        size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_get_data_call_list(uint16_t token,
+                                                      uint8_t **out,
+                                                      size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_set_fast_dormancy_info(uint16_t token,
+                                                          uint8_t **out,
+                                                          size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_set_indication_filter(uint16_t token,
+                                                         uint32_t filter,
+                                                         uint8_t **out,
+                                                         size_t *out_len);
+
+/*
+ `screen_on` is a boolean: nonzero = screen on.
+ */
+SamsungSitStatus samsung_sit_build_set_screen_state(uint16_t token,
+                                                    uint8_t screen_on,
+                                                    uint8_t **out,
+                                                    size_t *out_len);
+
+/*
+ `year` is the full year (1900..=2155); the C caller supplies the decomposed
+ calendar fields.
+ */
+SamsungSitStatus samsung_sit_build_set_ap_system_time(uint16_t token,
+                                                      uint16_t year,
+                                                      uint8_t month,
+                                                      uint8_t day,
+                                                      uint8_t hour,
+                                                      uint8_t minute,
+                                                      uint8_t second,
+                                                      uint8_t **out,
+                                                      size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_oem_config(uint16_t token, uint8_t **out, size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_set_modem_config(uint16_t token, uint8_t **out, size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_device_info(uint16_t token,
+                                               const char *model,
+                                               const char *build,
+                                               uint8_t **out,
+                                               size_t *out_len);
+
+/*
+ `sha1` must point to [`sit::SHA1_LEN`] (20) bytes.
+ */
+SamsungSitStatus samsung_sit_build_carrier_manifest(uint16_t token,
+                                                    const char *directory,
+                                                    const uint8_t *sha1,
+                                                    uint8_t **out,
+                                                    size_t *out_len);
+
+/*
+ `mappings` points to `count` entries (1..=4).
+ */
+SamsungSitStatus samsung_sit_build_set_logical_slot_mapping(uint16_t token,
+                                                            const SamsungSitLogicalSlotMapping *mappings,
+                                                            size_t count,
+                                                            uint8_t **out,
+                                                            size_t *out_len);
+
+SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
+                                               size_t len,
+                                               SamsungSitRadioState *out_state);
+
+SamsungSitStatus samsung_sit_parse_sim_status(const uint8_t *data,
+                                              size_t len,
+                                              SamsungSitSimStatus *out);
+
+SamsungSitStatus samsung_sit_parse_registration(const uint8_t *data,
+                                                size_t len,
+                                                SamsungSitRegistration *out);
+
+SamsungSitStatus samsung_sit_parse_operator(const uint8_t *data,
+                                            size_t len,
+                                            SamsungSitOperator *out);
+
+SamsungSitStatus samsung_sit_parse_signal(const uint8_t *data, size_t len, SamsungSitSignal *out);
+
+/*
+ Accepts both `SETUP_DATA_CALL` (0x0600) and `DATA_CALL_LIST_CHANGED` (0x0604).
+ */
+SamsungSitStatus samsung_sit_parse_data_call(const uint8_t *data,
+                                             size_t len,
+                                             SamsungSitDataCall *out);
+
+SamsungSitStatus samsung_sit_parse_carrier_sim_info(const uint8_t *data,
+                                                    size_t len,
+                                                    SamsungSitCarrierSimInfo *out);
+
+SamsungSitStatus samsung_sit_parse_sim_slot_status(const uint8_t *data,
+                                                   size_t len,
+                                                   SamsungSitSimSlotStatus *out);
+
+/*
+ Parse the cell-info list into a heap array of `*out_count` LTE records
+ (`*out_cells`), freed with [`samsung_sit_cell_info_list_free`]. An empty list
+ yields a null pointer and a zero count.
+ */
+SamsungSitStatus samsung_sit_parse_cell_info_list(const uint8_t *data,
+                                                  size_t len,
+                                                  SamsungSitCellInfoLte **out_cells,
+                                                  size_t *out_count);
+
+/*
+ Free an array returned by [`samsung_sit_parse_cell_info_list`].
+ */
+void samsung_sit_cell_info_list_free(SamsungSitCellInfoLte *ptr, size_t count);
+
+#ifdef __cplusplus
+}  // extern "C"
+#endif  // __cplusplus
+
+#endif  /* SAMSUNG_SIT_FFI_H */

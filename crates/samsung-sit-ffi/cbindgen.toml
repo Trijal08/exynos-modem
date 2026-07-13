@@ -1,0 +1,34 @@
+language = "C"
+style = "type"
+tab_width = 4
+include_guard = "SAMSUNG_SIT_FFI_H"
+cpp_compat = true
+documentation = true
+documentation_style = "c"
+usize_is_size_t = true
+no_includes = true
+sys_includes = ["stddef.h", "stdint.h"]
+header = """/* SPDX-License-Identifier: GPL-2.0-or-later */
+/* Copyright (C) 2026 The exynos-modem authors */
+
+/*
+ * C ABI for the samsung-sit codec (Rust). GENERATED from the #[repr(C)] types
+ * in ../src/ by build.rs (cbindgen) -- do not edit by hand. GLib-free: builders
+ * return a heap byte buffer via out-params, parsers fill a caller-provided
+ * struct, errors are a status code plus samsung_sit_last_error_message(). A
+ * GLib-based caller re-wraps these into its own GByteArray/GError types behind a
+ * thin C adapter.
+ *
+ * Contract for every function:
+ *   - out-pointers must be non-null (else SAMSUNG_SIT_STATUS_NULL_POINTER);
+ *   - on any non-OK return, out-params are left untouched;
+ *   - byte buffers from samsung_sit_build_* are freed with samsung_sit_buf_free;
+ *   - the cell-info array is freed with samsung_sit_cell_info_list_free.
+ */"""
+
+[export.rename]
+"MAX_SLOTS" = "SAMSUNG_SIT_MAX_SIM_SLOTS"
+"MAX_PORTS" = "SAMSUNG_SIT_MAX_SIM_PORTS"
+
+[enum]
+rename_variants = "QualifiedScreamingSnakeCase"

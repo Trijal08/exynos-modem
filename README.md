@@ -12,11 +12,11 @@ bring-up of the Google Tensor G4 (Pixel 9a). A Cargo workspace of peer crates:
   owning the `wwan0sit*` ports and the async/mainloop) and natively by any
   future Rust modem daemon. Written with [`binrw`] for declarative binary
   layouts.
-
-Planned: **`crates/samsung-sit-ffi`** — a `#[repr(C)]` static library exposing
-`samsung-sit` to the ModemManager C plugin; the FFI boundary mirrors the
-plugin's existing `mm-sit-protocol.h`, so the transport/orchestration C is left
-untouched.
+- **`crates/samsung-sit-ffi`** — a `#[repr(C)]` static library
+  (`libsamsung_sit_ffi.a`) exposing `samsung-sit` to the ModemManager C plugin.
+  The ABI is GLib-free (byte-buffer out-params, status codes); a thin C adapter
+  re-wraps it into the `GByteArray`/`GError` shapes of the plugin's existing
+  `mm-sit-protocol.h`, so the transport/orchestration C is left untouched.
 
 ## Build
 

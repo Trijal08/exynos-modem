@@ -1,0 +1,306 @@
+//! Request builders -- one C entry point per SIT request. Each writes a heap
+//! frame to `out`/`out_len` (free with `samsung_sit_buf_free`) and returns a
+//! [`SamsungSitStatus`].
+
+use core::ffi::c_char;
+
+use samsung_sit as sit;
+
+use crate::{
+    cstr, emit_bytes, emit_result, in_slice, SamsungSitLogicalSlotMapping, SamsungSitRadioState,
+    SamsungSitStatus,
+};
+
+/// Wrap an arbitrary body in the 8-byte SIT request header.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_request(
+    id: u16,
+    token: u16,
+    body: *const u8,
+    body_len: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let body: &[u8] = if body_len == 0 {
+        &[]
+    } else {
+        match in_slice(body, body_len) {
+            Ok(b) => b,
+            Err(s) => return s,
+        }
+    };
+    let total = sit::HEADER_SIZE + body.len();
+    if total > u16::MAX as usize {
+        return SamsungSitStatus::ArgOutOfRange;
+    }
+    let hdr = sit::SitHeader {
+        msg_type: sit::msg_type::REQUEST,
+        reserved: 0,
+        id,
+        length: total as u16,
+        token,
+    };
+    let mut frame = hdr
+        .to_bytes()
+        .expect("SIT header serialization is infallible");
+    frame.extend_from_slice(body);
+    emit_bytes(frame, out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_query(
+    id: u16,
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_query(id, token), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_radio_power(
+    token: u16,
+    state: SamsungSitRadioState,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let state = match state {
+        SamsungSitRadioState::Unknown => sit::RadioState::Unknown,
+        SamsungSitRadioState::Off => sit::RadioState::Off,
+        SamsungSitRadioState::On => sit::RadioState::On,
+    };
+    emit_bytes(sit::build_set_radio_power(token, state), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_preferred_modem(
+    token: u16,
+    modem_index: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(
+        sit::build_set_preferred_modem(token, modem_index),
+        out,
+        out_len,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_data_profile(
+    token: u16,
+    apn: *const c_char,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let apn = match cstr(apn) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    emit_result(sit::build_set_data_profile(token, apn), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn(
+    token: u16,
+    apn: *const c_char,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let apn = match cstr(apn) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    emit_result(sit::build_set_initial_attach_apn(token, apn), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
+    token: u16,
+    apn: *const c_char,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let apn = match cstr(apn) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    emit_result(sit::build_setup_data_call(token, apn), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_deactivate_data_call(
+    token: u16,
+    cid: u8,
+    reason: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(
+        sit::build_deactivate_data_call(token, cid, reason),
+        out,
+        out_len,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_get_data_call_list(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_get_data_call_list(token), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_fast_dormancy_info(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_set_fast_dormancy_info(token), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_indication_filter(
+    token: u16,
+    filter: u32,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(
+        sit::build_set_indication_filter(token, filter),
+        out,
+        out_len,
+    )
+}
+
+/// `screen_on` is a boolean: nonzero = screen on.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_screen_state(
+    token: u16,
+    screen_on: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(
+        sit::build_set_screen_state(token, screen_on != 0),
+        out,
+        out_len,
+    )
+}
+
+/// `year` is the full year (1900..=2155); the C caller supplies the decomposed
+/// calendar fields.
+#[allow(clippy::too_many_arguments)]
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_ap_system_time(
+    token: u16,
+    year: u16,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_result(
+        sit::build_set_ap_system_time(token, year, month, day, hour, minute, second),
+        out,
+        out_len,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_oem_config(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_oem_config(token), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_modem_config(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_set_modem_config(token), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_device_info(
+    token: u16,
+    model: *const c_char,
+    build: *const c_char,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let model = match cstr(model) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    let build = match cstr(build) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    emit_result(sit::build_device_info(token, model, build), out, out_len)
+}
+
+/// `sha1` must point to [`sit::SHA1_LEN`] (20) bytes.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_carrier_manifest(
+    token: u16,
+    directory: *const c_char,
+    sha1: *const u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let directory = match cstr(directory) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    if sha1.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let mut digest = [0u8; sit::SHA1_LEN];
+    core::ptr::copy_nonoverlapping(sha1, digest.as_mut_ptr(), sit::SHA1_LEN);
+    emit_result(
+        sit::build_carrier_manifest(token, directory, &digest),
+        out,
+        out_len,
+    )
+}
+
+/// `mappings` points to `count` entries (1..=4).
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_logical_slot_mapping(
+    token: u16,
+    mappings: *const SamsungSitLogicalSlotMapping,
+    count: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    if mappings.is_null() && count > 0 {
+        return SamsungSitStatus::NullPointer;
+    }
+    let slice = if count == 0 {
+        &[]
+    } else {
+        core::slice::from_raw_parts(mappings, count)
+    };
+    let mappings: Vec<sit::LogicalSlotMapping> = slice
+        .iter()
+        .map(|m| sit::LogicalSlotMapping {
+            physical_slot_id: m.physical_slot_id,
+            port_id: m.port_id,
+        })
+        .collect();
+    emit_result(
+        sit::build_set_logical_slot_mapping(token, &mappings),
+        out,
+        out_len,
+    )
+}

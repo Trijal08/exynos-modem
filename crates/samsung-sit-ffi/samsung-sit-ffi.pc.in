@@ -1,0 +1,10 @@
+prefix=@prefix@
+exec_prefix=${prefix}
+libdir=${exec_prefix}/lib
+includedir=${prefix}/include
+
+Name: samsung-sit-ffi
+Description: C ABI for the samsung-sit SIT (Exynos RIL) wire codec
+Version: @version@
+Libs: -L${libdir} -lsamsung_sit_ffi
+Cflags: -I${includedir}

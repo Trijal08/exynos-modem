@@ -1,0 +1,27 @@
+[package]
+name = "samsung-sit-ffi"
+version = "0.1.0"
+edition = "2021"
+description = "C ABI exposing the samsung-sit codec to C consumers"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+
+[lib]
+# `lib` for the crate's own tests; `cdylib` (libsamsung_sit_ffi.so) is what a
+# shared-module C consumer links against, and `staticlib` is offered for static
+# consumers. include/samsung_sit_ffi.h is generated from the #[repr(C)] types by
+# build.rs (cbindgen), so it cannot drift from the Rust ABI. (Building for the
+# workspace's default static-musl target prints a harmless "dropping cdylib"
+# note; this crate is a C library, not shipped in the static initramfs.)
+crate-type = ["lib", "cdylib", "staticlib"]
+
+[dependencies]
+# The pure codec. This crate adds only the C-ABI marshalling on top, so it stays
+# dependency-free (any GLib coupling lives in the C caller, not here).
+samsung-sit = { path = "../samsung-sit" }
+
+[build-dependencies]
+# Generates include/samsung_sit_ffi.h from the #[repr(C)] types (see build.rs).
+# Build-time only: nothing in the shipped library links it, and a C consumer
+# building against the installed header + pkg-config file never pulls it in.
+cbindgen = "0.29"

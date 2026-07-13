@@ -1,0 +1,348 @@
+//! `#[repr(C)]` structs the C ABI exposes -- one per parsed message -- plus the
+//! conversions from [`samsung_sit`]'s idiomatic Rust types. `build.rs` generates
+//! `include/samsung_sit_ffi.h` from these with cbindgen.
+
+use core::ffi::c_char;
+
+use samsung_sit::{
+    CarrierSimInfo, CellInfoLte, DataCall, IpPair, Operator, RadioState, Registration, Signal,
+    SimSlotStatus, SimStatus,
+};
+
+use crate::{SamsungSitRadioState, MAX_PORTS, MAX_SLOTS};
+
+/// Copy `s` into a fixed NUL-terminated C buffer, truncating to fit.
+fn copy_cstr(dst: &mut [c_char], s: &str) {
+    dst.fill(0);
+    let bytes = s.as_bytes();
+    let n = bytes.len().min(dst.len() - 1);
+    for (d, &b) in dst.iter_mut().zip(&bytes[..n]) {
+        *d = b as c_char;
+    }
+}
+
+impl From<RadioState> for SamsungSitRadioState {
+    fn from(r: RadioState) -> Self {
+        match r {
+            RadioState::Unknown => Self::Unknown,
+            RadioState::Off => Self::Off,
+            RadioState::On => Self::On,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitSimStatus {
+    pub card_state: u8,
+    pub universal_pin_state: u8,
+    pub gsm_umts_app_index: u8,
+    pub cdma_app_index: u8,
+    pub ims_app_index: u8,
+    pub app_count: u8,
+    pub present: u8,
+}
+
+impl From<SimStatus> for SamsungSitSimStatus {
+    fn from(s: SimStatus) -> Self {
+        Self {
+            card_state: s.card_state,
+            universal_pin_state: s.universal_pin_state,
+            gsm_umts_app_index: s.gsm_umts_app_index,
+            cdma_app_index: s.cdma_app_index,
+            ims_app_index: s.ims_app_index,
+            app_count: s.app_count,
+            present: s.present as u8,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitRegistration {
+    pub state: u8,
+    pub radio_technology: u8,
+    pub registered: u8,
+}
+
+impl From<Registration> for SamsungSitRegistration {
+    fn from(r: Registration) -> Self {
+        Self {
+            state: r.state,
+            radio_technology: r.radio_technology,
+            registered: r.registered as u8,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitOperator {
+    pub plmn: [c_char; 7],
+    pub operator_short: [c_char; 33],
+    pub operator_long: [c_char; 65],
+}
+
+impl From<Operator> for SamsungSitOperator {
+    fn from(op: Operator) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        copy_cstr(&mut o.plmn, &op.plmn);
+        copy_cstr(&mut o.operator_short, &op.short_name);
+        copy_cstr(&mut o.operator_long, &op.long_name);
+        o
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitSignal {
+    pub version: u8,
+    pub rat_mask: u16,
+
+    pub has_gsm: u8,
+    pub gsm_signal_strength: i32,
+    pub gsm_bit_error_rate: i32,
+    pub gsm_timing_advance: i32,
+
+    pub has_wcdma: u8,
+    pub wcdma_signal_strength: i32,
+    pub wcdma_bit_error_rate: i32,
+    pub wcdma_rscp: i32,
+    pub wcdma_ecno: i32,
+
+    pub has_lte: u8,
+    pub lte_signal_strength: i32,
+    pub lte_rsrp: i32,
+    pub lte_rsrq: i32,
+    pub lte_rssnr: i32,
+    pub lte_cqi_table_index: i32,
+    pub lte_cqi: i32,
+    pub lte_timing_advance: i32,
+
+    pub has_nr5g: u8,
+    pub nr5g_ss_rsrp: i32,
+    pub nr5g_ss_rsrq: i32,
+    pub nr5g_ss_sinr: i32,
+    pub nr5g_csi_rsrp: i32,
+    pub nr5g_csi_rsrq: i32,
+    pub nr5g_csi_sinr: i32,
+    pub nr5g_timing_advance: i32,
+}
+
+impl From<Signal> for SamsungSitSignal {
+    fn from(s: Signal) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.version = s.version;
+        o.rat_mask = s.rat_mask;
+        // The optional metrics carry the RIL "unavailable" sentinel (INT32_MAX)
+        // unless the layout actually supplies them.
+        o.gsm_timing_advance = i32::MAX;
+        o.lte_cqi_table_index = i32::MAX;
+        o.nr5g_timing_advance = i32::MAX;
+        if let Some(g) = s.gsm {
+            o.has_gsm = 1;
+            o.gsm_signal_strength = g.signal_strength;
+            o.gsm_bit_error_rate = g.bit_error_rate;
+            if let Some(ta) = g.timing_advance {
+                o.gsm_timing_advance = ta;
+            }
+        }
+        if let Some(w) = s.wcdma {
+            o.has_wcdma = 1;
+            o.wcdma_signal_strength = w.signal_strength;
+            o.wcdma_bit_error_rate = w.bit_error_rate;
+            o.wcdma_rscp = w.rscp;
+            o.wcdma_ecno = w.ecno;
+        }
+        if let Some(l) = s.lte {
+            o.has_lte = 1;
+            o.lte_signal_strength = l.signal_strength;
+            o.lte_rsrp = l.rsrp;
+            o.lte_rsrq = l.rsrq;
+            o.lte_rssnr = l.rssnr;
+            if let Some(cqi) = l.cqi_table_index {
+                o.lte_cqi_table_index = cqi;
+            }
+            o.lte_cqi = l.cqi;
+            o.lte_timing_advance = l.timing_advance;
+        }
+        if let Some(n) = s.nr5g {
+            o.has_nr5g = 1;
+            o.nr5g_ss_rsrp = n.ss_rsrp;
+            o.nr5g_ss_rsrq = n.ss_rsrq;
+            o.nr5g_ss_sinr = n.ss_sinr;
+            o.nr5g_csi_rsrp = n.csi_rsrp;
+            o.nr5g_csi_rsrq = n.csi_rsrq;
+            o.nr5g_csi_sinr = n.csi_sinr;
+            if let Some(ta) = n.timing_advance {
+                o.nr5g_timing_advance = ta;
+            }
+        }
+        o
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitCellInfoLte {
+    pub registered: u8,
+    pub connection_status: u8,
+    pub operator_id: [c_char; 7],
+    pub ci: u32,
+    pub physical_ci: u32,
+    pub tac: u32,
+    pub earfcn: u32,
+    pub bandwidth: u32,
+    pub rsrp: i32,
+    pub rsrq: i32,
+    pub rssnr: i32,
+    pub timing_advance: i32,
+}
+
+impl From<CellInfoLte> for SamsungSitCellInfoLte {
+    fn from(c: CellInfoLte) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.registered = c.registered as u8;
+        o.connection_status = c.connection_status;
+        copy_cstr(&mut o.operator_id, &c.operator_id);
+        o.ci = c.ci;
+        o.physical_ci = c.physical_ci;
+        o.tac = c.tac;
+        o.earfcn = c.earfcn;
+        o.bandwidth = c.bandwidth;
+        o.rsrp = c.rsrp;
+        o.rsrq = c.rsrq;
+        o.rssnr = c.rssnr;
+        o.timing_advance = c.timing_advance;
+        o
+    }
+}
+
+/// An address slot carrying either or both families (binary octets). The caller
+/// formats these into whatever string form it needs.
+#[repr(C)]
+pub struct SamsungSitIpPair {
+    pub has_v4: u8,
+    pub v4: [u8; 4],
+    pub has_v6: u8,
+    pub v6: [u8; 16],
+}
+
+impl From<IpPair> for SamsungSitIpPair {
+    fn from(p: IpPair) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        if let Some(a) = p.v4 {
+            o.has_v4 = 1;
+            o.v4 = a.octets();
+        }
+        if let Some(a) = p.v6 {
+            o.has_v6 = 1;
+            o.v6 = a.octets();
+        }
+        o
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitDataCall {
+    pub cause: u16,
+    pub cid: u8,
+    pub active: u8,
+    pub address: SamsungSitIpPair,
+    pub dns: [SamsungSitIpPair; 2],
+    pub gateway: SamsungSitIpPair,
+    pub mtu: u32,
+}
+
+impl From<DataCall> for SamsungSitDataCall {
+    fn from(d: DataCall) -> Self {
+        let DataCall {
+            cause,
+            cid,
+            active,
+            address,
+            dns,
+            gateway,
+            mtu,
+        } = d;
+        let [dns0, dns1] = dns;
+        Self {
+            cause,
+            cid,
+            active: active as u8,
+            address: address.into(),
+            dns: [dns0.into(), dns1.into()],
+            gateway: gateway.into(),
+            mtu,
+        }
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitCarrierSimInfo {
+    pub iccid: [c_char; 21],
+    pub imsi: [c_char; 16],
+}
+
+impl From<CarrierSimInfo> for SamsungSitCarrierSimInfo {
+    fn from(c: CarrierSimInfo) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        copy_cstr(&mut o.iccid, &c.iccid);
+        copy_cstr(&mut o.imsi, &c.imsi);
+        o
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitSimPort {
+    pub iccid_len: u8,
+    pub iccid: [u8; 10],
+    pub logical_slot_id: u8,
+    pub state: u8,
+}
+
+#[repr(C)]
+pub struct SamsungSitSimSlot {
+    pub card_state: u8,
+    pub atr_len: u8,
+    pub atr: [u8; 33],
+    pub eid_len: u8,
+    pub eid: [u8; 16],
+    pub port_count: u8,
+    pub ports: [SamsungSitSimPort; MAX_PORTS],
+}
+
+#[repr(C)]
+pub struct SamsungSitSimSlotStatus {
+    pub legacy: u8,
+    pub slot_count: u8,
+    pub slots: [SamsungSitSimSlot; MAX_SLOTS],
+}
+
+impl From<SimSlotStatus> for SamsungSitSimSlotStatus {
+    fn from(s: SimSlotStatus) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.legacy = s.legacy as u8;
+        o.slot_count = s.slots.len().min(MAX_SLOTS) as u8;
+        for (slot_out, slot) in o.slots.iter_mut().zip(s.slots) {
+            slot_out.card_state = slot.card_state;
+            let n = slot.atr.len().min(slot_out.atr.len());
+            slot_out.atr_len = n as u8;
+            slot_out.atr[..n].copy_from_slice(&slot.atr[..n]);
+            let n = slot.eid.len().min(slot_out.eid.len());
+            slot_out.eid_len = n as u8;
+            slot_out.eid[..n].copy_from_slice(&slot.eid[..n]);
+            slot_out.port_count = slot.ports.len().min(MAX_PORTS) as u8;
+            for (port_out, port) in slot_out.ports.iter_mut().zip(slot.ports) {
+                let n = port.iccid.len().min(port_out.iccid.len());
+                port_out.iccid_len = n as u8;
+                port_out.iccid[..n].copy_from_slice(&port.iccid[..n]);
+                port_out.logical_slot_id = port.logical_slot_id;
+                port_out.state = port.state;
+            }
+        }
+        o
+    }
+}
+
+/// Input mapping entry for `samsung_sit_build_set_logical_slot_mapping`.
+#[repr(C)]
+pub struct SamsungSitLogicalSlotMapping {
+    pub physical_slot_id: u8,
+    pub port_id: u8,
+}
