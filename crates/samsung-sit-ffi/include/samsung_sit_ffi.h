@@ -350,7 +350,12 @@ SamsungSitStatus samsung_sit_parse_operator(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_signal(const uint8_t *data, size_t len, SamsungSitSignal *out);
 
 /*
- Accepts both `SETUP_DATA_CALL` (0x0600) and `DATA_CALL_LIST_CHANGED` (0x0604).
+ Accepts both `SETUP_DATA_CALL` (0x0600) and `DATA_CALL_LIST_CHANGED` (0x0604),
+ returning only the first (default) call of the message.
+
+ TODO: remove once the ModemManager plugin routes every data-call message
+ through [`samsung_sit_parse_data_call_list`] (it drops all but the first
+ call, which is wrong for a `DATA_CALL_LIST_CHANGED` carrying several PDNs).
  */
 SamsungSitStatus samsung_sit_parse_data_call(const uint8_t *data,
                                              size_t len,
@@ -378,6 +383,23 @@ SamsungSitStatus samsung_sit_parse_cell_info_list(const uint8_t *data,
  Free an array returned by [`samsung_sit_parse_cell_info_list`].
  */
 void samsung_sit_cell_info_list_free(SamsungSitCellInfoLte *ptr, size_t count);
+
+/*
+ Parse a `SETUP_DATA_CALL` (0x0600) response or `DATA_CALL_LIST_CHANGED`
+ (0x0604) indication into a heap array of `*out_count` calls (`*out_calls`),
+ freed with [`samsung_sit_data_call_list_free`]. A `DATA_CALL_LIST_CHANGED`
+ may carry several PDNs (default + IMS/tethering); an empty list yields a null
+ pointer and a zero count.
+ */
+SamsungSitStatus samsung_sit_parse_data_call_list(const uint8_t *data,
+                                                  size_t len,
+                                                  SamsungSitDataCall **out_calls,
+                                                  size_t *out_count);
+
+/*
+ Free an array returned by [`samsung_sit_parse_data_call_list`].
+ */
+void samsung_sit_data_call_list_free(SamsungSitDataCall *ptr, size_t count);
 
 #ifdef __cplusplus
 }  // extern "C"

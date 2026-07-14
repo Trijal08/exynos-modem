@@ -78,7 +78,12 @@ pub unsafe extern "C" fn samsung_sit_parse_signal(
     fill(data, len, out, sit::parse_signal)
 }
 
-/// Accepts both `SETUP_DATA_CALL` (0x0600) and `DATA_CALL_LIST_CHANGED` (0x0604).
+/// Accepts both `SETUP_DATA_CALL` (0x0600) and `DATA_CALL_LIST_CHANGED` (0x0604),
+/// returning only the first (default) call of the message.
+///
+/// TODO: remove once the ModemManager plugin routes every data-call message
+/// through [`samsung_sit_parse_data_call_list`] (it drops all but the first
+/// call, which is wrong for a `DATA_CALL_LIST_CHANGED` carrying several PDNs).
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_parse_data_call(
     data: *const u8,
@@ -145,6 +150,57 @@ pub unsafe extern "C" fn samsung_sit_parse_cell_info_list(
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_cell_info_list_free(
     ptr: *mut SamsungSitCellInfoLte,
+    count: usize,
+) {
+    if ptr.is_null() || count == 0 {
+        return;
+    }
+    drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+        ptr, count,
+    )));
+}
+
+/// Parse a `SETUP_DATA_CALL` (0x0600) response or `DATA_CALL_LIST_CHANGED`
+/// (0x0604) indication into a heap array of `*out_count` calls (`*out_calls`),
+/// freed with [`samsung_sit_data_call_list_free`]. A `DATA_CALL_LIST_CHANGED`
+/// may carry several PDNs (default + IMS/tethering); an empty list yields a null
+/// pointer and a zero count.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_data_call_list(
+    data: *const u8,
+    len: usize,
+    out_calls: *mut *mut SamsungSitDataCall,
+    out_count: *mut usize,
+) -> SamsungSitStatus {
+    if out_calls.is_null() || out_count.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let buf = match in_slice(data, len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    match sit::parse_data_call_list(buf) {
+        Ok(calls) => {
+            let converted: Vec<SamsungSitDataCall> = calls.into_iter().map(Into::into).collect();
+            let n = converted.len();
+            if n == 0 {
+                out_calls.write(core::ptr::null_mut());
+                out_count.write(0);
+                return SamsungSitStatus::Ok;
+            }
+            let ptr = Box::into_raw(converted.into_boxed_slice()).cast::<SamsungSitDataCall>();
+            out_calls.write(ptr);
+            out_count.write(n);
+            SamsungSitStatus::Ok
+        }
+        Err(e) => status_from_err(&e),
+    }
+}
+
+/// Free an array returned by [`samsung_sit_parse_data_call_list`].
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_data_call_list_free(
+    ptr: *mut SamsungSitDataCall,
     count: usize,
 ) {
     if ptr.is_null() || count == 0 {
