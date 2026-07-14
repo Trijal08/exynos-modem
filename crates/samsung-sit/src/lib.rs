@@ -32,7 +32,10 @@ pub use builders::{
     build_set_preferred_modem, build_set_radio_power, build_set_screen_state,
     build_setup_data_call, LogicalSlotMapping,
 };
-pub use cell_info::{parse_cell_info_list, CellInfoLte};
+pub use cell_info::{
+    parse_cell_info, parse_cell_info_list, CellInfoGsm, CellInfoList, CellInfoLte, CellInfoNr,
+    CellInfoWcdma,
+};
 pub use data_call::{parse_data_call, DataCall, IpPair};
 pub use network::{parse_network_selection_mode, parse_ps_service, NetworkSelectionMode};
 pub use radio::{parse_radio_state, RadioState};
