@@ -36,7 +36,7 @@ pub use cell_info::{
     parse_cell_info, parse_cell_info_list, CellInfoGsm, CellInfoList, CellInfoLte, CellInfoNr,
     CellInfoWcdma,
 };
-pub use data_call::{parse_data_call, DataCall, IpPair};
+pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair};
 pub use network::{parse_network_selection_mode, parse_ps_service, NetworkSelectionMode};
 pub use radio::{parse_radio_state, RadioState};
 pub use registration::{parse_operator, parse_registration, Operator, Registration};

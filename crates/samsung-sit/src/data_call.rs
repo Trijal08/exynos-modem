@@ -113,38 +113,63 @@ fn empty_data_call() -> DataCall {
     }
 }
 
-/// Parse a `SETUP_DATA_CALL` (0x0600) response or a `DATA_CALL_LIST_CHANGED`
-/// (0x0604) indication into a [`DataCall`]. The indication's count byte at
-/// payload start selects between the empty result and a single call record.
-pub fn parse_data_call(frame: &[u8]) -> Result<DataCall, SitError> {
+/// The dense base item is 132 bytes; a per-call record is at least this large.
+const ITEM_BASE: usize = 132;
+
+fn decode_item(bytes: &[u8]) -> Result<DataCall, SitError> {
+    let it = DataCallItem::read(&mut binrw::io::Cursor::new(bytes)).map_err(binrw_err)?;
+    Ok(item_to_call(it))
+}
+
+/// Parse every data call from a `SETUP_DATA_CALL` (0x0600) response or a
+/// `DATA_CALL_LIST_CHANGED` (0x0604) indication. The response carries a single
+/// call; the indication is count-prefixed and may carry several at once (e.g. a
+/// default APN alongside an IMS or tethering PDN). All items in one message
+/// share a size (`DetermineDCTypeBySize`), so the per-item stride is the record
+/// region divided by the count. An empty indication yields an empty list.
+pub fn parse_data_call_list(frame: &[u8]) -> Result<Vec<DataCall>, SitError> {
     let hdr = SitHeader::parse(frame)?;
-    let item_off = match hdr.id {
+    match hdr.id {
         msg_id::SETUP_DATA_CALL => {
             expect_ok_response(frame, msg_id::SETUP_DATA_CALL)?;
-            HEADER_SIZE + STATUS_SIZE // 0x0c
+            let item = frame
+                .get(HEADER_SIZE + STATUS_SIZE..)
+                .ok_or(SitError::Truncated)?;
+            Ok(vec![decode_item(item)?])
         }
         msg_id::DATA_CALL_LIST_CHANGED => {
             expect_message(
                 frame,
                 &[(msg_id::DATA_CALL_LIST_CHANGED, msg_type::INDICATION)],
             )?;
-            let count = *frame.get(HEADER_SIZE).ok_or(SitError::Truncated)?;
+            let count = *frame.get(HEADER_SIZE).ok_or(SitError::Truncated)? as usize;
+            let items = frame.get(HEADER_SIZE + 1..).ok_or(SitError::Truncated)?;
             if count == 0 {
-                return Ok(empty_data_call());
+                return Ok(Vec::new());
             }
-            HEADER_SIZE + 1 // 0x09
+            let stride = items.len() / count;
+            if stride < ITEM_BASE {
+                return Err(SitError::Malformed("data-call list item stride"));
+            }
+            (0..count)
+                .map(|i| decode_item(items.get(i * stride..).ok_or(SitError::Truncated)?))
+                .collect()
         }
-        got => {
-            return Err(SitError::UnexpectedMessage {
-                want: msg_id::SETUP_DATA_CALL,
-                got,
-            })
-        }
-    };
+        got => Err(SitError::UnexpectedMessage {
+            want: msg_id::SETUP_DATA_CALL,
+            got,
+        }),
+    }
+}
 
-    let item = frame.get(item_off..).ok_or(SitError::Truncated)?;
-    let it = DataCallItem::read(&mut binrw::io::Cursor::new(item)).map_err(binrw_err)?;
-    Ok(item_to_call(it))
+/// Parse a single data call -- the first (default) call of a
+/// `SETUP_DATA_CALL`/`DATA_CALL_LIST_CHANGED` message, or an inactive placeholder
+/// for an empty list. For the full list use [`parse_data_call_list`].
+pub fn parse_data_call(frame: &[u8]) -> Result<DataCall, SitError> {
+    Ok(parse_data_call_list(frame)?
+        .into_iter()
+        .next()
+        .unwrap_or_else(empty_data_call))
 }
 
 #[cfg(test)]
@@ -271,5 +296,39 @@ mod tests {
         assert!(!dc.active);
         assert_eq!(dc.cid, 0);
         assert_eq!(dc.address.v4, None);
+        assert!(parse_data_call_list(&f).unwrap().is_empty());
+    }
+
+    #[test]
+    fn list_changed_two_calls_decode_by_stride() {
+        // count=2 (e.g. default + IMS/tethering); items are back-to-back at the
+        // per-item stride = record_region / count. Synthetic private addresses.
+        const STRIDE: usize = 132; // base item, no extensions
+        let total = 9 + 2 * STRIDE;
+        let mut f = vec![0u8; total];
+        f[..8].copy_from_slice(&[2, 0, 0x04, 0x06, 0, 0, 0, 0]); // 0x0604 indication
+        f[4..6].copy_from_slice(&(total as u16).to_le_bytes());
+        f[8] = 2; // count
+
+        for (i, (cid, last, mtu)) in [(2u8, 2u8, 1500u32), (3, 3, 1428)].iter().enumerate() {
+            let it = 9 + i * STRIDE;
+            f[it + 0x02] = *cid;
+            f[it + 0x03] = 1; // active
+            f[it + 0x04] = 1; // addr_type v4
+            f[it + 0x05..it + 0x09].copy_from_slice(&[10, 0, 0, *last]);
+            f[it + 0x7f..it + 0x83].copy_from_slice(&mtu.to_le_bytes());
+        }
+
+        let calls = parse_data_call_list(&f).unwrap();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].cid, 2);
+        assert_eq!(calls[0].address.v4, Some(Ipv4Addr::new(10, 0, 0, 2)));
+        assert_eq!(calls[0].mtu, 1500);
+        assert_eq!(calls[1].cid, 3);
+        assert_eq!(calls[1].address.v4, Some(Ipv4Addr::new(10, 0, 0, 3)));
+        assert_eq!(calls[1].mtu, 1428);
+
+        // The single-call accessor still returns the first (default) call.
+        assert_eq!(parse_data_call(&f).unwrap().cid, 2);
     }
 }
