@@ -17,6 +17,7 @@ use binrw::{BinRead, BinWrite};
 mod builders;
 mod cell_info;
 mod data_call;
+mod network;
 mod radio;
 mod registration;
 mod signal;
@@ -33,6 +34,7 @@ pub use builders::{
 };
 pub use cell_info::{parse_cell_info_list, CellInfoLte};
 pub use data_call::{parse_data_call, DataCall, IpPair};
+pub use network::{parse_network_selection_mode, parse_ps_service, NetworkSelectionMode};
 pub use radio::{parse_radio_state, RadioState};
 pub use registration::{parse_operator, parse_registration, Operator, Registration};
 pub use signal::{parse_signal, GsmSignal, LteSignal, Nr5gSignal, Signal, WcdmaSignal};
@@ -76,8 +78,10 @@ pub mod msg_id {
     pub const GET_VOICE_REGISTRATION: u16 = 0x0700;
     pub const GET_DATA_REGISTRATION: u16 = 0x0701;
     pub const GET_OPERATOR: u16 = 0x0702;
+    pub const QUERY_NETWORK_SELECTION_MODE: u16 = 0x0703;
     pub const GET_CELL_INFO_LIST: u16 = 0x070c;
     pub const SERVING_NETWORK: u16 = 0x070e;
+    pub const GET_PS_SERVICE: u16 = 0x0711;
     pub const SET_PREFERRED_DATA_MODEM: u16 = 0x0740;
     pub const SET_RADIO_POWER: u16 = 0x0800;
     pub const GET_RADIO_POWER: u16 = 0x0801;
