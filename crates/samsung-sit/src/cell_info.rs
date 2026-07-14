@@ -57,9 +57,12 @@ pub fn parse_cell_info_list(frame: &[u8]) -> Result<Vec<CellInfoLte>, SitError> 
         }
         offset += record_size;
     }
-    if offset != len {
-        return Err(SitError::Malformed("cell-info trailing bytes"));
-    }
+    // The downstream V5 walker (CellInfoListParserV5::FillCellInfo) consumes
+    // exactly `count` records and never asserts it reached the end of the
+    // buffer -- so trailing bytes are legal. A capture confirms it: every
+    // NR-bearing response appends a 4-byte zero trailer after the records (an
+    // ENDC/reserved field, always 0). We match downstream and ignore any
+    // remainder rather than rejecting these frames.
     Ok(cells)
 }
 
@@ -133,6 +136,41 @@ mod tests {
         assert_eq!(c.rsrq, 9);
         assert_eq!(c.rssnr, 20);
         assert_eq!(c.timing_advance, 2);
+    }
+
+    #[test]
+    fn nr_record_is_skipped_and_trailer_ignored() {
+        // count=2: an NR record (type 5, 0x18c) we step over, then one LTE
+        // record (type 2, 0x13c) we decode, then the 4-byte zero trailer the CP
+        // appends to NR-bearing responses. The LTE cell must still come through.
+        const NR: usize = 0x18c;
+        const LTE: usize = 0x13c;
+        let total = 16 + NR + LTE + 4;
+        let mut raw = vec![0u8; total];
+        raw[..8].copy_from_slice(&[1, 0, 0x0c, 0x07, 0, 0, 1, 0]); // 0x070c response
+        raw[4..6].copy_from_slice(&(total as u16).to_le_bytes());
+        raw[12..16].copy_from_slice(&2u32.to_le_bytes()); // count = 2
+
+        raw[16] = 5; // NR record (stepped over)
+
+        let rec = 16 + NR;
+        raw[rec] = 2; // LTE
+        raw[rec + 1] = 1; // registered
+        raw[rec + 2] = 1; // connection status
+        let lte = rec + 3;
+        raw[lte..lte + 6].copy_from_slice(b"00101#"); // synthetic test PLMN
+        let put = |raw: &mut [u8], off: usize, v: u32| {
+            raw[lte + off..lte + off + 4].copy_from_slice(&v.to_le_bytes())
+        };
+        put(&mut raw, 6, 0x0abcdef0); // ci
+        put(&mut raw, 0x121, 90); // rsrp
+        // last 4 bytes stay zero: the NR trailer
+
+        let cells = parse_cell_info_list(&raw).unwrap();
+        assert_eq!(cells.len(), 1);
+        assert_eq!(cells[0].operator_id, "00101");
+        assert_eq!(cells[0].ci, 0x0abcdef0);
+        assert_eq!(cells[0].rsrp, 90);
     }
 
     #[test]
