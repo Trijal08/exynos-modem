@@ -1,7 +1,8 @@
-//! Data-registration state (`GET_DATA_REGISTRATION` 0x0701) and operator info
-//! (`GET_OPERATOR` 0x0702 response / `SERVING_NETWORK` 0x070e indication).
+//! Voice/data registration state (`GET_VOICE_REGISTRATION` 0x0700 /
+//! `GET_DATA_REGISTRATION` 0x0701) and operator info (`GET_OPERATOR` 0x0702
+//! response / `SERVING_NETWORK` 0x070e indication).
 
-use crate::{expect_message, expect_ok_response, msg_id, msg_type, SitError};
+use crate::{expect_message, msg_id, msg_type, SitError};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registration {
@@ -11,15 +12,28 @@ pub struct Registration {
     pub registered: bool,
 }
 
+/// Parse a `GET_VOICE_REGISTRATION` (0x0700) or `GET_DATA_REGISTRATION` (0x0701)
+/// response. Both carry the registration state at `@12`, but the
+/// radio-technology byte sits one earlier in the voice response (`@14`) than in
+/// the data response (`@15`) -- confirmed against captured frames, where
+/// `state ∈ {1,5}` correlates exactly with `rat = 14` (LTE) at that offset.
 pub fn parse_registration(frame: &[u8]) -> Result<Registration, SitError> {
-    expect_ok_response(frame, msg_id::GET_DATA_REGISTRATION)?;
-    if frame.len() < 16 {
-        return Err(SitError::Truncated);
-    }
-    let state = frame[12];
+    let hdr = expect_message(
+        frame,
+        &[
+            (msg_id::GET_VOICE_REGISTRATION, msg_type::RESPONSE),
+            (msg_id::GET_DATA_REGISTRATION, msg_type::RESPONSE),
+        ],
+    )?;
+    let rat_off = if hdr.id == msg_id::GET_VOICE_REGISTRATION {
+        14
+    } else {
+        15
+    };
+    let state = *frame.get(12).ok_or(SitError::Truncated)?;
     Ok(Registration {
         state,
-        radio_technology: frame[15],
+        radio_technology: *frame.get(rat_off).ok_or(SitError::Truncated)?,
         registered: state == 1 || state == 5,
     })
 }
@@ -62,6 +76,13 @@ pub fn parse_operator(frame: &[u8]) -> Result<Operator, SitError> {
     };
     let len = frame.len();
     if len <= plmn_off {
+        // The CP emits a header-only (8-byte) SERVING_NETWORK indication when the
+        // serving network is currently none/unknown -- during search before the
+        // first registration and in reselection transients. Decode it as an empty
+        // operator; a GET_OPERATOR response this short is genuinely malformed.
+        if hdr.id == msg_id::SERVING_NETWORK {
+            return Ok(Operator::default());
+        }
         return Err(SitError::Malformed("operator payload"));
     }
 
@@ -83,14 +104,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registration_home_lte() {
+    fn data_registration_home_lte() {
         let mut f = [0u8; 86];
         f[..8].copy_from_slice(&[1, 0, 1, 7, 86, 0, 2, 0]); // 0x0701 response
         f[12] = 1; // state = home
-        f[15] = 14; // rat
+        f[15] = 14; // rat (data reg: @15)
         let r = parse_registration(&f).unwrap();
         assert!(r.registered);
         assert_eq!(r.state, 1);
+        assert_eq!(r.radio_technology, 14);
+    }
+
+    #[test]
+    fn voice_registration_roaming_lte() {
+        let mut f = [0u8; 88];
+        f[..8].copy_from_slice(&[1, 0, 0, 7, 88, 0, 2, 0]); // 0x0700 response
+        f[12] = 5; // state = roaming
+        f[14] = 14; // rat (voice reg: @14, one earlier than data)
+        let r = parse_registration(&f).unwrap();
+        assert!(r.registered);
+        assert_eq!(r.state, 5);
         assert_eq!(r.radio_technology, 14);
     }
 
@@ -116,5 +149,22 @@ mod tests {
         assert_eq!(op.plmn, "00101");
         assert_eq!(op.short_name, "TestOp");
         assert_eq!(op.long_name, "Test Operator");
+    }
+
+    #[test]
+    fn empty_serving_network_is_default_operator() {
+        // Captured header-only SERVING_NETWORK indication (no serving network
+        // yet / reselection transient): 8 bytes, no payload past the header.
+        let frame = [0x02, 0x00, 0x0e, 0x07, 0x08, 0x00, 0x00, 0x00];
+        let op = parse_operator(&frame).unwrap();
+        assert_eq!(op, Operator::default());
+
+        // A GET_OPERATOR response with a zero status but no operator payload is
+        // still malformed (header + 4-byte status, nothing at plmn_off = 12).
+        let resp = [0x01, 0x00, 0x02, 0x07, 0x0c, 0x00, 0x00, 0x00, 0, 0, 0, 0];
+        assert!(matches!(
+            parse_operator(&resp),
+            Err(SitError::Malformed(_))
+        ));
     }
 }
