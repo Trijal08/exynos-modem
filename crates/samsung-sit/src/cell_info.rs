@@ -316,13 +316,13 @@ mod tests {
         };
         put(&mut raw, 6, 0x0abcdef0); // ci
         put(&mut raw, 0x121, 90); // rsrp
-        // Populate the NR record's identity (offsets are NR-record-relative).
+                                  // Populate the NR record's identity (offsets are NR-record-relative).
         let nr = 16; // NR record starts at frame+16
         raw[nr + 2] = 2; // connection status
         raw[nr + 0x11..nr + 0x15].copy_from_slice(&100u32.to_le_bytes()); // PCI (synthetic)
         raw[nr + 0x19..nr + 0x1d].copy_from_slice(&600000u32.to_le_bytes()); // NRARFCN (synthetic)
         raw[nr + 0x11c..nr + 0x120].copy_from_slice(&(-90i32).to_le_bytes()); // ss_rsrp
-        // last 4 bytes stay zero: the NR trailer
+                                                                              // last 4 bytes stay zero: the NR trailer
 
         // Backward-compatible LTE-only view still works.
         let cells = parse_cell_info_list(&raw).unwrap();

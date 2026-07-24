@@ -162,9 +162,6 @@ mod tests {
         // A GET_OPERATOR response with a zero status but no operator payload is
         // still malformed (header + 4-byte status, nothing at plmn_off = 12).
         let resp = [0x01, 0x00, 0x02, 0x07, 0x0c, 0x00, 0x00, 0x00, 0, 0, 0, 0];
-        assert!(matches!(
-            parse_operator(&resp),
-            Err(SitError::Malformed(_))
-        ));
+        assert!(matches!(parse_operator(&resp), Err(SitError::Malformed(_))));
     }
 }

@@ -11,9 +11,7 @@
 //! enums to the SIT values pinned below (voice call type -> 1, default CLIR
 //! -> 0).
 
-use crate::{
-    expect_ok_response, frame_header, le32, msg_id, SitError, HEADER_SIZE, STATUS_SIZE,
-};
+use crate::{expect_ok_response, frame_header, le32, msg_id, SitError, HEADER_SIZE, STATUS_SIZE};
 
 /// SIT call type for a normal voice call (`ConvertRilDefineToSitDefine(4, ...)`
 /// for the RIL "voice" type; confirmed on the wire).

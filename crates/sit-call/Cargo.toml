@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "sit-call"
+version = "0.1.0"
+edition = "2021"
+description = "Minimal hand-driven CS voice call tester over the Exynos SIT control port"
+
+[[bin]]
+name = "sit-call"
+path = "src/main.rs"
+
+[dependencies]
+samsung-sit = { path = "../samsung-sit" }
