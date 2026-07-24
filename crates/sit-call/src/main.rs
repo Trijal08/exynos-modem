@@ -17,13 +17,16 @@
 // It only prints call state and the dialled/connected number, which on a test
 // device is the operator's own subscriber data.
 
+mod voice_hold;
+
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::process::exit;
 
 use samsung_sit::{
-    build_answer, build_dial, build_get_call_list, build_hangup, frame_length, parse_call_list,
-    HEADER_SIZE,
+    build_answer, build_dial, build_get_call_list, build_hangup, build_query,
+    build_set_radio_power, frame_length, msg_id, msg_type, parse_call_list, parse_radio_state,
+    parse_registration, RadioState, HEADER_SIZE,
 };
 
 const DEFAULT_PORT: &str = "/dev/wwan0sit0";
@@ -83,6 +86,28 @@ fn frame_type(frame: &[u8]) -> u8 {
     *frame.first().unwrap_or(&0xff)
 }
 
+/// Transport status word (low u16 at offset 8) carried by every response;
+/// 0 = RCM_E_SUCCESS.
+fn status_of(frame: &[u8]) -> Option<u16> {
+    frame
+        .get(HEADER_SIZE..HEADER_SIZE + 2)
+        .map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+
+/// Send a request and read frames until its matching response id arrives,
+/// printing any indications seen in between. Returns the response frame.
+fn request_response(sit: &mut Sit, req: &[u8], want_id: u16) -> io::Result<Vec<u8>> {
+    sit.send(req)?;
+    let mut buf = vec![0u8; MAX_MSG];
+    loop {
+        let frame = sit.read_frame(&mut buf)?;
+        if frame_id(frame) == Some(want_id) && frame_type(frame) == msg_type::RESPONSE {
+            return Ok(frame.to_vec());
+        }
+        report(frame);
+    }
+}
+
 /// Print the decoded call list, or a compact line for anything else.
 fn report(frame: &[u8]) {
     let id = frame_id(frame).unwrap_or(0xffff);
@@ -99,13 +124,15 @@ fn report(frame: &[u8]) {
             }
             Err(e) => println!("  call-list decode error: {:?}", e),
         }
-    } else {
+    } else if frame_type(frame) == msg_type::RESPONSE {
         println!(
-            "  <- id=0x{:04x} type={} len={}",
+            "  <- id=0x{:04x} response status={} len={}",
             id,
-            frame_type(frame),
+            status_of(frame).map_or(-1, |s| s as i32),
             frame.len()
         );
+    } else {
+        println!("  <- id=0x{:04x} indication len={}", id, frame.len());
     }
 }
 
@@ -139,8 +166,13 @@ fn usage() -> ! {
            monitor         watch call state / incoming calls (owns reads)\n  \
            list            print the current call list once\n  \
            answer          answer the current incoming call (fire-and-forget)\n  \
-           hangup [id]     hang up call id (default 0) (fire-and-forget)\n\
-         default port: {}",
+           hangup [id]     hang up call id (default 0) (fire-and-forget)\n  \
+           radio-on        power the radio on (SET_RADIO_POWER)\n  \
+           reg             print voice (CS) registration state\n  \
+           voice-hold [PCM] open+prepare the AoC telephony PCM (device 4) and\n                  \
+                       hold it so MODEM_START stays active (Ctrl-C releases);\n                  \
+                       does not use the SIT port\n\
+         default port: {}   default PCM: /dev/snd/pcmC0D4p",
         DEFAULT_PORT
     );
     exit(2);
@@ -154,6 +186,17 @@ fn main() {
         args.drain(i..=i + 1);
     }
     let cmd = args.first().cloned().unwrap_or_else(|| usage());
+
+    // voice-hold drives the ALSA PCM, not the SIT port -- handle it before
+    // opening the modem port so it works standalone (e.g. during a call placed
+    // from another shell).
+    if cmd == "voice-hold" {
+        if let Err(e) = voice_hold::hold(args.get(1).map(|s| s.as_str())) {
+            eprintln!("sit-call: voice-hold: {}", e);
+            exit(1);
+        }
+        return;
+    }
 
     let mut sit = match Sit::open(&port) {
         Ok(s) => s,
@@ -207,6 +250,41 @@ fn main() {
                 let tok = sit.next_token();
                 sit.send(&build_hangup(tok, id))?;
                 println!("hangup call {} sent (token 0x{:04x})", id, tok);
+                Ok(())
+            }
+            "radio-on" => {
+                let tok = sit.next_token();
+                let resp = request_response(
+                    &mut sit,
+                    &build_set_radio_power(tok, RadioState::On),
+                    msg_id::SET_RADIO_POWER,
+                )?;
+                match parse_radio_state(&resp) {
+                    Ok(s) => println!("radio: {:?}", s),
+                    Err(e) => println!("radio (status {}): {:?}", status_of(&resp).unwrap_or(0), e),
+                }
+                Ok(())
+            }
+            "reg" => {
+                let tok = sit.next_token();
+                let resp = request_response(
+                    &mut sit,
+                    &build_query(msg_id::GET_VOICE_REGISTRATION, tok),
+                    msg_id::GET_VOICE_REGISTRATION,
+                )?;
+                match parse_registration(&resp) {
+                    Ok(r) => println!(
+                        "voice reg: {} (state={} rat={})",
+                        if r.registered {
+                            "REGISTERED"
+                        } else {
+                            "not registered"
+                        },
+                        r.state,
+                        r.radio_technology
+                    ),
+                    Err(e) => println!("voice reg decode error: {:?}", e),
+                }
                 Ok(())
             }
             _ => usage(),
