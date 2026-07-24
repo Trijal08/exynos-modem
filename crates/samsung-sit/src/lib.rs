@@ -15,6 +15,7 @@
 use binrw::{BinRead, BinWrite};
 
 mod builders;
+mod call;
 mod cell_info;
 mod data_call;
 mod network;
@@ -31,6 +32,9 @@ pub use builders::{
     build_set_initial_attach_apn, build_set_logical_slot_mapping, build_set_modem_config,
     build_set_preferred_modem, build_set_radio_power, build_set_screen_state,
     build_setup_data_call, LogicalSlotMapping,
+};
+pub use call::{
+    build_answer, build_dial, build_get_call_list, build_hangup, parse_call_list, Call, CallState,
 };
 pub use cell_info::{
     parse_cell_info, parse_cell_info_list, CellInfoGsm, CellInfoList, CellInfoLte, CellInfoNr,
@@ -67,6 +71,12 @@ pub mod msg_type {
 /// SIT message ids the crate builds or parses (full inventory in
 /// `research/sit-protocol.md`).
 pub mod msg_id {
+    pub const GET_CALL_LIST: u16 = 0x0000;
+    pub const DIAL: u16 = 0x0001;
+    pub const LAST_CALL_FAIL_CAUSE: u16 = 0x0002;
+    pub const ANSWER: u16 = 0x0004;
+    pub const HANGUP: u16 = 0x0008;
+    pub const CALL_STATE_CHANGED: u16 = 0x0009;
     pub const GET_SIM_STATUS: u16 = 0x0200;
     pub const GET_SIM_SLOT_STATUS: u16 = 0x024d;
     pub const SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
