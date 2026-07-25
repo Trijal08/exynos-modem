@@ -5,9 +5,9 @@
 use samsung_sit::{self as sit, SitError};
 
 use crate::{
-    in_slice, status_from_err, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte, SamsungSitDataCall,
-    SamsungSitOperator, SamsungSitRadioState, SamsungSitRegistration, SamsungSitSignal,
-    SamsungSitSimSlotStatus, SamsungSitSimStatus, SamsungSitStatus,
+    in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
+    SamsungSitDataCall, SamsungSitOperator, SamsungSitRadioState, SamsungSitRegistration,
+    SamsungSitSignal, SamsungSitSimSlotStatus, SamsungSitSimStatus, SamsungSitStatus,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -211,6 +211,52 @@ pub unsafe extern "C" fn samsung_sit_data_call_list_free(
     )));
 }
 
+/// Parse a `GET_CALL_LIST` response into a heap array of [`SamsungSitCall`].
+/// Free with `samsung_sit_call_list_free`. An empty list yields a null pointer
+/// and a zero count.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_call_list(
+    data: *const u8,
+    len: usize,
+    out_calls: *mut *mut SamsungSitCall,
+    out_count: *mut usize,
+) -> SamsungSitStatus {
+    if out_calls.is_null() || out_count.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let buf = match in_slice(data, len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    match sit::parse_call_list(buf) {
+        Ok(calls) => {
+            let converted: Vec<SamsungSitCall> = calls.into_iter().map(Into::into).collect();
+            let n = converted.len();
+            if n == 0 {
+                out_calls.write(core::ptr::null_mut());
+                out_count.write(0);
+                return SamsungSitStatus::Ok;
+            }
+            let ptr = Box::into_raw(converted.into_boxed_slice()).cast::<SamsungSitCall>();
+            out_calls.write(ptr);
+            out_count.write(n);
+            SamsungSitStatus::Ok
+        }
+        Err(e) => status_from_err(&e),
+    }
+}
+
+/// Free an array returned by `samsung_sit_parse_call_list`.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_call_list_free(ptr: *mut SamsungSitCall, count: usize) {
+    if ptr.is_null() || count == 0 {
+        return;
+    }
+    drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+        ptr, count,
+    )));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -226,6 +272,56 @@ mod tests {
         assert_eq!(len, 12);
         assert!(!ptr.is_null());
         unsafe { crate::samsung_sit_buf_free(ptr, len) };
+    }
+
+    #[test]
+    fn build_dial_borrows_c_string() {
+        // The only builder taking a C string; check the number lands in the
+        // fixed 82-byte slot at frame + 0x0f and that a null arg is rejected.
+        let num = core::ffi::CStr::from_bytes_with_nul(b"+15550101\0").unwrap();
+        let mut ptr: *mut u8 = core::ptr::null_mut();
+        let mut len = 0usize;
+        let st =
+            unsafe { crate::builders::samsung_sit_build_dial(7, num.as_ptr(), &mut ptr, &mut len) };
+        assert_eq!(st, SamsungSitStatus::Ok);
+        assert_eq!(len, 104);
+        let frame = unsafe { core::slice::from_raw_parts(ptr, len) };
+        assert_eq!(&frame[0x0f..0x0f + 9], b"+15550101");
+        assert_eq!(frame[0x61], 0x10); // leading '+' -> international TON
+        unsafe { crate::samsung_sit_buf_free(ptr, len) };
+
+        let st = unsafe {
+            crate::builders::samsung_sit_build_dial(7, core::ptr::null(), &mut ptr, &mut len)
+        };
+        assert_eq!(st, SamsungSitStatus::NullPointer);
+    }
+
+    #[test]
+    fn parse_call_list_fills_array() {
+        // One MO call, ALERTING, number "0155". Record starts at payload + 4.
+        let mut f = [0u8; 12 + 4 + 0x10 + 8];
+        let total = f.len() as u8;
+        f[..8].copy_from_slice(&[1, 0, 0, 0, total, 0, 1, 0]);
+        f[12..16].copy_from_slice(&1u32.to_le_bytes()); // count
+        let rec = 16;
+        f[rec..rec + 4].copy_from_slice(&3u32.to_le_bytes()); // ALERTING
+        f[rec + 4..rec + 8].copy_from_slice(&0u32.to_le_bytes()); // index
+        f[rec + 0x0a] = 0; // MO
+        f[rec + 0x0e] = 4; // numLen
+        f[rec + 0x0f..rec + 0x13].copy_from_slice(b"0155");
+
+        let mut calls: *mut SamsungSitCall = core::ptr::null_mut();
+        let mut count = 0usize;
+        let st =
+            unsafe { samsung_sit_parse_call_list(f.as_ptr(), f.len(), &mut calls, &mut count) };
+        assert_eq!(st, SamsungSitStatus::Ok);
+        assert_eq!(count, 1);
+        let c = unsafe { &*calls };
+        assert_eq!(c.state, 3);
+        assert_eq!(c.incoming, 0);
+        let num = unsafe { core::ffi::CStr::from_ptr(c.number.as_ptr()) };
+        assert_eq!(num.to_str().unwrap(), "0155");
+        unsafe { samsung_sit_call_list_free(calls, count) };
     }
 
     #[test]

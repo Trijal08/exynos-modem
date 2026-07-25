@@ -47,6 +47,20 @@ impl CallState {
             other => CallState::Unknown(other),
         }
     }
+
+    /// The wire value this state came from; round-trips `from_wire`, including
+    /// codes we do not model.
+    pub fn to_wire(self) -> u32 {
+        match self {
+            CallState::Active => 0,
+            CallState::Holding => 1,
+            CallState::Dialing => 2,
+            CallState::Alerting => 3,
+            CallState::Incoming => 4,
+            CallState::Waiting => 5,
+            CallState::Unknown(other) => other,
+        }
+    }
 }
 
 /// One entry of the `GET_CALL_LIST` response.

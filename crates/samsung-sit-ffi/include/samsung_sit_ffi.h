@@ -193,6 +193,27 @@ typedef struct {
     int32_t timing_advance;
 } SamsungSitCellInfoLte;
 
+/*
+ One entry of a `GET_CALL_LIST` response.
+
+ `state` is the raw `RIL_CallState` rather than a shim-local enum: the wire
+ values are the stock RIL ones (0 ACTIVE, 1 HOLDING, 2 DIALING, 3 ALERTING,
+ 4 INCOMING, 5 WAITING) and map straight onto `MMCallState`, so re-encoding
+ them here would only add a lossy hop for codes we do not model.
+ */
+typedef struct {
+    uint32_t state;
+    uint32_t index;
+    /*
+     1 for a mobile-terminated (incoming) call, 0 for mobile-originated.
+     */
+    uint8_t incoming;
+    /*
+     NUL-terminated; the DIAL field caps the number at 82 digits.
+     */
+    char number[84];
+} SamsungSitCall;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -331,6 +352,33 @@ SamsungSitStatus samsung_sit_build_set_logical_slot_mapping(uint16_t token,
                                                             uint8_t **out,
                                                             size_t *out_len);
 
+/*
+ Build a `DIAL` (0x0001) request. `number` is a NUL-terminated dial string;
+ a leading `+` is kept and selects the international TON. Voice call type.
+ */
+SamsungSitStatus samsung_sit_build_dial(uint16_t token,
+                                        const char *number,
+                                        uint8_t **out,
+                                        size_t *out_len);
+
+/*
+ Build an `ANSWER` (0x0004) request: header only, no payload.
+ */
+SamsungSitStatus samsung_sit_build_answer(uint16_t token, uint8_t **out, size_t *out_len);
+
+/*
+ Build a `HANGUP` (0x0008) request for one call id.
+ */
+SamsungSitStatus samsung_sit_build_hangup(uint16_t token,
+                                          uint32_t call_id,
+                                          uint8_t **out,
+                                          size_t *out_len);
+
+/*
+ Build a `GET_CALL_LIST` (0x0000) request; the response carries the list.
+ */
+SamsungSitStatus samsung_sit_build_get_call_list(uint16_t token, uint8_t **out, size_t *out_len);
+
 SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
                                                size_t len,
                                                SamsungSitRadioState *out_state);
@@ -400,6 +448,21 @@ SamsungSitStatus samsung_sit_parse_data_call_list(const uint8_t *data,
  Free an array returned by [`samsung_sit_parse_data_call_list`].
  */
 void samsung_sit_data_call_list_free(SamsungSitDataCall *ptr, size_t count);
+
+/*
+ Parse a `GET_CALL_LIST` response into a heap array of [`SamsungSitCall`].
+ Free with `samsung_sit_call_list_free`. An empty list yields a null pointer
+ and a zero count.
+ */
+SamsungSitStatus samsung_sit_parse_call_list(const uint8_t *data,
+                                             size_t len,
+                                             SamsungSitCall **out_calls,
+                                             size_t *out_count);
+
+/*
+ Free an array returned by `samsung_sit_parse_call_list`.
+ */
+void samsung_sit_call_list_free(SamsungSitCall *ptr, size_t count);
 
 #ifdef __cplusplus
 }  // extern "C"

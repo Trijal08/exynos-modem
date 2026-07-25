@@ -5,8 +5,8 @@
 use core::ffi::c_char;
 
 use samsung_sit::{
-    CarrierSimInfo, CellInfoLte, DataCall, IpPair, Operator, RadioState, Registration, Signal,
-    SimSlotStatus, SimStatus,
+    Call, CarrierSimInfo, CellInfoLte, DataCall, IpPair, Operator, RadioState, Registration,
+    Signal, SimSlotStatus, SimStatus,
 };
 
 use crate::{SamsungSitRadioState, MAX_PORTS, MAX_SLOTS};
@@ -345,4 +345,31 @@ impl From<SimSlotStatus> for SamsungSitSimSlotStatus {
 pub struct SamsungSitLogicalSlotMapping {
     pub physical_slot_id: u8,
     pub port_id: u8,
+}
+
+/// One entry of a `GET_CALL_LIST` response.
+///
+/// `state` is the raw `RIL_CallState` rather than a shim-local enum: the wire
+/// values are the stock RIL ones (0 ACTIVE, 1 HOLDING, 2 DIALING, 3 ALERTING,
+/// 4 INCOMING, 5 WAITING) and map straight onto `MMCallState`, so re-encoding
+/// them here would only add a lossy hop for codes we do not model.
+#[repr(C)]
+pub struct SamsungSitCall {
+    pub state: u32,
+    pub index: u32,
+    /// 1 for a mobile-terminated (incoming) call, 0 for mobile-originated.
+    pub incoming: u8,
+    /// NUL-terminated; the DIAL field caps the number at 82 digits.
+    pub number: [c_char; 84],
+}
+
+impl From<Call> for SamsungSitCall {
+    fn from(c: Call) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.state = c.state.to_wire();
+        o.index = c.index;
+        o.incoming = u8::from(c.incoming);
+        copy_cstr(&mut o.number, &c.number);
+        o
+    }
 }

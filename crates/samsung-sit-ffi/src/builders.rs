@@ -304,3 +304,50 @@ pub unsafe extern "C" fn samsung_sit_build_set_logical_slot_mapping(
         out_len,
     )
 }
+
+/// Build a `DIAL` (0x0001) request. `number` is a NUL-terminated dial string;
+/// a leading `+` is kept and selects the international TON. Voice call type.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_dial(
+    token: u16,
+    number: *const c_char,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let number = match cstr(number) {
+        Ok(s) => s,
+        Err(s) => return s,
+    };
+    emit_result(sit::build_dial(token, number), out, out_len)
+}
+
+/// Build an `ANSWER` (0x0004) request: header only, no payload.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_answer(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_answer(token), out, out_len)
+}
+
+/// Build a `HANGUP` (0x0008) request for one call id.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_hangup(
+    token: u16,
+    call_id: u32,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_hangup(token, call_id), out, out_len)
+}
+
+/// Build a `GET_CALL_LIST` (0x0000) request; the response carries the list.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_get_call_list(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_get_call_list(token), out, out_len)
+}
