@@ -136,13 +136,14 @@ pub fn build_stop_network_scan(token: u16) -> Vec<u8> {
     frame_header(msg_id::NETWORK_SCAN, token, &body)
 }
 
-/// One PLMN reported by a network scan.
+/// One cell found by a network scan. The CP reports a record per *cell*, not per
+/// operator, so the same PLMN repeats once for every cell of it that was seen --
+/// confirmed on hardware, where a scan grew to 16 records covering 3 operators.
+/// Callers presenting a network list have to collapse them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScannedNetwork {
     pub plmn: String,
-    /// The CP sets this on the PLMN it is currently registered on. In both
-    /// captures exactly one record per batch carries it, and it is the network
-    /// the device was camped on at the time.
+    /// The CP sets this on cells of the PLMN it is currently registered on.
     pub serving: bool,
     /// Raw RAT id, see [`SCAN_RAT_LTE`].
     pub rat: u8,
