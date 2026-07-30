@@ -444,3 +444,70 @@ pub unsafe extern "C" fn samsung_sit_build_get_facility_lock(
 ) -> SamsungSitStatus {
     emit_bytes(sit::build_get_facility_lock(token, facility), out, out_len)
 }
+
+/// Build a `SIM_IO` (0x0208) request -- one elementary-file access, the fields
+/// of `+CRSM`.
+///
+/// `path` is the chain of file ids from the MF down to the file's parent (e.g.
+/// `{0x3f00, 0x7fff}`), `data` is only used by the update commands, and `aid`
+/// selects the application. `path`, `data` and `aid` may each be NULL with a
+/// zero length; the CP resolves the file without the path and without the AID.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_sim_io(
+    token: u16,
+    command: u8,
+    file_id: u16,
+    path: *const u16,
+    path_len: usize,
+    p1: u8,
+    p2: u8,
+    p3: u8,
+    data: *const u8,
+    data_len: usize,
+    aid: *const u8,
+    aid_len: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let path: &[u16] = if path_len == 0 {
+        &[]
+    } else if path.is_null() {
+        return SamsungSitStatus::NullPointer;
+    } else {
+        core::slice::from_raw_parts(path, path_len)
+    };
+    let data: &[u8] = if data_len == 0 {
+        &[]
+    } else {
+        match in_slice(data, data_len) {
+            Ok(b) => b,
+            Err(s) => return s,
+        }
+    };
+    let aid: &[u8] = if aid_len == 0 {
+        &[]
+    } else {
+        match in_slice(aid, aid_len) {
+            Ok(b) => b,
+            Err(s) => return s,
+        }
+    };
+
+    emit_result(
+        sit::build_sim_io(
+            token,
+            &sit::SimIoRequest {
+                command,
+                file_id,
+                path,
+                p1,
+                p2,
+                p3,
+                data,
+                aid,
+            },
+        ),
+        out,
+        out_len,
+    )
+}

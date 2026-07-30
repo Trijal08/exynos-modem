@@ -32,6 +32,14 @@
 #define SAMSUNG_SIT_MAX_SIM_PORTS 4
 
 /*
+ Applications a [`SamsungSitSimStatus`] carries. RIL's own cap; the captured
+ cards report two (a USIM and a PKCS-15 application).
+ */
+#define SAMSUNG_SIT_MAX_SIM_APPS 8
+
+
+
+/*
  Result code returned by every FFI entry point. `Ok` is 0; the rest mirror
  [`SitError`], with three extra codes for FFI-boundary faults.
  */
@@ -88,14 +96,52 @@ typedef struct {
 } SamsungSitNetworkGenerations;
 
 typedef struct {
+    uint8_t app_type;
+    uint8_t aid_len;
+    uint8_t aid[16];
+    uint8_t pin1_state;
+    uint8_t pin2_state;
+    uint8_t pin1_retries;
+    uint8_t puk1_retries;
+    uint8_t pin2_retries;
+    uint8_t puk2_retries;
+    uint8_t app_state;
+} SamsungSitSimApp;
+
+/*
+ The card, its applications and its identifiers. `atr`/`iccid`/`eid` are
+ length-prefixed fixed slots; ICCID and EID are BCD with swapped nibbles.
+ */
+typedef struct {
     uint8_t card_state;
     uint8_t universal_pin_state;
-    uint8_t gsm_umts_app_index;
-    uint8_t cdma_app_index;
-    uint8_t ims_app_index;
-    uint8_t app_count;
     uint8_t present;
+    /*
+     Applications the card reports, capped at [`MAX_APPS`].
+     */
+    uint8_t app_count;
+    SamsungSitSimApp apps[SAMSUNG_SIT_MAX_SIM_APPS];
+    uint8_t atr_len;
+    uint8_t atr[33];
+    uint8_t iccid_len;
+    uint8_t iccid[10];
+    uint8_t eid_len;
+    uint8_t eid[16];
 } SamsungSitSimStatus;
+
+/*
+ A `SIM_IO` reply: the card's status word and the bytes it returned.
+ */
+typedef struct {
+    uint8_t sw1;
+    uint8_t sw2;
+    /*
+     Non-zero when the status word says the card handled the command.
+     */
+    uint8_t success;
+    uint16_t data_len;
+    uint8_t data[SAMSUNG_SIT_MAX_SIM_IO_DATA];
+} SamsungSitSimIoResponse;
 
 typedef struct {
     uint8_t state;
@@ -483,6 +529,30 @@ SamsungSitStatus samsung_sit_build_get_facility_lock(uint16_t token,
                                                      uint8_t **out,
                                                      size_t *out_len);
 
+/*
+ Build a `SIM_IO` (0x0208) request -- one elementary-file access, the fields
+ of `+CRSM`.
+
+ `path` is the chain of file ids from the MF down to the file's parent (e.g.
+ `{0x3f00, 0x7fff}`), `data` is only used by the update commands, and `aid`
+ selects the application. `path`, `data` and `aid` may each be NULL with a
+ zero length; the CP resolves the file without the path and without the AID.
+ */
+SamsungSitStatus samsung_sit_build_sim_io(uint16_t token,
+                                          uint8_t command,
+                                          uint16_t file_id,
+                                          const uint16_t *path,
+                                          size_t path_len,
+                                          uint8_t p1,
+                                          uint8_t p2,
+                                          uint8_t p3,
+                                          const uint8_t *data,
+                                          size_t data_len,
+                                          const uint8_t *aid,
+                                          size_t aid_len,
+                                          uint8_t **out,
+                                          size_t *out_len);
+
 SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
                                                size_t len,
                                                SamsungSitRadioState *out_state);
@@ -490,6 +560,14 @@ SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_sim_status(const uint8_t *data,
                                               size_t len,
                                               SamsungSitSimStatus *out);
+
+/*
+ Parse a `SIM_IO` (0x0208) response. A card refusal is *not* an error here:
+ it comes back as `success == 0` with the card's status word in `sw1`/`sw2`.
+ */
+SamsungSitStatus samsung_sit_parse_sim_io(const uint8_t *data,
+                                          size_t len,
+                                          SamsungSitSimIoResponse *out);
 
 SamsungSitStatus samsung_sit_parse_registration(const uint8_t *data,
                                                 size_t len,

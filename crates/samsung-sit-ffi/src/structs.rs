@@ -6,10 +6,10 @@ use core::ffi::c_char;
 
 use samsung_sit::{
     Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, IpPair, NetworkGenerations, Operator,
-    RadioState, Registration, ScannedNetwork, Signal, SimSlotStatus, SimStatus,
+    RadioState, Registration, ScannedNetwork, Signal, SimIoResponse, SimSlotStatus, SimStatus,
 };
 
-use crate::{SamsungSitRadioState, MAX_PORTS, MAX_SLOTS};
+use crate::{SamsungSitRadioState, MAX_APPS, MAX_PORTS, MAX_SIM_IO_DATA, MAX_SLOTS};
 
 /// Copy `s` into a fixed NUL-terminated C buffer, truncating to fit.
 fn copy_cstr(dst: &mut [c_char], s: &str) {
@@ -32,27 +32,91 @@ impl From<RadioState> for SamsungSitRadioState {
 }
 
 #[repr(C)]
+pub struct SamsungSitSimApp {
+    pub app_type: u8,
+    pub aid_len: u8,
+    pub aid: [u8; 16],
+    pub pin1_state: u8,
+    pub pin2_state: u8,
+    pub pin1_retries: u8,
+    pub puk1_retries: u8,
+    pub pin2_retries: u8,
+    pub puk2_retries: u8,
+    pub app_state: u8,
+}
+
+/// The card, its applications and its identifiers. `atr`/`iccid`/`eid` are
+/// length-prefixed fixed slots; ICCID and EID are BCD with swapped nibbles.
+#[repr(C)]
 pub struct SamsungSitSimStatus {
     pub card_state: u8,
     pub universal_pin_state: u8,
-    pub gsm_umts_app_index: u8,
-    pub cdma_app_index: u8,
-    pub ims_app_index: u8,
-    pub app_count: u8,
     pub present: u8,
+    /// Applications the card reports, capped at [`MAX_APPS`].
+    pub app_count: u8,
+    pub apps: [SamsungSitSimApp; MAX_APPS],
+    pub atr_len: u8,
+    pub atr: [u8; 33],
+    pub iccid_len: u8,
+    pub iccid: [u8; 10],
+    pub eid_len: u8,
+    pub eid: [u8; 16],
+}
+
+/// Copy a length-prefixed byte field into its fixed C slot.
+fn copy_bytes(dst: &mut [u8], out_len: &mut u8, src: &[u8]) {
+    dst.fill(0);
+    let n = src.len().min(dst.len());
+    dst[..n].copy_from_slice(&src[..n]);
+    *out_len = n as u8;
 }
 
 impl From<SimStatus> for SamsungSitSimStatus {
     fn from(s: SimStatus) -> Self {
-        Self {
-            card_state: s.card_state,
-            universal_pin_state: s.universal_pin_state,
-            gsm_umts_app_index: s.gsm_umts_app_index,
-            cdma_app_index: s.cdma_app_index,
-            ims_app_index: s.ims_app_index,
-            app_count: s.app_count,
-            present: s.present as u8,
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.card_state = s.card_state;
+        o.universal_pin_state = s.universal_pin_state;
+        o.present = s.present as u8;
+        o.app_count = s.apps.len().min(MAX_APPS) as u8;
+        for (out, app) in o.apps.iter_mut().zip(s.apps) {
+            out.app_type = app.app_type;
+            copy_bytes(&mut out.aid, &mut out.aid_len, &app.aid);
+            out.pin1_state = app.pin1_state;
+            out.pin2_state = app.pin2_state;
+            out.pin1_retries = app.pin1_retries;
+            out.puk1_retries = app.puk1_retries;
+            out.pin2_retries = app.pin2_retries;
+            out.puk2_retries = app.puk2_retries;
+            out.app_state = app.app_state;
         }
+        copy_bytes(&mut o.atr, &mut o.atr_len, &s.atr);
+        copy_bytes(&mut o.iccid, &mut o.iccid_len, &s.iccid);
+        copy_bytes(&mut o.eid, &mut o.eid_len, &s.eid);
+        o
+    }
+}
+
+/// A `SIM_IO` reply: the card's status word and the bytes it returned.
+#[repr(C)]
+pub struct SamsungSitSimIoResponse {
+    pub sw1: u8,
+    pub sw2: u8,
+    /// Non-zero when the status word says the card handled the command.
+    pub success: u8,
+    pub data_len: u16,
+    pub data: [u8; MAX_SIM_IO_DATA],
+}
+
+impl From<SimIoResponse> for SamsungSitSimIoResponse {
+    fn from(r: SimIoResponse) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.sw1 = r.sw1;
+        o.sw2 = r.sw2;
+        o.success = r.is_success() as u8;
+        let n = r.data.len().min(MAX_SIM_IO_DATA);
+        o.data[..n].copy_from_slice(&r.data[..n]);
+        o.data_len = n as u16;
+        o
     }
 }
 

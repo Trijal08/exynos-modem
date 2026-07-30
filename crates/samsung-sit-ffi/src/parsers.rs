@@ -8,7 +8,7 @@ use crate::{
     in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
     SamsungSitCellInfoNr, SamsungSitDataCall, SamsungSitNetworkGenerations, SamsungSitOperator,
     SamsungSitRadioState, SamsungSitRegistration, SamsungSitScannedNetwork, SamsungSitSignal,
-    SamsungSitSimSlotStatus, SamsungSitSimStatus, SamsungSitStatus,
+    SamsungSitSimIoResponse, SamsungSitSimSlotStatus, SamsungSitSimStatus, SamsungSitStatus,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -50,6 +50,17 @@ pub unsafe extern "C" fn samsung_sit_parse_sim_status(
     out: *mut SamsungSitSimStatus,
 ) -> SamsungSitStatus {
     fill(data, len, out, sit::parse_sim_status)
+}
+
+/// Parse a `SIM_IO` (0x0208) response. A card refusal is *not* an error here:
+/// it comes back as `success == 0` with the card's status word in `sw1`/`sw2`.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_sim_io(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitSimIoResponse,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_sim_io)
 }
 
 #[no_mangle]
@@ -425,6 +436,7 @@ pub unsafe extern "C" fn samsung_sit_parse_facility_lock(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::builders::samsung_sit_build_sim_io;
     use core::mem::MaybeUninit;
 
     #[test]
@@ -491,15 +503,75 @@ mod tests {
 
     #[test]
     fn parse_sim_status_fills_struct() {
-        let mut f = [0u8; 18];
-        f[..8].copy_from_slice(&[1, 0, 0, 2, 18, 0, 1, 0]); // 0x0200 response
-        f[12..18].copy_from_slice(&[1, 3, 2, 2, 5, 2]);
+        // One application plus the card block: 17 + 63 * 2.
+        let mut f = [0u8; 143];
+        f[..8].copy_from_slice(&[1, 0, 0, 2, 143, 0, 1, 0]); // 0x0200 response
+        f[12..15].copy_from_slice(&[1, 3, 1]); // present, PIN disabled, 1 app
+        f[17] = 2; // USIM
+        f[18] = 4;
+        f[19..23].copy_from_slice(&[0xa0, 0x00, 0x00, 0x00]);
+        f[72..80].copy_from_slice(&[3, 1, 3, 10, 3, 10, 0, 5]);
+        f[80] = 2; // ATR length
+        f[81..83].copy_from_slice(&[0x3b, 0x9e]);
+        f[114] = 3; // ICCID length
+        f[115..118].copy_from_slice(&[0x98, 0x10, 0xf1]);
+
         let mut out = MaybeUninit::<SamsungSitSimStatus>::uninit();
         let st = unsafe { samsung_sit_parse_sim_status(f.as_ptr(), f.len(), out.as_mut_ptr()) };
         assert_eq!(st, SamsungSitStatus::Ok);
         let s = unsafe { out.assume_init() };
         assert_eq!(s.present, 1);
-        assert_eq!(s.app_count, 2);
+        assert_eq!(s.app_count, 1);
+        assert_eq!(s.apps[0].aid_len, 4);
+        assert_eq!(&s.apps[0].aid[..4], &[0xa0, 0x00, 0x00, 0x00]);
+        assert_eq!(s.apps[0].pin1_retries, 3);
+        assert_eq!(s.apps[0].puk1_retries, 10);
+        assert_eq!(s.atr_len, 2);
+        assert_eq!(s.iccid_len, 3);
+        assert_eq!(s.eid_len, 0);
+    }
+
+    #[test]
+    fn sim_io_round_trips_through_the_abi() {
+        let path: [u16; 2] = [0x3f00, 0x7fff];
+        let mut buf: *mut u8 = core::ptr::null_mut();
+        let mut len: usize = 0;
+        let st = unsafe {
+            samsung_sit_build_sim_io(
+                1,
+                0xb0,
+                0x6f46,
+                path.as_ptr(),
+                path.len(),
+                0,
+                0,
+                17,
+                core::ptr::null(),
+                0,
+                core::ptr::null(),
+                0,
+                &mut buf,
+                &mut len,
+            )
+        };
+        assert_eq!(st, SamsungSitStatus::Ok);
+        assert_eq!(len, 572);
+        let frame = unsafe { core::slice::from_raw_parts(buf, len) };
+        assert_eq!(&frame[12..16], &[0xb0, 0x02, 0x46, 0x6f]);
+        assert_eq!(&frame[16..21], &[0x04, 0x00, 0x3f, 0xff, 0x7f]);
+        unsafe { crate::samsung_sit_buf_free(buf, len) };
+
+        // A refusal is reported as success == 0, not as a parse error.
+        let mut resp = [0u8; 528];
+        resp[..8].copy_from_slice(&[1, 0, 0x08, 0x02, 0x10, 0x02, 1, 0]);
+        resp[12..14].copy_from_slice(&[0x6a, 0x82]);
+        let mut out = MaybeUninit::<SamsungSitSimIoResponse>::uninit();
+        let st = unsafe { samsung_sit_parse_sim_io(resp.as_ptr(), resp.len(), out.as_mut_ptr()) };
+        assert_eq!(st, SamsungSitStatus::Ok);
+        let r = unsafe { out.assume_init() };
+        assert_eq!(r.success, 0);
+        assert_eq!(r.sw1, 0x6a);
+        assert_eq!(r.data_len, 0);
     }
 
     #[test]
