@@ -9,8 +9,8 @@
 use binrw::BinRead;
 
 use crate::{
-    binrw_err, expect_message, msg_id, msg_type, SitError, HEADER_SIZE, MAX_PORTS, MAX_SLOTS,
-    STATUS_SIZE,
+    binrw_err, expect_message, msg_id, msg_type, valid_slice, SitError, HEADER_SIZE, MAX_PORTS,
+    MAX_SLOTS, STATUS_SIZE,
 };
 
 /// One port within a physical SIM slot (modern MEP layout; legacy slots have a
@@ -72,20 +72,6 @@ struct LegacySlot {
     iccid: [u8; 10],
     eid_len: u8,
     eid: [u8; 16],
-}
-
-/// Copy the first `len` bytes of a fixed wire slot, rejecting an over-long len.
-/// The array size `N` *is* the field maximum (ATR 33, EID 16, ICCID 10).
-fn valid_slice<const N: usize>(
-    buf: &[u8; N],
-    len: u8,
-    field: &'static str,
-) -> Result<Vec<u8>, SitError> {
-    let n = len as usize;
-    if n > N {
-        return Err(SitError::FieldTooLong(field));
-    }
-    Ok(buf[..n].to_vec())
 }
 
 struct Framing<'a> {

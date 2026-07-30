@@ -52,8 +52,8 @@ pub use radio::{parse_radio_state, RadioState};
 pub use registration::{parse_operator, parse_registration, Operator, Registration};
 pub use signal::{parse_signal, GsmSignal, LteSignal, Nr5gSignal, Signal, WcdmaSignal};
 pub use sim::{
-    build_get_facility_lock, parse_carrier_sim_info, parse_facility_lock, parse_sim_status,
-    pin_state, CarrierSimInfo, SimStatus,
+    app_state, build_get_facility_lock, parse_carrier_sim_info, parse_facility_lock,
+    parse_sim_status, pin_state, CarrierSimInfo, SimApp, SimStatus,
 };
 pub use slot_status::{parse_sim_slot_status, SimPort, SimSlot, SimSlotStatus};
 
@@ -213,6 +213,20 @@ impl std::error::Error for SitError {}
 
 pub(crate) fn binrw_err(e: binrw::Error) -> SitError {
     SitError::Binrw(e.to_string())
+}
+
+/// Copy the first `len` bytes of a fixed wire slot, rejecting an over-long len.
+/// The array size `N` *is* the field maximum (ATR 33, EID 16, ICCID 10, AID 16).
+pub(crate) fn valid_slice<const N: usize>(
+    buf: &[u8; N],
+    len: u8,
+    field: &'static str,
+) -> Result<Vec<u8>, SitError> {
+    let n = len as usize;
+    if n > N {
+        return Err(SitError::FieldTooLong(field));
+    }
+    Ok(buf[..n].to_vec())
 }
 
 /// Wrap a request body in the 8-byte SIT header. Serializing a fixed header of
