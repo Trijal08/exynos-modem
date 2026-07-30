@@ -217,8 +217,7 @@ typedef struct {
     uint8_t valid;
     uint16_t year;
     /*
-     1-12, unlike the 0-based month `samsung_sit_build_set_ap_system_time`
-     writes.
+     1-12.
      */
     uint8_t month;
     uint8_t day;
@@ -491,8 +490,9 @@ SamsungSitStatus samsung_sit_build_set_screen_state(uint16_t token,
                                                     size_t *out_len);
 
 /*
- `year` is the full year (1900..=2155); the C caller supplies the decomposed
- calendar fields.
+ `year` is the full year (1900..=2155) and `month` is 1-12; the C caller
+ supplies the decomposed calendar fields, in *local* time. Both are rebased
+ on the wire (year against 1900, month against zero).
  */
 SamsungSitStatus samsung_sit_build_set_ap_system_time(uint16_t token,
                                                       uint16_t year,

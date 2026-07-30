@@ -211,8 +211,7 @@ pub struct SamsungSitNitzTime {
     /// report.
     pub valid: u8,
     pub year: u16,
-    /// 1-12, unlike the 0-based month `samsung_sit_build_set_ap_system_time`
-    /// writes.
+    /// 1-12.
     pub month: u8,
     pub day: u8,
     pub hour: u8,

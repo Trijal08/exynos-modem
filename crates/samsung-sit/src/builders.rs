@@ -113,8 +113,13 @@ pub fn build_set_screen_state(token: u16, screen_on: bool) -> Vec<u8> {
     frame_header(msg_id::SET_SCREEN_STATE, token, &body)
 }
 
-/// AP system time. `year` is the full year (1900..=2155); the other fields are
-/// the usual calendar/clock values.
+/// AP system time. `year` is the full year (1900..=2155) and `month` is 1-12;
+/// the rest are the usual calendar/clock values. The CP wants *local* time, not
+/// UTC -- that is what downstream sends.
+///
+/// Both the year and the month are rebased on the wire: the year against 1900
+/// and the month against zero (`tm`'s convention). A captured downstream frame
+/// taken on 2026-07-13 carries `7e 06 0d` for year/month/day, so July is 6.
 pub fn build_set_ap_system_time(
     token: u16,
     year: u16,
@@ -127,9 +132,12 @@ pub fn build_set_ap_system_time(
     if !(1900..=1900 + 0xff).contains(&year) {
         return Err(SitError::ArgOutOfRange("AP system time year"));
     }
+    if !(1..=12).contains(&month) {
+        return Err(SitError::ArgOutOfRange("AP system time month"));
+    }
     let mut body = [0u8; 10];
     body[4] = (year - 1900) as u8;
-    body[5] = month;
+    body[5] = month - 1;
     body[6] = day;
     body[7] = hour;
     body[8] = minute;
@@ -251,7 +259,8 @@ mod tests {
 
     #[test]
     fn boot_config_requests() {
-        let time = build_set_ap_system_time(0x42, 2026, 6, 8, 15, 38, 12).unwrap();
+        // July, which the CP numbers 6.
+        let time = build_set_ap_system_time(0x42, 2026, 7, 8, 15, 38, 12).unwrap();
         assert_eq!(
             time,
             &[
@@ -259,6 +268,8 @@ mod tests {
                 0x08, 0x0f, 0x26, 0x0c
             ]
         );
+        assert!(build_set_ap_system_time(0x42, 2026, 0, 8, 15, 38, 12).is_err());
+        assert!(build_set_ap_system_time(0x42, 2026, 13, 8, 15, 38, 12).is_err());
         assert_eq!(
             build_oem_config(0x43),
             &[0x00, 0x00, 0x05, 0x46, 0x0e, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x33]

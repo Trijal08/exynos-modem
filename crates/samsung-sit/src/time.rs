@@ -16,8 +16,7 @@ use crate::{expect_ok_response, msg_id, registration::read_plmn, SitError};
 pub struct NitzTime {
     /// Full year. The wire carries a 2000-based two-digit year.
     pub year: u16,
-    /// Month, 1-12. Note this is *not* the 0-based month of
-    /// [`build_set_ap_system_time`](crate::build_set_ap_system_time).
+    /// Month, 1-12.
     pub month: u8,
     pub day: u8,
     /// Time of day in **UTC**, not in the network's local time.
