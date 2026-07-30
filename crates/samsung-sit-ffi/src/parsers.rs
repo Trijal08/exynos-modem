@@ -6,9 +6,10 @@ use samsung_sit::{self as sit, SitError};
 
 use crate::{
     in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
-    SamsungSitCellInfoNr, SamsungSitDataCall, SamsungSitNetworkGenerations, SamsungSitOperator,
-    SamsungSitRadioState, SamsungSitRegistration, SamsungSitScannedNetwork, SamsungSitSignal,
-    SamsungSitSimIoResponse, SamsungSitSimSlotStatus, SamsungSitSimStatus, SamsungSitStatus,
+    SamsungSitCellInfoNr, SamsungSitDataCall, SamsungSitFileControlParameters,
+    SamsungSitNetworkGenerations, SamsungSitOperator, SamsungSitRadioState, SamsungSitRegistration,
+    SamsungSitScannedNetwork, SamsungSitSignal, SamsungSitSimIoResponse, SamsungSitSimSlotStatus,
+    SamsungSitSimStatus, SamsungSitStatus,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -50,6 +51,18 @@ pub unsafe extern "C" fn samsung_sit_parse_sim_status(
     out: *mut SamsungSitSimStatus,
 ) -> SamsungSitStatus {
     fill(data, len, out, sit::parse_sim_status)
+}
+
+/// Parse the File Control Parameters a `SIM_IO` GET_RESPONSE returned: the
+/// file's structure, size and (for a record file) record geometry. `data`/`len`
+/// are the response's *payload*, not a SIT frame.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_file_control_parameters(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitFileControlParameters,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_file_control_parameters)
 }
 
 /// Parse a `SIM_IO` (0x0208) response. A card refusal is *not* an error here:

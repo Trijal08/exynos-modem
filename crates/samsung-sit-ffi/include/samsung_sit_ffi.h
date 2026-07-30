@@ -82,6 +82,15 @@ typedef enum {
 } SamsungSitRadioState;
 
 /*
+ How an elementary file is organised, from a `GET_RESPONSE`.
+ */
+typedef enum {
+    SAMSUNG_SIT_EF_STRUCTURE_TRANSPARENT = 0,
+    SAMSUNG_SIT_EF_STRUCTURE_LINEAR_FIXED = 1,
+    SAMSUNG_SIT_EF_STRUCTURE_CYCLIC = 2,
+} SamsungSitEfStructure;
+
+/*
  Input mapping entry for `samsung_sit_build_set_logical_slot_mapping`.
  */
 typedef struct {
@@ -132,6 +141,19 @@ typedef struct {
     uint8_t eid_len;
     uint8_t eid[16];
 } SamsungSitSimStatus;
+
+/*
+ What a `GET_RESPONSE` says about a file. `record_len`/`record_count` are
+ zero for a transparent file; `has_file_id` says whether the card named it.
+ */
+typedef struct {
+    SamsungSitEfStructure structure;
+    uint8_t has_file_id;
+    uint16_t file_id;
+    uint16_t size;
+    uint8_t record_len;
+    uint8_t record_count;
+} SamsungSitFileControlParameters;
 
 /*
  A `SIM_IO` reply: the card's status word and the bytes it returned.
@@ -564,6 +586,15 @@ SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_sim_status(const uint8_t *data,
                                               size_t len,
                                               SamsungSitSimStatus *out);
+
+/*
+ Parse the File Control Parameters a `SIM_IO` GET_RESPONSE returned: the
+ file's structure, size and (for a record file) record geometry. `data`/`len`
+ are the response's *payload*, not a SIT frame.
+ */
+SamsungSitStatus samsung_sit_parse_file_control_parameters(const uint8_t *data,
+                                                           size_t len,
+                                                           SamsungSitFileControlParameters *out);
 
 /*
  Parse a `SIM_IO` (0x0208) response. A card refusal is *not* an error here:

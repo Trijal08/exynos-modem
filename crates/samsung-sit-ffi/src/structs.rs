@@ -5,8 +5,9 @@
 use core::ffi::c_char;
 
 use samsung_sit::{
-    Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, IpPair, NetworkGenerations, Operator,
-    RadioState, Registration, ScannedNetwork, Signal, SimIoResponse, SimSlotStatus, SimStatus,
+    Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, EfStructure, FileControlParameters,
+    IpPair, NetworkGenerations, Operator, RadioState, Registration, ScannedNetwork, Signal,
+    SimIoResponse, SimSlotStatus, SimStatus,
 };
 
 use crate::{SamsungSitRadioState, MAX_APPS, MAX_PORTS, MAX_SIM_IO_DATA, MAX_SLOTS};
@@ -93,6 +94,44 @@ impl From<SimStatus> for SamsungSitSimStatus {
         copy_bytes(&mut o.iccid, &mut o.iccid_len, &s.iccid);
         copy_bytes(&mut o.eid, &mut o.eid_len, &s.eid);
         o
+    }
+}
+
+/// How an elementary file is organised, from a `GET_RESPONSE`.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SamsungSitEfStructure {
+    Transparent = 0,
+    LinearFixed = 1,
+    Cyclic = 2,
+}
+
+/// What a `GET_RESPONSE` says about a file. `record_len`/`record_count` are
+/// zero for a transparent file; `has_file_id` says whether the card named it.
+#[repr(C)]
+pub struct SamsungSitFileControlParameters {
+    pub structure: SamsungSitEfStructure,
+    pub has_file_id: u8,
+    pub file_id: u16,
+    pub size: u16,
+    pub record_len: u8,
+    pub record_count: u8,
+}
+
+impl From<FileControlParameters> for SamsungSitFileControlParameters {
+    fn from(p: FileControlParameters) -> Self {
+        Self {
+            structure: match p.structure {
+                EfStructure::Transparent => SamsungSitEfStructure::Transparent,
+                EfStructure::LinearFixed => SamsungSitEfStructure::LinearFixed,
+                EfStructure::Cyclic => SamsungSitEfStructure::Cyclic,
+            },
+            has_file_id: p.file_id.is_some() as u8,
+            file_id: p.file_id.unwrap_or(0),
+            size: p.size,
+            record_len: p.record_len,
+            record_count: p.record_count,
+        }
     }
 }
 

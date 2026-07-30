@@ -24,6 +24,7 @@ mod registration;
 mod signal;
 mod sim;
 mod slot_status;
+mod uicc;
 
 pub use builders::{
     build_carrier_manifest, build_deactivate_data_call, build_device_info,
@@ -57,6 +58,7 @@ pub use sim::{
     SimIoResponse, SimStatus, SIM_IO_MAX_AID, SIM_IO_MAX_DATA, SIM_IO_MAX_PATH,
 };
 pub use slot_status::{parse_sim_slot_status, SimPort, SimSlot, SimSlotStatus};
+pub use uicc::{parse_file_control_parameters, EfStructure, FileControlParameters};
 
 /// 8-byte SIT application header that prefixes every message, both directions.
 pub const HEADER_SIZE: usize = 8;
