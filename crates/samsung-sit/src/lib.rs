@@ -25,6 +25,7 @@ mod signal;
 mod sim;
 mod slot_status;
 mod sms;
+mod time;
 mod uicc;
 
 pub use builders::{
@@ -63,6 +64,7 @@ pub use sms::{
     build_get_smsc_address, build_ims_send_sms, build_send_sms, build_sms_ack, parse_new_sms,
     parse_send_sms_result, parse_smsc_address, SmsDeliver, MAX_SMSC_LEN, MAX_TPDU_LEN,
 };
+pub use time::{parse_nitz_time, NitzTime};
 pub use uicc::{parse_file_control_parameters, EfStructure, FileControlParameters};
 
 /// 8-byte SIT application header that prefixes every message, both directions.
@@ -137,6 +139,7 @@ pub mod msg_id {
     pub const SET_INDICATION_FILTER: u16 = 0x0928;
     pub const SET_MODEM_CONFIG: u16 = 0x093f;
     pub const SET_AP_SYSTEM_TIME: u16 = 0x0949;
+    pub const GET_NITZ_TIME: u16 = 0x0955;
     /// SMS over IMS: the same three roles as the classic group, used while the
     /// CP is IMS-registered.
     pub const IMS_SEND_SMS: u16 = 0x0d1b;
