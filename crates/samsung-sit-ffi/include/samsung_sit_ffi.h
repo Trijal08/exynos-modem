@@ -38,6 +38,17 @@
 #define SAMSUNG_SIT_MAX_SIM_APPS 8
 
 /*
+ Buffer a caller must provide to `samsung_sit_parse_smsc_address`.
+ */
+#define SAMSUNG_SIT_MAX_SMSC_LEN 12
+
+/*
+ PDU slot of a [`SamsungSitSmsDeliver`]. Both deliver indications are fixed
+ frames whose PDU cannot exceed this; a literal so it reaches the header.
+ */
+#define SAMSUNG_SIT_MAX_SMS_PDU 244
+
+/*
  Data slot of a [`SamsungSitSimIoResponse`]. A literal so it reaches the
  generated header; the assert keeps it locked to the codec's own maximum.
  */
@@ -141,6 +152,19 @@ typedef struct {
     uint8_t eid_len;
     uint8_t eid[16];
 } SamsungSitSimStatus;
+
+/*
+ A delivered SMS: the TPDU as it arrived, plus which transport carried it.
+ */
+typedef struct {
+    uint8_t format;
+    /*
+     Non-zero when it came over IMS, which selects the ack to answer with.
+     */
+    uint8_t over_ims;
+    uint16_t pdu_len;
+    uint8_t pdu[SAMSUNG_SIT_MAX_SMS_PDU];
+} SamsungSitSmsDeliver;
 
 /*
  What a `GET_RESPONSE` says about a file. `record_len`/`record_count` are
@@ -556,6 +580,40 @@ SamsungSitStatus samsung_sit_build_get_facility_lock(uint16_t token,
                                                      size_t *out_len);
 
 /*
+ Build a send request: `SEND_SMS` (0x0100), `SEND_SMS_EXPECT_MORE` (0x0101)
+ when more parts of the same message follow, or the IMS `SEND_SMS` (0x0d1b)
+ when `over_ims` is set.
+
+ `smsc` is the TS 23.040 service-centre field as
+ `samsung_sit_parse_smsc_address` returns it, and may be NULL with a zero
+ length to let the CP use the card's own. `tpdu` is passed to the network
+ untouched.
+ */
+SamsungSitStatus samsung_sit_build_send_sms(uint16_t token,
+                                            const uint8_t *smsc,
+                                            size_t smsc_len,
+                                            const uint8_t *tpdu,
+                                            size_t tpdu_len,
+                                            uint8_t expect_more,
+                                            uint8_t over_ims,
+                                            uint8_t **out,
+                                            size_t *out_len);
+
+/*
+ Build the acknowledgement a delivered message must be answered with, on the
+ transport that delivered it. Only the success case exists; see the codec.
+ */
+SamsungSitStatus samsung_sit_build_sms_ack(uint16_t token,
+                                           uint8_t over_ims,
+                                           uint8_t **out,
+                                           size_t *out_len);
+
+/*
+ Build a `GET_SMSC_ADDRESS` (0x0108) query.
+ */
+SamsungSitStatus samsung_sit_build_get_smsc_address(uint16_t token, uint8_t **out, size_t *out_len);
+
+/*
  Build a `SIM_IO` (0x0208) request -- one elementary-file access, the fields
  of `+CRSM`.
 
@@ -586,6 +644,29 @@ SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_sim_status(const uint8_t *data,
                                               size_t len,
                                               SamsungSitSimStatus *out);
+
+/*
+ Parse a delivered SMS, from either transport's indication.
+ */
+SamsungSitStatus samsung_sit_parse_new_sms(const uint8_t *data,
+                                           size_t len,
+                                           SamsungSitSmsDeliver *out);
+
+/*
+ Parse the reply to any send request into the CP's message reference.
+ */
+SamsungSitStatus samsung_sit_parse_send_sms_result(const uint8_t *data,
+                                                   size_t len,
+                                                   uint32_t *out_reference);
+
+/*
+ Parse a `GET_SMSC_ADDRESS` reply into `out`/`out_len`, which must have room
+ for SAMSUNG_SIT_MAX_SMSC_LEN bytes.
+ */
+SamsungSitStatus samsung_sit_parse_smsc_address(const uint8_t *data,
+                                                size_t len,
+                                                uint8_t *out,
+                                                size_t *out_len);
 
 /*
  Parse the File Control Parameters a `SIM_IO` GET_RESPONSE returned: the

@@ -7,10 +7,10 @@ use core::ffi::c_char;
 use samsung_sit::{
     Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, EfStructure, FileControlParameters,
     IpPair, NetworkGenerations, Operator, RadioState, Registration, ScannedNetwork, Signal,
-    SimIoResponse, SimSlotStatus, SimStatus,
+    SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver,
 };
 
-use crate::{SamsungSitRadioState, MAX_APPS, MAX_PORTS, MAX_SIM_IO_DATA, MAX_SLOTS};
+use crate::{SamsungSitRadioState, MAX_APPS, MAX_PORTS, MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU};
 
 /// Copy `s` into a fixed NUL-terminated C buffer, truncating to fit.
 fn copy_cstr(dst: &mut [c_char], s: &str) {
@@ -132,6 +132,28 @@ impl From<FileControlParameters> for SamsungSitFileControlParameters {
             record_len: p.record_len,
             record_count: p.record_count,
         }
+    }
+}
+
+/// A delivered SMS: the TPDU as it arrived, plus which transport carried it.
+#[repr(C)]
+pub struct SamsungSitSmsDeliver {
+    pub format: u8,
+    /// Non-zero when it came over IMS, which selects the ack to answer with.
+    pub over_ims: u8,
+    pub pdu_len: u16,
+    pub pdu: [u8; MAX_SMS_PDU],
+}
+
+impl From<SmsDeliver> for SamsungSitSmsDeliver {
+    fn from(d: SmsDeliver) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.format = d.format;
+        o.over_ims = d.over_ims as u8;
+        let n = d.pdu.len().min(MAX_SMS_PDU);
+        o.pdu[..n].copy_from_slice(&d.pdu[..n]);
+        o.pdu_len = n as u16;
+        o
     }
 }
 

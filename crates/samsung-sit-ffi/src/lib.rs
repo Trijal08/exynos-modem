@@ -44,6 +44,15 @@ const _: () = assert!(MAX_PORTS == samsung_sit::MAX_PORTS);
 /// Applications a [`SamsungSitSimStatus`] carries. RIL's own cap; the captured
 /// cards report two (a USIM and a PKCS-15 application).
 pub const MAX_APPS: usize = 8;
+/// Buffer a caller must provide to `samsung_sit_parse_smsc_address`.
+pub const MAX_SMSC_LEN: usize = 12;
+const _: () = assert!(MAX_SMSC_LEN == samsung_sit::MAX_SMSC_LEN);
+
+/// PDU slot of a [`SamsungSitSmsDeliver`]. Both deliver indications are fixed
+/// frames whose PDU cannot exceed this; a literal so it reaches the header.
+pub const MAX_SMS_PDU: usize = 244;
+const _: () = assert!(MAX_SMS_PDU == samsung_sit::MAX_TPDU_LEN);
+
 /// Data slot of a [`SamsungSitSimIoResponse`]. A literal so it reaches the
 /// generated header; the assert keeps it locked to the codec's own maximum.
 pub const MAX_SIM_IO_DATA: usize = 512;

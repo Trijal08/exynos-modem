@@ -9,7 +9,7 @@ use crate::{
     SamsungSitCellInfoNr, SamsungSitDataCall, SamsungSitFileControlParameters,
     SamsungSitNetworkGenerations, SamsungSitOperator, SamsungSitRadioState, SamsungSitRegistration,
     SamsungSitScannedNetwork, SamsungSitSignal, SamsungSitSimIoResponse, SamsungSitSimSlotStatus,
-    SamsungSitSimStatus, SamsungSitStatus,
+    SamsungSitSimStatus, SamsungSitSmsDeliver, SamsungSitStatus,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -51,6 +51,52 @@ pub unsafe extern "C" fn samsung_sit_parse_sim_status(
     out: *mut SamsungSitSimStatus,
 ) -> SamsungSitStatus {
     fill(data, len, out, sit::parse_sim_status)
+}
+
+/// Parse a delivered SMS, from either transport's indication.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_new_sms(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitSmsDeliver,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_new_sms)
+}
+
+/// Parse the reply to any send request into the CP's message reference.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_send_sms_result(
+    data: *const u8,
+    len: usize,
+    out_reference: *mut u32,
+) -> SamsungSitStatus {
+    fill(data, len, out_reference, sit::parse_send_sms_result)
+}
+
+/// Parse a `GET_SMSC_ADDRESS` reply into `out`/`out_len`, which must have room
+/// for SAMSUNG_SIT_MAX_SMSC_LEN bytes.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_smsc_address(
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    if out.is_null() || out_len.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let buf = match in_slice(data, len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    match sit::parse_smsc_address(buf) {
+        Ok(smsc) => {
+            core::ptr::copy_nonoverlapping(smsc.as_ptr(), out, smsc.len());
+            out_len.write(smsc.len());
+            SamsungSitStatus::Ok
+        }
+        Err(e) => status_from_err(&e),
+    }
 }
 
 /// Parse the File Control Parameters a `SIM_IO` GET_RESPONSE returned: the

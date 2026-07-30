@@ -445,6 +445,68 @@ pub unsafe extern "C" fn samsung_sit_build_get_facility_lock(
     emit_bytes(sit::build_get_facility_lock(token, facility), out, out_len)
 }
 
+/// Build a send request: `SEND_SMS` (0x0100), `SEND_SMS_EXPECT_MORE` (0x0101)
+/// when more parts of the same message follow, or the IMS `SEND_SMS` (0x0d1b)
+/// when `over_ims` is set.
+///
+/// `smsc` is the TS 23.040 service-centre field as
+/// `samsung_sit_parse_smsc_address` returns it, and may be NULL with a zero
+/// length to let the CP use the card's own. `tpdu` is passed to the network
+/// untouched.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_send_sms(
+    token: u16,
+    smsc: *const u8,
+    smsc_len: usize,
+    tpdu: *const u8,
+    tpdu_len: usize,
+    expect_more: u8,
+    over_ims: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let smsc: &[u8] = if smsc_len == 0 {
+        &[]
+    } else {
+        match in_slice(smsc, smsc_len) {
+            Ok(b) => b,
+            Err(s) => return s,
+        }
+    };
+    let tpdu = match in_slice(tpdu, tpdu_len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    let frame = if over_ims != 0 {
+        sit::build_ims_send_sms(token, smsc, tpdu)
+    } else {
+        sit::build_send_sms(token, smsc, tpdu, expect_more != 0)
+    };
+    emit_result(frame, out, out_len)
+}
+
+/// Build the acknowledgement a delivered message must be answered with, on the
+/// transport that delivered it. Only the success case exists; see the codec.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_sms_ack(
+    token: u16,
+    over_ims: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_sms_ack(token, over_ims != 0), out, out_len)
+}
+
+/// Build a `GET_SMSC_ADDRESS` (0x0108) query.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_get_smsc_address(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_get_smsc_address(token), out, out_len)
+}
+
 /// Build a `SIM_IO` (0x0208) request -- one elementary-file access, the fields
 /// of `+CRSM`.
 ///
