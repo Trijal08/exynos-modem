@@ -453,21 +453,24 @@ mod tests {
         );
     }
 
-    /// Captured manual selection of o2 (26203) on LTE.
+    /// The captured manual selection, with the live PLMN swapped for the 001/01
+    /// test network -- only the five digit bytes differ, so the frame length, the
+    /// RAT word and the `'#'` terminator are still pinned against the capture.
     #[test]
     fn network_selection_manual_matches_capture() {
         assert_eq!(
-            build_set_network_selection_manual(0x0441, "26203", 14).unwrap(),
+            build_set_network_selection_manual(0x0441, "00101", 14).unwrap(),
             vec![
                 0x00, 0x00, 0x05, 0x07, 0x16, 0x00, 0x41, 0x04, 0x00, 0x00, 0x00, 0x00, 0x0e, 0x00,
-                0x00, 0x00, 0x32, 0x36, 0x32, 0x30, 0x33, 0x23,
+                0x00, 0x00, 0x30, 0x30, 0x31, 0x30, 0x31, 0x23,
             ]
         );
         assert!(build_set_network_selection_manual(0, "", 14).is_err());
         assert!(build_set_network_selection_manual(0, "2620x", 14).is_err());
     }
 
-    /// The three captured acks: o2 accepted, 26223 unavailable, Vodafone denied.
+    /// The three captured acks: the home network accepted, one PLMN unavailable,
+    /// and one that answered with a registration reject.
     #[test]
     fn network_selection_manual_result_is_past_the_transport_status() {
         let ok = [
@@ -487,7 +490,8 @@ mod tests {
         assert_eq!(parse_network_selection_manual_result(&denied).unwrap(), 7);
     }
 
-    /// The captured single-record `NET_SCAN_RESULT`: o2 (26203), serving, LTE.
+    /// The captured single-record `NET_SCAN_RESULT` shape, on the 001/01 test
+    /// network: one serving LTE cell.
     #[test]
     fn net_scan_result_single_record() {
         let mut f = vec![0u8; 329];
@@ -496,12 +500,12 @@ mod tests {
         f[9] = 0x01; // record count
         f[13] = 0x02; // rat
         f[14] = 0x01; // serving
-        f[16..22].copy_from_slice(b"26203#");
+        f[16..22].copy_from_slice(b"00101#"); // synthetic test PLMN
         let nets = parse_net_scan_result(&f).unwrap();
         assert_eq!(
             nets,
             vec![ScannedNetwork {
-                plmn: "26203".to_string(),
+                plmn: "00101".to_string(),
                 serving: true,
                 rat: SCAN_RAT_LTE,
             }]
@@ -517,7 +521,7 @@ mod tests {
         f[..8].copy_from_slice(&[0x02, 0x00, 0x36, 0x07, 0xc1, 0x03, 0x00, 0x00]);
         f[8] = 0x01;
         f[9] = count as u8;
-        for (i, (plmn, serving)) in [("26203", true), ("26201", false), ("26202", false)]
+        for (i, (plmn, serving)) in [("00101", true), ("00102", false), ("00103", false)]
             .iter()
             .enumerate()
         {
@@ -529,9 +533,9 @@ mod tests {
         }
         let nets = parse_net_scan_result(&f).unwrap();
         assert_eq!(nets.len(), 3);
-        assert_eq!(nets[0].plmn, "26203");
+        assert_eq!(nets[0].plmn, "00101");
         assert!(nets[0].serving);
-        assert_eq!(nets[2].plmn, "26202");
+        assert_eq!(nets[2].plmn, "00103");
         assert!(!nets[2].serving);
 
         // A frame that cannot hold the records it announces is truncated.
