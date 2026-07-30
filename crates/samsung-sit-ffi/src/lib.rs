@@ -44,8 +44,10 @@ const _: () = assert!(MAX_PORTS == samsung_sit::MAX_PORTS);
 /// Applications a [`SamsungSitSimStatus`] carries. RIL's own cap; the captured
 /// cards report two (a USIM and a PKCS-15 application).
 pub const MAX_APPS: usize = 8;
-/// Data slot of a [`SamsungSitSimIoResponse`], the codec's own SIM_IO maximum.
-pub const MAX_SIM_IO_DATA: usize = samsung_sit::SIM_IO_MAX_DATA;
+/// Data slot of a [`SamsungSitSimIoResponse`]. A literal so it reaches the
+/// generated header; the assert keeps it locked to the codec's own maximum.
+pub const MAX_SIM_IO_DATA: usize = 512;
+const _: () = assert!(MAX_SIM_IO_DATA == samsung_sit::SIM_IO_MAX_DATA);
 
 /// Result code returned by every FFI entry point. `Ok` is 0; the rest mirror
 /// [`SitError`], with three extra codes for FFI-boundary faults.

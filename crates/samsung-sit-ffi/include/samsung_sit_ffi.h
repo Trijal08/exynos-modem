@@ -37,7 +37,11 @@
  */
 #define SAMSUNG_SIT_MAX_SIM_APPS 8
 
-
+/*
+ Data slot of a [`SamsungSitSimIoResponse`]. A literal so it reaches the
+ generated header; the assert keeps it locked to the codec's own maximum.
+ */
+#define SAMSUNG_SIT_MAX_SIM_IO_DATA 512
 
 /*
  Result code returned by every FFI entry point. `Ok` is 0; the rest mirror
