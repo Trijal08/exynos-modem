@@ -433,3 +433,14 @@ pub unsafe extern "C" fn samsung_sit_build_set_allowed_network_type_bitmap(
         out_len,
     )
 }
+
+/// Build a `GET_FACILITY_LOCK` (0x0209) request for one facility code.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_get_facility_lock(
+    token: u16,
+    facility: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_get_facility_lock(token, facility), out, out_len)
+}

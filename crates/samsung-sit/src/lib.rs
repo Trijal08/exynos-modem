@@ -51,7 +51,10 @@ pub use network::{
 pub use radio::{parse_radio_state, RadioState};
 pub use registration::{parse_operator, parse_registration, Operator, Registration};
 pub use signal::{parse_signal, GsmSignal, LteSignal, Nr5gSignal, Signal, WcdmaSignal};
-pub use sim::{parse_carrier_sim_info, parse_sim_status, CarrierSimInfo, SimStatus};
+pub use sim::{
+    build_get_facility_lock, parse_carrier_sim_info, parse_facility_lock, parse_sim_status,
+    pin_state, CarrierSimInfo, SimStatus,
+};
 pub use slot_status::{parse_sim_slot_status, SimPort, SimSlot, SimSlotStatus};
 
 /// 8-byte SIT application header that prefixes every message, both directions.
@@ -84,6 +87,7 @@ pub mod msg_id {
     pub const HANGUP: u16 = 0x0008;
     pub const CALL_STATE_CHANGED: u16 = 0x0009;
     pub const GET_SIM_STATUS: u16 = 0x0200;
+    pub const GET_FACILITY_LOCK: u16 = 0x0209;
     pub const GET_SIM_SLOT_STATUS: u16 = 0x024d;
     pub const SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
     pub const SET_LOGICAL_SLOT_MAPPING: u16 = 0x0250;

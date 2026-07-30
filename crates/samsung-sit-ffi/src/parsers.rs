@@ -399,6 +399,29 @@ pub unsafe extern "C" fn samsung_sit_nr_cell_info_list_free(
     )));
 }
 
+/// Parse a `GET_FACILITY_LOCK` (0x0209) response into `*out_locked`.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_facility_lock(
+    data: *const u8,
+    len: usize,
+    out_locked: *mut u8,
+) -> SamsungSitStatus {
+    if out_locked.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let buf = match in_slice(data, len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    match sit::parse_facility_lock(buf) {
+        Ok(locked) => {
+            out_locked.write(u8::from(locked));
+            SamsungSitStatus::Ok
+        }
+        Err(e) => status_from_err(&e),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

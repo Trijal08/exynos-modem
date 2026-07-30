@@ -475,6 +475,14 @@ SamsungSitStatus samsung_sit_build_set_allowed_network_type_bitmap(uint16_t toke
                                                                    uint8_t **out,
                                                                    size_t *out_len);
 
+/*
+ Build a `GET_FACILITY_LOCK` (0x0209) request for one facility code.
+ */
+SamsungSitStatus samsung_sit_build_get_facility_lock(uint16_t token,
+                                                     uint8_t facility,
+                                                     uint8_t **out,
+                                                     size_t *out_len);
+
 SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
                                                size_t len,
                                                SamsungSitRadioState *out_state);
@@ -611,6 +619,13 @@ SamsungSitStatus samsung_sit_parse_nr_cell_info_list(const uint8_t *data,
  Free an array returned by [`samsung_sit_parse_nr_cell_info_list`].
  */
 void samsung_sit_nr_cell_info_list_free(SamsungSitCellInfoNr *ptr, size_t count);
+
+/*
+ Parse a `GET_FACILITY_LOCK` (0x0209) response into `*out_locked`.
+ */
+SamsungSitStatus samsung_sit_parse_facility_lock(const uint8_t *data,
+                                                 size_t len,
+                                                 uint8_t *out_locked);
 
 #ifdef __cplusplus
 }  // extern "C"
