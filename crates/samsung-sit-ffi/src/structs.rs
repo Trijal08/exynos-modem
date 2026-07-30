@@ -6,8 +6,8 @@ use core::ffi::c_char;
 
 use samsung_sit::{
     Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, EfStructure, FileControlParameters,
-    IpPair, NetworkGenerations, Operator, RadioState, Registration, ScannedNetwork, Signal,
-    SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver,
+    IpPair, NetworkGenerations, NitzTime, Operator, RadioState, Registration, ScannedNetwork,
+    Signal, SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver,
 };
 
 use crate::{SamsungSitRadioState, MAX_APPS, MAX_PORTS, MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU};
@@ -198,6 +198,53 @@ impl From<Registration> for SamsungSitRegistration {
             radio_technology: r.radio_technology,
             registered: r.registered as u8,
         }
+    }
+}
+
+/// The last NITZ the CP received. The timestamp is UTC and `age_ms` says how
+/// long ago it arrived, so the network's current time is the two added
+/// together; `timezone_quarter_hours` is the network's offset from UTC.
+#[repr(C)]
+pub struct SamsungSitNitzTime {
+    /// Zero when the CP holds no network time yet -- every other field then
+    /// reads zero as well. Not an error: an unattached CP simply has nothing to
+    /// report.
+    pub valid: u8,
+    pub year: u16,
+    /// 1-12, unlike the 0-based month `samsung_sit_build_set_ap_system_time`
+    /// writes.
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    pub second: u8,
+    pub timezone_quarter_hours: i8,
+    pub daylight_saving_hours: u8,
+    /// ISO day of week: 1 = Monday.
+    pub day_of_week: u8,
+    pub plmn: [c_char; 7],
+    pub age_ms: u64,
+}
+
+impl From<Option<NitzTime>> for SamsungSitNitzTime {
+    fn from(time: Option<NitzTime>) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        let Some(t) = time else {
+            return o;
+        };
+        o.valid = 1;
+        o.year = t.year;
+        o.month = t.month;
+        o.day = t.day;
+        o.hour = t.hour;
+        o.minute = t.minute;
+        o.second = t.second;
+        o.timezone_quarter_hours = t.timezone_quarter_hours;
+        o.daylight_saving_hours = t.daylight_saving_hours;
+        o.day_of_week = t.day_of_week;
+        copy_cstr(&mut o.plmn, &t.plmn);
+        o.age_ms = t.age_ms;
+        o
     }
 }
 

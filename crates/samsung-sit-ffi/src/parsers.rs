@@ -7,9 +7,9 @@ use samsung_sit::{self as sit, SitError};
 use crate::{
     in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
     SamsungSitCellInfoNr, SamsungSitDataCall, SamsungSitFileControlParameters,
-    SamsungSitNetworkGenerations, SamsungSitOperator, SamsungSitRadioState, SamsungSitRegistration,
-    SamsungSitScannedNetwork, SamsungSitSignal, SamsungSitSimIoResponse, SamsungSitSimSlotStatus,
-    SamsungSitSimStatus, SamsungSitSmsDeliver, SamsungSitStatus,
+    SamsungSitNetworkGenerations, SamsungSitNitzTime, SamsungSitOperator, SamsungSitRadioState,
+    SamsungSitRegistration, SamsungSitScannedNetwork, SamsungSitSignal, SamsungSitSimIoResponse,
+    SamsungSitSimSlotStatus, SamsungSitSimStatus, SamsungSitSmsDeliver, SamsungSitStatus,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -129,6 +129,17 @@ pub unsafe extern "C" fn samsung_sit_parse_registration(
     out: *mut SamsungSitRegistration,
 ) -> SamsungSitStatus {
     fill(data, len, out, sit::parse_registration)
+}
+
+/// Parse a `GET_NITZ_TIME` (0x0955) response. A CP with no network time yet is
+/// *not* an error: it comes back as `valid == 0` with the rest zeroed.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_nitz_time(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitNitzTime,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_nitz_time)
 }
 
 #[no_mangle]
@@ -655,6 +666,39 @@ mod tests {
         assert_eq!(dc.address.v4, [10, 20, 30, 40]);
         assert_eq!(dc.address.has_v6, 1);
         assert_eq!(dc.mtu, 1428);
+    }
+
+    #[test]
+    fn nitz_time_reports_absence_as_valid_zero() {
+        // 2026-07-30 16:55:50 UTC, +02:00 with 1 h DST, 91171 ms old, on the
+        // 001/01 test network.
+        let mut f = [0u8; 37];
+        f[..8].copy_from_slice(&[1, 0, 0x55, 0x09, 37, 0, 1, 0]);
+        f[12] = 1;
+        f[13..22].copy_from_slice(&[26, 7, 30, 16, 55, 50, 8, 1, 4]);
+        f[22] = 1;
+        f[23..29].copy_from_slice(b"00101#");
+        f[29..37].copy_from_slice(&91_171u64.to_le_bytes());
+
+        let mut out = MaybeUninit::<SamsungSitNitzTime>::uninit();
+        let st = unsafe { samsung_sit_parse_nitz_time(f.as_ptr(), f.len(), out.as_mut_ptr()) };
+        assert_eq!(st, SamsungSitStatus::Ok);
+        let t = unsafe { out.assume_init() };
+        assert_eq!(t.valid, 1);
+        assert_eq!((t.year, t.month, t.day), (2026, 7, 30));
+        assert_eq!(t.timezone_quarter_hours, 8);
+        assert_eq!(t.age_ms, 91_171);
+        let plmn = unsafe { core::ffi::CStr::from_ptr(t.plmn.as_ptr()) };
+        assert_eq!(plmn.to_str().unwrap(), "00101");
+
+        // A CP with no NITZ answers with a zeroed payload: Ok, valid == 0.
+        let mut empty = [0u8; 37];
+        empty[..8].copy_from_slice(&[1, 0, 0x55, 0x09, 37, 0, 1, 0]);
+        let mut none = MaybeUninit::<SamsungSitNitzTime>::uninit();
+        let st =
+            unsafe { samsung_sit_parse_nitz_time(empty.as_ptr(), empty.len(), none.as_mut_ptr()) };
+        assert_eq!(st, SamsungSitStatus::Ok);
+        assert_eq!(unsafe { none.assume_init() }.valid, 0);
     }
 
     #[test]

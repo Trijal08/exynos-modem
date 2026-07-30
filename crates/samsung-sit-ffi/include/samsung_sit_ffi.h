@@ -203,6 +203,38 @@ typedef struct {
     uint8_t registered;
 } SamsungSitRegistration;
 
+/*
+ The last NITZ the CP received. The timestamp is UTC and `age_ms` says how
+ long ago it arrived, so the network's current time is the two added
+ together; `timezone_quarter_hours` is the network's offset from UTC.
+ */
+typedef struct {
+    /*
+     Zero when the CP holds no network time yet -- every other field then
+     reads zero as well. Not an error: an unattached CP simply has nothing to
+     report.
+     */
+    uint8_t valid;
+    uint16_t year;
+    /*
+     1-12, unlike the 0-based month `samsung_sit_build_set_ap_system_time`
+     writes.
+     */
+    uint8_t month;
+    uint8_t day;
+    uint8_t hour;
+    uint8_t minute;
+    uint8_t second;
+    int8_t timezone_quarter_hours;
+    uint8_t daylight_saving_hours;
+    /*
+     ISO day of week: 1 = Monday.
+     */
+    uint8_t day_of_week;
+    char plmn[7];
+    uint64_t age_ms;
+} SamsungSitNitzTime;
+
 typedef struct {
     char plmn[7];
     char operator_short[33];
@@ -692,6 +724,14 @@ SamsungSitStatus samsung_sit_parse_sim_io(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_registration(const uint8_t *data,
                                                 size_t len,
                                                 SamsungSitRegistration *out);
+
+/*
+ Parse a `GET_NITZ_TIME` (0x0955) response. A CP with no network time yet is
+ *not* an error: it comes back as `valid == 0` with the rest zeroed.
+ */
+SamsungSitStatus samsung_sit_parse_nitz_time(const uint8_t *data,
+                                             size_t len,
+                                             SamsungSitNitzTime *out);
 
 SamsungSitStatus samsung_sit_parse_operator(const uint8_t *data,
                                             size_t len,
