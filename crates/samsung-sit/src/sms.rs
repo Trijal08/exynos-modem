@@ -25,7 +25,7 @@ const IMS_SEND_SMSC_AT: usize = 4;
 /// Longest TPDU each send request has room for, after its SMSC slot and the
 /// length byte that follows it.
 pub const MAX_TPDU_LEN: usize = SEND_BODY_LEN - SEND_SMSC_AT - SMSC_SLOT - 1;
-const _: () = assert!(MAX_TPDU_LEN <= IMS_SEND_BODY_LEN - IMS_SEND_SMSC_AT - SMSC_SLOT - 1);
+const _: () = assert!(MAX_TPDU_LEN < IMS_SEND_BODY_LEN - IMS_SEND_SMSC_AT - SMSC_SLOT);
 /// Longest SMSC field (its own length byte plus the address) that fits.
 pub const MAX_SMSC_LEN: usize = SMSC_SLOT - 1;
 
