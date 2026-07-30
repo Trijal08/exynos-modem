@@ -127,8 +127,9 @@ pub fn parse_send_sms_result(frame: &[u8]) -> Result<u32, SitError> {
 
 /// Parse a delivered message, from either transport.
 ///
-/// Both indications carry `u8 ? @8`, `u8 format @9`, `u8 pdu_len @10` and then
-/// the TPDU; only the fixed frame size differs (254 vs 255 bytes). Every part
+/// An indication carries no status word, so its payload starts right after the
+/// header: `u8 format @8`, `u8 pdu_len @9`, then the TPDU. Only the fixed frame
+/// size differs between the two ids (254 vs 255 bytes). Every part
 /// of a concatenated message arrives as its own indication and needs its own
 /// ack -- the reassembly header is inside the TPDU, where the caller handles it.
 pub fn parse_new_sms(frame: &[u8]) -> Result<SmsDeliver, SitError> {
@@ -139,9 +140,9 @@ pub fn parse_new_sms(frame: &[u8]) -> Result<SmsDeliver, SitError> {
             (msg_id::IMS_NEW_SMS, msg_type::INDICATION),
         ],
     )?;
-    let format = *frame.get(9).ok_or(SitError::Truncated)?;
-    let len = *frame.get(10).ok_or(SitError::Truncated)? as usize;
-    let pdu = frame.get(11..11 + len).ok_or(SitError::Truncated)?.to_vec();
+    let format = *frame.get(8).ok_or(SitError::Truncated)?;
+    let len = *frame.get(9).ok_or(SitError::Truncated)? as usize;
+    let pdu = frame.get(10..10 + len).ok_or(SitError::Truncated)?.to_vec();
     if pdu.is_empty() {
         return Err(SitError::Malformed("empty SMS PDU"));
     }
@@ -275,17 +276,25 @@ mod tests {
         f[..2].copy_from_slice(&[msg_type::INDICATION, 0]);
         f[2..4].copy_from_slice(&id.to_le_bytes());
         f[4..6].copy_from_slice(&(total as u16).to_le_bytes());
-        f[9] = 1; // 3GPP
-        f[10] = pdu.len() as u8;
-        f[11..11 + pdu.len()].copy_from_slice(pdu);
+        f[8] = 1; // 3GPP
+        f[9] = pdu.len() as u8;
+        f[10..10 + pdu.len()].copy_from_slice(pdu);
         f
     }
 
+    /// The prefix of a captured deliver frame, with a synthetic service centre
+    /// and sender: an indication has no status word, so the payload starts at
+    /// `@8` and the PDU's own length byte is the third payload byte.
     #[test]
     fn new_sms_decodes_on_both_transports() {
         let pdu = [0x07u8, 0x91, 0x00, 0x10, 0x04, 0x0b, 0x91, 0x00, 0x10];
 
-        let cs = parse_new_sms(&deliver(msg_id::NEW_SMS, 254, &pdu)).unwrap();
+        let frame = deliver(msg_id::NEW_SMS, 254, &pdu);
+        // The layout the live frames pinned down: format, length, then a PDU
+        // that starts with its own service-centre length byte.
+        assert_eq!(&frame[8..11], &[1, pdu.len() as u8, 0x07]);
+
+        let cs = parse_new_sms(&frame).unwrap();
         assert_eq!(cs.format, 1);
         assert_eq!(cs.pdu, pdu);
         assert!(!cs.over_ims);
@@ -296,10 +305,10 @@ mod tests {
 
         // A length past the end of the frame is refused, and so is an empty PDU.
         let mut cut = deliver(msg_id::NEW_SMS, 20, &pdu);
-        cut[10] = 200;
+        cut[9] = 200;
         assert!(matches!(parse_new_sms(&cut), Err(SitError::Truncated)));
         let mut empty = deliver(msg_id::NEW_SMS, 254, &pdu);
-        empty[10] = 0;
+        empty[9] = 0;
         assert!(matches!(parse_new_sms(&empty), Err(SitError::Malformed(_))));
     }
 
