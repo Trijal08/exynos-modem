@@ -8,7 +8,7 @@ use samsung_sit as sit;
 
 use crate::{
     cstr, emit_bytes, emit_result, in_slice, SamsungSitLogicalSlotMapping,
-    SamsungSitNetworkGenerations, SamsungSitRadioState, SamsungSitStatus,
+    SamsungSitNetworkGenerations, SamsungSitPdpType, SamsungSitRadioState, SamsungSitStatus,
 };
 
 /// Wrap an arbitrary body in the 8-byte SIT request header.
@@ -90,6 +90,7 @@ pub unsafe extern "C" fn samsung_sit_build_set_preferred_modem(
 pub unsafe extern "C" fn samsung_sit_build_set_data_profile(
     token: u16,
     apn: *const c_char,
+    pdp: SamsungSitPdpType,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
@@ -97,13 +98,18 @@ pub unsafe extern "C" fn samsung_sit_build_set_data_profile(
         Ok(a) => a,
         Err(s) => return s,
     };
-    emit_result(sit::build_set_data_profile(token, apn), out, out_len)
+    emit_result(
+        sit::build_set_data_profile(token, apn, pdp.into()),
+        out,
+        out_len,
+    )
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn(
     token: u16,
     apn: *const c_char,
+    pdp: SamsungSitPdpType,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
@@ -111,13 +117,18 @@ pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn(
         Ok(a) => a,
         Err(s) => return s,
     };
-    emit_result(sit::build_set_initial_attach_apn(token, apn), out, out_len)
+    emit_result(
+        sit::build_set_initial_attach_apn(token, apn, pdp.into()),
+        out,
+        out_len,
+    )
 }
 
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
     token: u16,
     apn: *const c_char,
+    pdp: SamsungSitPdpType,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
@@ -125,7 +136,11 @@ pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
         Ok(a) => a,
         Err(s) => return s,
     };
-    emit_result(sit::build_setup_data_call(token, apn), out, out_len)
+    emit_result(
+        sit::build_setup_data_call(token, apn, pdp.into()),
+        out,
+        out_len,
+    )
 }
 
 #[no_mangle]

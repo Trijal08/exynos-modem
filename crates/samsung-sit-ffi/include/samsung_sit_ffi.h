@@ -93,6 +93,17 @@ typedef enum {
 } SamsungSitRadioState;
 
 /*
+ Address families to ask the network for in a data context. The values are
+ the CP's own (`IP`, `IPV6`, `IPV4V6`), so they also match the `addr_type` a
+ data-call response reports back.
+ */
+typedef enum {
+    SAMSUNG_SIT_PDP_TYPE_IPV4 = 1,
+    SAMSUNG_SIT_PDP_TYPE_IPV6 = 2,
+    SAMSUNG_SIT_PDP_TYPE_IPV4V6 = 3,
+} SamsungSitPdpType;
+
+/*
  How an elementary file is organised, from a `GET_RESPONSE`.
  */
 typedef enum {
@@ -449,16 +460,19 @@ SamsungSitStatus samsung_sit_build_set_preferred_modem(uint16_t token,
 
 SamsungSitStatus samsung_sit_build_set_data_profile(uint16_t token,
                                                     const char *apn,
+                                                    SamsungSitPdpType pdp,
                                                     uint8_t **out,
                                                     size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_set_initial_attach_apn(uint16_t token,
                                                           const char *apn,
+                                                          SamsungSitPdpType pdp,
                                                           uint8_t **out,
                                                           size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_setup_data_call(uint16_t token,
                                                    const char *apn,
+                                                   SamsungSitPdpType pdp,
                                                    uint8_t **out,
                                                    size_t *out_len);
 

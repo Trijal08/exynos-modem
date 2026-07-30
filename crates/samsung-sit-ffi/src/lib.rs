@@ -92,6 +92,27 @@ pub enum SamsungSitRadioState {
     On = 2,
 }
 
+/// Address families to ask the network for in a data context. The values are
+/// the CP's own (`IP`, `IPV6`, `IPV4V6`), so they also match the `addr_type` a
+/// data-call response reports back.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SamsungSitPdpType {
+    Ipv4 = 1,
+    Ipv6 = 2,
+    Ipv4v6 = 3,
+}
+
+impl From<SamsungSitPdpType> for samsung_sit::PdpType {
+    fn from(p: SamsungSitPdpType) -> Self {
+        match p {
+            SamsungSitPdpType::Ipv4 => Self::Ipv4,
+            SamsungSitPdpType::Ipv6 => Self::Ipv6,
+            SamsungSitPdpType::Ipv4v6 => Self::Ipv4v6,
+        }
+    }
+}
+
 impl From<&SitError> for SamsungSitStatus {
     fn from(e: &SitError) -> Self {
         match e {

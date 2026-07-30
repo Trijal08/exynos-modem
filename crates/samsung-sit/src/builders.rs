@@ -10,6 +10,22 @@ pub struct LogicalSlotMapping {
     pub port_id: u8,
 }
 
+/// PDP type of a context: which address families the AP asks the network for.
+///
+/// The numbering is the RIL's own `GetPdpType()`, which maps the APN's protocol
+/// string: `IP` (or empty) to 1, `IPV6` to 2, `IPV4V6` to 3 and `NON-IP` to 5.
+/// Only the three IP ones are modelled; the same value reaches the CP in
+/// `SETUP_DATA_CALL`, `SET_INITIAL_ATTACH_APN` and `SET_DATA_PROFILE`, and the
+/// data-call response comes back with its `addr_type` set to what was granted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum PdpType {
+    Ipv4 = 1,
+    Ipv6 = 2,
+    #[default]
+    Ipv4v6 = 3,
+}
+
 fn le32(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
@@ -44,36 +60,47 @@ pub fn build_set_preferred_modem(token: u16, modem_index: u8) -> Vec<u8> {
     frame_header(msg_id::SET_PREFERRED_DATA_MODEM, token, &body)
 }
 
-pub fn build_set_data_profile(token: u16, apn: &str) -> Result<Vec<u8>, SitError> {
+/// `pdp` fills both the profile's protocol (`@0x75`) and its roaming protocol
+/// (`@0x76`); the corpus always sets the two together.
+pub fn build_set_data_profile(token: u16, apn: &str, pdp: PdpType) -> Result<Vec<u8>, SitError> {
     let mut body = vec![0u8; 238];
     body[4..8].fill(0xff); // profile id: automatic
     copy_apn(&mut body[8..109], apn)?;
-    body[109] = 1;
-    body[110] = 1;
+    body[109] = pdp as u8;
+    body[110] = pdp as u8;
     body[225] = 1;
     body[226] = 7;
     body[227] = 1;
     Ok(frame_header(msg_id::SET_DATA_PROFILE, token, &body))
 }
 
-pub fn build_set_initial_attach_apn(token: u16, apn: &str) -> Result<Vec<u8>, SitError> {
+/// `pdp` fills both the attach protocol (`@0xda`) and its roaming counterpart
+/// (`@0xf8`).
+pub fn build_set_initial_attach_apn(
+    token: u16,
+    apn: &str,
+    pdp: PdpType,
+) -> Result<Vec<u8>, SitError> {
     let mut body = vec![0u8; 243];
     body[4] = 1;
     body[5] = 0x0e;
     copy_apn(&mut body[8..210], apn)?;
-    body[210] = 1;
-    body[240] = 1;
+    body[210] = pdp as u8;
+    body[240] = pdp as u8;
     Ok(frame_header(msg_id::SET_INITIAL_ATTACH_APN, token, &body))
 }
 
 /// Build a `SETUP_DATA_CALL` (0x0600) request. The 975-byte body is a sparse
 /// template with fixed markers and the APN at offset 8, filled imperatively.
-pub fn build_setup_data_call(token: u16, apn: &str) -> Result<Vec<u8>, SitError> {
+/// `pdp` is the requested PDP type at `@0xda`; the CP answers with the family it
+/// actually granted, which can be narrower (an IPv4v6 request on an IPv4-only
+/// APN comes back `addr_type = 1`).
+pub fn build_setup_data_call(token: u16, apn: &str, pdp: PdpType) -> Result<Vec<u8>, SitError> {
     let mut body = vec![0u8; 975];
     body[4] = 1;
     body[5] = 0x0e;
     copy_apn(&mut body[8..210], apn)?;
-    body[210] = 1;
+    body[210] = pdp as u8;
     body[233] = 7;
     body[234] = 1;
     body[237] = 2;
@@ -206,20 +233,20 @@ mod tests {
 
     #[test]
     fn data_requests() {
-        let profile = build_set_data_profile(1, "internet").unwrap();
+        let profile = build_set_data_profile(1, "internet", PdpType::Ipv4).unwrap();
         assert_eq!(profile.len(), 246);
         assert_eq!(&profile[16..24], b"internet");
         assert_eq!(profile[12], 0xff);
         assert_eq!(profile[0x75], 1);
         assert_eq!(profile[0xe9], 1);
 
-        let attach = build_set_initial_attach_apn(2, "internet").unwrap();
+        let attach = build_set_initial_attach_apn(2, "internet", PdpType::Ipv4).unwrap();
         assert_eq!(attach.len(), 251);
         assert_eq!(&attach[16..24], b"internet");
         assert_eq!(attach[0xda], 1);
         assert_eq!(attach[0xf8], 1);
 
-        let setup = build_setup_data_call(3, "internet").unwrap();
+        let setup = build_setup_data_call(3, "internet", PdpType::Ipv4).unwrap();
         assert_eq!(setup.len(), 983);
         assert_eq!(setup[0xf1], 7);
         assert_eq!(setup[0xfc], 0xff);
@@ -301,8 +328,24 @@ mod tests {
 
         assert_eq!(build_set_preferred_modem(1, 0)[12], 0);
         assert!(matches!(
-            build_set_data_profile(1, ""),
+            build_set_data_profile(1, "", PdpType::Ipv4v6),
             Err(SitError::ApnRequired)
         ));
+    }
+
+    /// The PDP type reaches all three data requests, at the offset each uses.
+    /// Values are the RIL's own: 1 = IP, 2 = IPV6, 3 = IPV4V6.
+    #[test]
+    fn pdp_type_selects_the_address_families() {
+        for (pdp, want) in [(PdpType::Ipv4, 1), (PdpType::Ipv6, 2), (PdpType::Ipv4v6, 3)] {
+            let profile = build_set_data_profile(1, "internet", pdp).unwrap();
+            assert_eq!((profile[0x75], profile[0x76]), (want, want));
+
+            let attach = build_set_initial_attach_apn(2, "internet", pdp).unwrap();
+            assert_eq!((attach[0xda], attach[0xf8]), (want, want));
+
+            let setup = build_setup_data_call(3, "internet", pdp).unwrap();
+            assert_eq!(setup[0xda], want);
+        }
     }
 }

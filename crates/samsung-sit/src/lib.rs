@@ -34,7 +34,7 @@ pub use builders::{
     build_set_data_profile, build_set_fast_dormancy_info, build_set_indication_filter,
     build_set_initial_attach_apn, build_set_logical_slot_mapping, build_set_modem_config,
     build_set_preferred_modem, build_set_radio_power, build_set_screen_state,
-    build_setup_data_call, LogicalSlotMapping,
+    build_setup_data_call, LogicalSlotMapping, PdpType,
 };
 pub use call::{
     build_answer, build_dial, build_get_call_list, build_hangup, parse_call_list, Call, CallState,
