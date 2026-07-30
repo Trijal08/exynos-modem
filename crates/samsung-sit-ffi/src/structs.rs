@@ -141,6 +141,8 @@ pub struct SamsungSitSmsDeliver {
     pub format: u8,
     /// Non-zero when it came over IMS, which selects the ack to answer with.
     pub over_ims: u8,
+    /// Non-zero when this is a delivery report rather than a message.
+    pub status_report: u8,
     pub pdu_len: u16,
     pub pdu: [u8; MAX_SMS_PDU],
 }
@@ -150,6 +152,7 @@ impl From<SmsDeliver> for SamsungSitSmsDeliver {
         let mut o: Self = unsafe { core::mem::zeroed() };
         o.format = d.format;
         o.over_ims = d.over_ims as u8;
+        o.status_report = d.status_report as u8;
         let n = d.pdu.len().min(MAX_SMS_PDU);
         o.pdu[..n].copy_from_slice(&d.pdu[..n]);
         o.pdu_len = n as u16;

@@ -162,6 +162,10 @@ typedef struct {
      Non-zero when it came over IMS, which selects the ack to answer with.
      */
     uint8_t over_ims;
+    /*
+     Non-zero when this is a delivery report rather than a message.
+     */
+    uint8_t status_report;
     uint16_t pdu_len;
     uint8_t pdu[SAMSUNG_SIT_MAX_SMS_PDU];
 } SamsungSitSmsDeliver;

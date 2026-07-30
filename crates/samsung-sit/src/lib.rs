@@ -99,6 +99,7 @@ pub mod msg_id {
     pub const SMS_ACK: u16 = 0x0102;
     pub const GET_SMSC_ADDRESS: u16 = 0x0108;
     pub const NEW_SMS: u16 = 0x010c;
+    pub const NEW_SMS_STATUS_REPORT: u16 = 0x010d;
     pub const GET_SIM_STATUS: u16 = 0x0200;
     pub const SIM_IO: u16 = 0x0208;
     pub const GET_FACILITY_LOCK: u16 = 0x0209;

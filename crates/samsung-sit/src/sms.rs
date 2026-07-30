@@ -40,6 +40,10 @@ pub struct SmsDeliver {
     /// Whether it came over IMS rather than the CS group. Only decides which
     /// ack to send back.
     pub over_ims: bool,
+    /// Whether this is a delivery report rather than a message. The PDU says so
+    /// too (it is an SMS-STATUS-REPORT); this just saves the caller decoding it
+    /// to find out which indication arrived.
+    pub status_report: bool,
 }
 
 /// Write the SMSC into a send request's fixed slot. `smsc` is the TS 23.040
@@ -125,18 +129,25 @@ pub fn parse_send_sms_result(frame: &[u8]) -> Result<u32, SitError> {
     le32(frame, 12)
 }
 
-/// Parse a delivered message, from either transport.
+/// Parse a delivered message or a delivery report, from either transport.
 ///
 /// An indication carries no status word, so its payload starts right after the
 /// header: `u8 format @8`, `u8 pdu_len @9`, then the TPDU. Only the fixed frame
 /// size differs between the two ids (254 vs 255 bytes). Every part
 /// of a concatenated message arrives as its own indication and needs its own
 /// ack -- the reassembly header is inside the TPDU, where the caller handles it.
+///
+/// A delivery report (`0x010d`) arrives in the same shape and the same size, so
+/// it is decoded here too. The corpus has no status report at all -- the
+/// Android messaging app never asked for one -- so acknowledging it was
+/// inferred from RIL; hardware since confirmed the CP accepts that ack and that
+/// the report carries the message reference the send returned.
 pub fn parse_new_sms(frame: &[u8]) -> Result<SmsDeliver, SitError> {
     let hdr = expect_message(
         frame,
         &[
             (msg_id::NEW_SMS, msg_type::INDICATION),
+            (msg_id::NEW_SMS_STATUS_REPORT, msg_type::INDICATION),
             (msg_id::IMS_NEW_SMS, msg_type::INDICATION),
         ],
     )?;
@@ -150,6 +161,7 @@ pub fn parse_new_sms(frame: &[u8]) -> Result<SmsDeliver, SitError> {
         format,
         pdu,
         over_ims: hdr.id == msg_id::IMS_NEW_SMS,
+        status_report: hdr.id == msg_id::NEW_SMS_STATUS_REPORT,
     })
 }
 
@@ -302,6 +314,13 @@ mod tests {
         let ims = parse_new_sms(&deliver(msg_id::IMS_NEW_SMS, 255, &pdu)).unwrap();
         assert_eq!(ims.pdu, pdu);
         assert!(ims.over_ims);
+        assert!(!ims.status_report);
+
+        // A delivery report arrives in the same shape on the CS transport.
+        let report = parse_new_sms(&deliver(msg_id::NEW_SMS_STATUS_REPORT, 254, &pdu)).unwrap();
+        assert!(report.status_report);
+        assert!(!report.over_ims);
+        assert_eq!(report.pdu, pdu);
 
         // A length past the end of the frame is refused, and so is an empty PDU.
         let mut cut = deliver(msg_id::NEW_SMS, 20, &pdu);
