@@ -52,8 +52,9 @@ pub use radio::{parse_radio_state, RadioState};
 pub use registration::{parse_operator, parse_registration, Operator, Registration};
 pub use signal::{parse_signal, GsmSignal, LteSignal, Nr5gSignal, Signal, WcdmaSignal};
 pub use sim::{
-    app_state, build_get_facility_lock, parse_carrier_sim_info, parse_facility_lock,
-    parse_sim_status, pin_state, CarrierSimInfo, SimApp, SimStatus,
+    app_state, build_get_facility_lock, build_sim_io, parse_carrier_sim_info, parse_facility_lock,
+    parse_sim_io, parse_sim_status, pin_state, sim_io_cmd, CarrierSimInfo, SimApp, SimIoRequest,
+    SimIoResponse, SimStatus, SIM_IO_MAX_AID, SIM_IO_MAX_DATA, SIM_IO_MAX_PATH,
 };
 pub use slot_status::{parse_sim_slot_status, SimPort, SimSlot, SimSlotStatus};
 
@@ -87,6 +88,7 @@ pub mod msg_id {
     pub const HANGUP: u16 = 0x0008;
     pub const CALL_STATE_CHANGED: u16 = 0x0009;
     pub const GET_SIM_STATUS: u16 = 0x0200;
+    pub const SIM_IO: u16 = 0x0208;
     pub const GET_FACILITY_LOCK: u16 = 0x0209;
     pub const GET_SIM_SLOT_STATUS: u16 = 0x024d;
     pub const SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;

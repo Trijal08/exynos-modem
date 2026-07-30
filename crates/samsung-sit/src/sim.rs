@@ -186,6 +186,123 @@ pub fn parse_facility_lock(frame: &[u8]) -> Result<bool, SitError> {
     Ok(*frame.get(13).ok_or(SitError::Truncated)? != 0)
 }
 
+// ---- SIM_IO (0x0208) ----
+
+/// Fixed request body size (the frame is 572 bytes).
+const SIM_IO_BODY_LEN: usize = 564;
+/// Path slot: six file ids, each `u16le`.
+pub const SIM_IO_MAX_PATH: usize = 6;
+/// Data slot in either direction.
+pub const SIM_IO_MAX_DATA: usize = 512;
+/// Longest AID the request's trailing slot takes.
+pub const SIM_IO_MAX_AID: usize = 16;
+/// Offset of the AID length byte inside the request body.
+const SIM_IO_AID_AT: usize = 547;
+
+/// APDU instruction bytes the CP accepts, TS 102 221 / TS 27.007 `+CRSM`.
+pub mod sim_io_cmd {
+    pub const READ_BINARY: u8 = 0xb0;
+    pub const READ_RECORD: u8 = 0xb2;
+    pub const GET_RESPONSE: u8 = 0xc0;
+    pub const UPDATE_BINARY: u8 = 0xd6;
+    pub const UPDATE_RECORD: u8 = 0xdc;
+    pub const STATUS: u8 = 0xf2;
+}
+
+/// One elementary-file access, the fields of `+CRSM` / RIL's `RIL_SIM_IO`.
+#[derive(Debug, Clone, Default)]
+pub struct SimIoRequest<'a> {
+    /// One of [`sim_io_cmd`].
+    pub command: u8,
+    pub file_id: u16,
+    /// Path from the MF down to the file's parent, as file ids -- `[0x3f00,
+    /// 0x7fff]` for a file under the USIM ADF. May be empty: the CP resolves
+    /// the file without it (checked on hardware), but rild always sends it.
+    pub path: &'a [u16],
+    pub p1: u8,
+    pub p2: u8,
+    pub p3: u8,
+    /// Only for the update commands, `p3` bytes long.
+    pub data: &'a [u8],
+    /// Application to address. Also optional on this CP (a read with an empty
+    /// AID returns the same bytes), but rild always fills it in.
+    pub aid: &'a [u8],
+}
+
+/// The CP's answer: the status word plus however much of the file came back.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct SimIoResponse {
+    pub sw1: u8,
+    pub sw2: u8,
+    pub data: Vec<u8>,
+}
+
+impl SimIoResponse {
+    /// Whether the status word says the card handled the command. Mirrors the
+    /// set `+CRSM` callers accept: 0x9000 plus the 0x91/0x92/0x9f "ok, with
+    /// extra info" family.
+    pub fn is_success(&self) -> bool {
+        (self.sw1 == 0x90 && self.sw2 == 0x00)
+            || self.sw1 == 0x91
+            || self.sw1 == 0x92
+            || self.sw1 == 0x9f
+    }
+}
+
+/// Build a `SIM_IO` (0x0208) request: a fixed 564-byte body holding the command,
+/// the file id, the path, P1/P2/P3, a data slot and a trailing length-prefixed
+/// AID.
+///
+/// Everything past the AID-carrying tail is padding, and the byte after the
+/// command is 2 in every captured frame (the USIM app type, most likely) -- the
+/// CP rejects nothing else that was tried, but there is no reason to differ.
+pub fn build_sim_io(token: u16, req: &SimIoRequest<'_>) -> Result<Vec<u8>, SitError> {
+    if req.path.len() > SIM_IO_MAX_PATH {
+        return Err(SitError::ArgTooLong("SIM_IO path"));
+    }
+    if req.data.len() > SIM_IO_MAX_DATA {
+        return Err(SitError::ArgTooLong("SIM_IO data"));
+    }
+    if req.aid.len() > SIM_IO_MAX_AID {
+        return Err(SitError::ArgTooLong("SIM_IO AID"));
+    }
+
+    let mut body = vec![0u8; SIM_IO_BODY_LEN];
+    body[4] = req.command;
+    body[5] = 2;
+    body[6..8].copy_from_slice(&req.file_id.to_le_bytes());
+    body[8] = (req.path.len() * 2) as u8;
+    for (i, fid) in req.path.iter().enumerate() {
+        body[9 + 2 * i..11 + 2 * i].copy_from_slice(&fid.to_le_bytes());
+    }
+    body[21] = req.p1;
+    body[22] = req.p2;
+    body[23] = req.p3;
+    body[24..24 + req.data.len()].copy_from_slice(req.data);
+    body[SIM_IO_AID_AT] = req.aid.len() as u8;
+    body[SIM_IO_AID_AT + 1..SIM_IO_AID_AT + 1 + req.aid.len()].copy_from_slice(req.aid);
+    Ok(crate::frame_header(msg_id::SIM_IO, token, &body))
+}
+
+/// Parse a `SIM_IO` (0x0208) response: `u8 sw1 @12`, `u8 sw2 @13`,
+/// `u16le length @14`, then that many data bytes.
+///
+/// **The transport status at `@8` is zero even when the card refused the
+/// command** -- a read of a file the card does not have answers status 0 with
+/// SW `6A82`. The status word is the only verdict, so it is returned rather
+/// than turned into an error here: callers accept more than plain `9000`.
+pub fn parse_sim_io(frame: &[u8]) -> Result<SimIoResponse, SitError> {
+    expect_ok_response(frame, msg_id::SIM_IO)?;
+    let sw1 = *frame.get(12).ok_or(SitError::Truncated)?;
+    let sw2 = *frame.get(13).ok_or(SitError::Truncated)?;
+    let len = crate::le16(frame, 14)? as usize;
+    if len > SIM_IO_MAX_DATA {
+        return Err(SitError::FieldTooLong("SIM_IO data"));
+    }
+    let data = frame.get(16..16 + len).ok_or(SitError::Truncated)?.to_vec();
+    Ok(SimIoResponse { sw1, sw2, data })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CarrierSimInfo {
     pub iccid: String,
@@ -365,6 +482,122 @@ mod tests {
         assert!(s.apps.is_empty());
         assert!(s.iccid.is_empty());
         assert!(!s.present);
+    }
+
+    /// The captured GET_RESPONSE of EF_ICCID, byte for byte: rild's request and
+    /// the CP's reply. Both were replayed against the live CP.
+    #[test]
+    fn sim_io_iccid_round_trip() {
+        let req = build_sim_io(
+            0x0ed7,
+            &SimIoRequest {
+                command: sim_io_cmd::GET_RESPONSE,
+                file_id: 0x2fe2,
+                path: &[0x3f00],
+                p3: 15,
+                aid: &AID,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(req.len(), 572);
+        assert_eq!(&req[..8], &[0x00, 0x00, 0x08, 0x02, 0x3c, 0x02, 0xd7, 0x0e]);
+        // command, the constant 2, the file id, then a 2-byte path holding 3F00.
+        assert_eq!(
+            &req[12..20],
+            &[0xc0, 0x02, 0xe2, 0x2f, 0x02, 0x00, 0x3f, 0x00]
+        );
+        assert_eq!(&req[29..32], &[0, 0, 15]); // P1/P2/P3
+        assert_eq!(req[555], 16);
+        assert_eq!(&req[556..572], &AID);
+
+        // A file under the USIM ADF carries both path components.
+        let req = build_sim_io(
+            1,
+            &SimIoRequest {
+                command: sim_io_cmd::READ_RECORD,
+                file_id: 0x6f40,
+                path: &[0x3f00, 0x7fff],
+                p1: 1,
+                p2: 4,
+                p3: 30,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(&req[16..21], &[0x04, 0x00, 0x3f, 0xff, 0x7f]);
+        assert_eq!(req[555], 0); // the AID is optional
+
+        // The captured reply: SW 9000 and a 27-byte FCP template.
+        let fcp: [u8; 27] = [
+            0x62, 0x19, 0x82, 0x02, 0x41, 0x21, 0x83, 0x02, 0x2f, 0xe2, 0xa5, 0x03, 0x80, 0x01,
+            0x71, 0x8a, 0x01, 0x05, 0x8b, 0x03, 0x2f, 0x06, 0x04, 0x80, 0x02, 0x00, 0x0a,
+        ];
+        let mut resp = vec![0u8; 528];
+        resp[..2].copy_from_slice(&[msg_type::RESPONSE, 0]);
+        resp[2..4].copy_from_slice(&msg_id::SIM_IO.to_le_bytes());
+        resp[4..6].copy_from_slice(&528u16.to_le_bytes());
+        resp[12..14].copy_from_slice(&[0x90, 0x00]);
+        resp[14..16].copy_from_slice(&(fcp.len() as u16).to_le_bytes());
+        resp[16..16 + fcp.len()].copy_from_slice(&fcp);
+
+        let r = parse_sim_io(&resp).unwrap();
+        assert!(r.is_success());
+        assert_eq!(r.data, fcp);
+
+        // A file the card does not have: transport status 0, SW 6A82. Only the
+        // status word says it failed.
+        resp[12..14].copy_from_slice(&[0x6a, 0x82]);
+        resp[14..16].copy_from_slice(&0u16.to_le_bytes());
+        let r = parse_sim_io(&resp).unwrap();
+        assert!(!r.is_success());
+        assert!(r.data.is_empty());
+
+        // A declared length past the end of the frame is refused.
+        resp[14..16].copy_from_slice(&600u16.to_le_bytes());
+        assert!(matches!(
+            parse_sim_io(&resp),
+            Err(SitError::FieldTooLong("SIM_IO data"))
+        ));
+    }
+
+    #[test]
+    fn sim_io_rejects_over_long_arguments() {
+        let too_deep = [0x3f00u16; SIM_IO_MAX_PATH + 1];
+        assert!(matches!(
+            build_sim_io(
+                1,
+                &SimIoRequest {
+                    path: &too_deep,
+                    ..Default::default()
+                }
+            ),
+            Err(SitError::ArgTooLong("SIM_IO path"))
+        ));
+
+        let too_much = vec![0u8; SIM_IO_MAX_DATA + 1];
+        assert!(matches!(
+            build_sim_io(
+                1,
+                &SimIoRequest {
+                    data: &too_much,
+                    ..Default::default()
+                }
+            ),
+            Err(SitError::ArgTooLong("SIM_IO data"))
+        ));
+
+        let too_long = [0u8; SIM_IO_MAX_AID + 1];
+        assert!(matches!(
+            build_sim_io(
+                1,
+                &SimIoRequest {
+                    aid: &too_long,
+                    ..Default::default()
+                }
+            ),
+            Err(SitError::ArgTooLong("SIM_IO AID"))
+        ));
     }
 
     /// Captured facility-lock query and its two observed replies.
