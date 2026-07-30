@@ -7,8 +7,8 @@ use core::ffi::c_char;
 use samsung_sit as sit;
 
 use crate::{
-    cstr, emit_bytes, emit_result, in_slice, SamsungSitLogicalSlotMapping, SamsungSitRadioState,
-    SamsungSitStatus,
+    cstr, emit_bytes, emit_result, in_slice, SamsungSitLogicalSlotMapping,
+    SamsungSitNetworkGenerations, SamsungSitRadioState, SamsungSitStatus,
 };
 
 /// Wrap an arbitrary body in the 8-byte SIT request header.
@@ -402,4 +402,34 @@ pub unsafe extern "C" fn samsung_sit_build_stop_network_scan(
     out_len: *mut usize,
 ) -> SamsungSitStatus {
     emit_bytes(sit::build_stop_network_scan(token), out, out_len)
+}
+
+/// Build a `GET_ALLOWED_NETWORK_TYPE_BITMAP` (0x0750) request.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_get_allowed_network_type_bitmap(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(
+        sit::build_get_allowed_network_type_bitmap(token),
+        out,
+        out_len,
+    )
+}
+
+/// Build a `SET_ALLOWED_NETWORK_TYPE_BITMAP` (0x074f) request from the radio
+/// generations to allow. Rejects an empty set.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_allowed_network_type_bitmap(
+    token: u16,
+    generations: SamsungSitNetworkGenerations,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_result(
+        sit::build_set_allowed_network_type_bitmap(token, generations.into()),
+        out,
+        out_len,
+    )
 }

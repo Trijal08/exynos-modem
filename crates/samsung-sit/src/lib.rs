@@ -42,10 +42,11 @@ pub use cell_info::{
 };
 pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair};
 pub use network::{
+    build_get_allowed_network_type_bitmap, build_set_allowed_network_type_bitmap,
     build_set_network_selection_auto, build_set_network_selection_manual, build_start_network_scan,
-    build_stop_network_scan, parse_net_scan_result, parse_network_selection_manual_result,
-    parse_network_selection_mode, parse_ps_service, NetworkSelectionMode, ScannedNetwork,
-    SCAN_RAT_LTE,
+    build_stop_network_scan, parse_allowed_network_type_bitmap, parse_net_scan_result,
+    parse_network_selection_manual_result, parse_network_selection_mode, parse_ps_service,
+    NetworkGenerations, NetworkSelectionMode, ScannedNetwork, SCAN_RAT_LTE,
 };
 pub use radio::{parse_radio_state, RadioState};
 pub use registration::{parse_operator, parse_registration, Operator, Registration};
@@ -104,6 +105,8 @@ pub mod msg_id {
     pub const GET_PS_SERVICE: u16 = 0x0711;
     pub const NETWORK_SCAN: u16 = 0x0734;
     pub const NET_SCAN_RESULT: u16 = 0x0736;
+    pub const SET_ALLOWED_NETWORK_TYPE_BITMAP: u16 = 0x074f;
+    pub const GET_ALLOWED_NETWORK_TYPE_BITMAP: u16 = 0x0750;
     pub const SET_PREFERRED_DATA_MODEM: u16 = 0x0740;
     pub const SET_RADIO_POWER: u16 = 0x0800;
     pub const GET_RADIO_POWER: u16 = 0x0801;

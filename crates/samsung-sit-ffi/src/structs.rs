@@ -5,8 +5,8 @@
 use core::ffi::c_char;
 
 use samsung_sit::{
-    Call, CarrierSimInfo, CellInfoLte, DataCall, IpPair, Operator, RadioState, Registration,
-    ScannedNetwork, Signal, SimSlotStatus, SimStatus,
+    Call, CarrierSimInfo, CellInfoLte, DataCall, IpPair, NetworkGenerations, Operator, RadioState,
+    Registration, ScannedNetwork, Signal, SimSlotStatus, SimStatus,
 };
 
 use crate::{SamsungSitRadioState, MAX_PORTS, MAX_SLOTS};
@@ -391,5 +391,37 @@ impl From<ScannedNetwork> for SamsungSitScannedNetwork {
         o.serving = u8::from(n.serving);
         o.rat = n.rat;
         o
+    }
+}
+
+/// Radio generations the CP may use. Each field is a C boolean (0 or 1).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SamsungSitNetworkGenerations {
+    pub gsm: u8,
+    pub umts: u8,
+    pub lte: u8,
+    pub nr: u8,
+}
+
+impl From<NetworkGenerations> for SamsungSitNetworkGenerations {
+    fn from(g: NetworkGenerations) -> Self {
+        Self {
+            gsm: u8::from(g.gsm),
+            umts: u8::from(g.umts),
+            lte: u8::from(g.lte),
+            nr: u8::from(g.nr),
+        }
+    }
+}
+
+impl From<SamsungSitNetworkGenerations> for NetworkGenerations {
+    fn from(g: SamsungSitNetworkGenerations) -> Self {
+        Self {
+            gsm: g.gsm != 0,
+            umts: g.umts != 0,
+            lte: g.lte != 0,
+            nr: g.nr != 0,
+        }
     }
 }

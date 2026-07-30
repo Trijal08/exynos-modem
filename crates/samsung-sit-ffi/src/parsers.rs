@@ -6,9 +6,9 @@ use samsung_sit::{self as sit, SitError};
 
 use crate::{
     in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
-    SamsungSitDataCall, SamsungSitOperator, SamsungSitRadioState, SamsungSitRegistration,
-    SamsungSitScannedNetwork, SamsungSitSignal, SamsungSitSimSlotStatus, SamsungSitSimStatus,
-    SamsungSitStatus,
+    SamsungSitDataCall, SamsungSitNetworkGenerations, SamsungSitOperator, SamsungSitRadioState,
+    SamsungSitRegistration, SamsungSitScannedNetwork, SamsungSitSignal, SamsungSitSimSlotStatus,
+    SamsungSitSimStatus, SamsungSitStatus,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -335,6 +335,17 @@ pub unsafe extern "C" fn samsung_sit_scanned_network_list_free(
     drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
         ptr, count,
     )));
+}
+
+/// Parse a `GET_ALLOWED_NETWORK_TYPE_BITMAP` (0x0750) response into the radio
+/// generations the CP currently allows.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_allowed_network_type_bitmap(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitNetworkGenerations,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_allowed_network_type_bitmap)
 }
 
 #[cfg(test)]

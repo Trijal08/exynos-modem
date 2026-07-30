@@ -77,6 +77,16 @@ typedef struct {
     uint8_t port_id;
 } SamsungSitLogicalSlotMapping;
 
+/*
+ Radio generations the CP may use. Each field is a C boolean (0 or 1).
+ */
+typedef struct {
+    uint8_t gsm;
+    uint8_t umts;
+    uint8_t lte;
+    uint8_t nr;
+} SamsungSitNetworkGenerations;
+
 typedef struct {
     uint8_t card_state;
     uint8_t universal_pin_state;
@@ -426,6 +436,22 @@ SamsungSitStatus samsung_sit_build_stop_network_scan(uint16_t token,
                                                      uint8_t **out,
                                                      size_t *out_len);
 
+/*
+ Build a `GET_ALLOWED_NETWORK_TYPE_BITMAP` (0x0750) request.
+ */
+SamsungSitStatus samsung_sit_build_get_allowed_network_type_bitmap(uint16_t token,
+                                                                   uint8_t **out,
+                                                                   size_t *out_len);
+
+/*
+ Build a `SET_ALLOWED_NETWORK_TYPE_BITMAP` (0x074f) request from the radio
+ generations to allow. Rejects an empty set.
+ */
+SamsungSitStatus samsung_sit_build_set_allowed_network_type_bitmap(uint16_t token,
+                                                                   SamsungSitNetworkGenerations generations,
+                                                                   uint8_t **out,
+                                                                   size_t *out_len);
+
 SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
                                                size_t len,
                                                SamsungSitRadioState *out_state);
@@ -537,6 +563,14 @@ SamsungSitStatus samsung_sit_parse_net_scan_result(const uint8_t *data,
  Free an array returned by [`samsung_sit_parse_net_scan_result`].
  */
 void samsung_sit_scanned_network_list_free(SamsungSitScannedNetwork *ptr, size_t count);
+
+/*
+ Parse a `GET_ALLOWED_NETWORK_TYPE_BITMAP` (0x0750) response into the radio
+ generations the CP currently allows.
+ */
+SamsungSitStatus samsung_sit_parse_allowed_network_type_bitmap(const uint8_t *data,
+                                                               size_t len,
+                                                               SamsungSitNetworkGenerations *out);
 
 #ifdef __cplusplus
 }  // extern "C"

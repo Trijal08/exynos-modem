@@ -1,8 +1,9 @@
 //! Network service: selection mode and PLMN selection
 //! (`QUERY_NETWORK_SELECTION_MODE` 0x0703, `SET_NETWORK_SELECTION_AUTO` 0x0704,
 //! `SET_NETWORK_SELECTION_MANUAL` 0x0705), packet-service state
-//! (`GET_PS_SERVICE` 0x0711), and PLMN search (`NETWORK_SCAN` 0x0734 with its
-//! `NET_SCAN_RESULT` 0x0736 indications).
+//! (`GET_PS_SERVICE` 0x0711), PLMN search (`NETWORK_SCAN` 0x0734 with its
+//! `NET_SCAN_RESULT` 0x0736 indications), and the allowed radio generations
+//! (`SET`/`GET_ALLOWED_NETWORK_TYPE_BITMAP` 0x074f/0x0750).
 //!
 //! The query responses are single values following the standard envelope
 //! (8-byte header + 4-byte transport status, payload at `@12`). Layouts are
@@ -86,6 +87,109 @@ pub fn build_set_network_selection_manual(
 pub fn parse_network_selection_manual_result(frame: &[u8]) -> Result<u16, SitError> {
     expect_ok_response(frame, msg_id::SET_NETWORK_SELECTION_MANUAL)?;
     crate::le16(frame, 10)
+}
+
+/// Which radio generations the CP may use, as
+/// `SET_ALLOWED_NETWORK_TYPE_BITMAP` (0x074f) selects them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkGenerations {
+    pub gsm: bool,
+    pub umts: bool,
+    pub lte: bool,
+    pub nr: bool,
+}
+
+/*
+ * The bitmap groups its bits per generation. Three values are attested, each
+ * tied to a marker in the capture:
+ *
+ *   0x00000206  "forced 2g, connected to 2g"      -> bits 1, 2, 9
+ *   0x0000037e  "forced 3g" (Android 3G = 2G+3G)  -> adds bits 3, 4, 5, 6, 8
+ *   0x000403fe  rild's default, sent every boot   -> adds bits 7 and 18
+ *
+ * Subtracting them leaves one group per generation, and their union is exactly
+ * the default -- so the grouping is pinned even though the identity of the
+ * individual bits is not (five 3G bits is the right count for
+ * UMTS/HSDPA/HSUPA/HSPA/HSPAP, three 2G bits for GSM/GPRS/EDGE). Which of the
+ * two leftover bits is LTE and which is NR does not follow from the capture,
+ * where no LTE-only or NR-only mask was ever set; that split was settled on
+ * hardware instead.
+ */
+const NETWORK_TYPE_GSM: u32 = 0x0000_0206;
+const NETWORK_TYPE_UMTS: u32 = 0x0000_0178;
+const NETWORK_TYPE_LTE: u32 = 0x0000_0080;
+const NETWORK_TYPE_NR: u32 = 0x0004_0000;
+
+impl NetworkGenerations {
+    /// Every generation the modem has bits for -- rild's boot default.
+    pub const ALL: Self = Self {
+        gsm: true,
+        umts: true,
+        lte: true,
+        nr: true,
+    };
+
+    pub fn to_bitmap(self) -> u32 {
+        let mut mask = 0;
+        if self.gsm {
+            mask |= NETWORK_TYPE_GSM;
+        }
+        if self.umts {
+            mask |= NETWORK_TYPE_UMTS;
+        }
+        if self.lte {
+            mask |= NETWORK_TYPE_LTE;
+        }
+        if self.nr {
+            mask |= NETWORK_TYPE_NR;
+        }
+        mask
+    }
+
+    /// A generation counts as allowed when any of its bits is set, so a mask the
+    /// CP reports with only part of a family still round-trips to that family.
+    pub fn from_bitmap(mask: u32) -> Self {
+        Self {
+            gsm: mask & NETWORK_TYPE_GSM != 0,
+            umts: mask & NETWORK_TYPE_UMTS != 0,
+            lte: mask & NETWORK_TYPE_LTE != 0,
+            nr: mask & NETWORK_TYPE_NR != 0,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        !self.gsm && !self.umts && !self.lte && !self.nr
+    }
+}
+
+/// Build a `GET_ALLOWED_NETWORK_TYPE_BITMAP` (0x0750) request: a bare query.
+pub fn build_get_allowed_network_type_bitmap(token: u16) -> Vec<u8> {
+    crate::build_query(msg_id::GET_ALLOWED_NETWORK_TYPE_BITMAP, token)
+}
+
+/// Parse a `GET_ALLOWED_NETWORK_TYPE_BITMAP` (0x0750) response: the 16-byte
+/// envelope plus `u32le bitmap @12`, the same field the setter carries.
+pub fn parse_allowed_network_type_bitmap(frame: &[u8]) -> Result<NetworkGenerations, SitError> {
+    expect_ok_response(frame, msg_id::GET_ALLOWED_NETWORK_TYPE_BITMAP)?;
+    Ok(NetworkGenerations::from_bitmap(le32(frame, 12)?))
+}
+
+/// Build a `SET_ALLOWED_NETWORK_TYPE_BITMAP` (0x074f) request: `u32le bitmap
+/// @12`, a 16-byte frame. The ack is a bare response.
+pub fn build_set_allowed_network_type_bitmap(
+    token: u16,
+    generations: NetworkGenerations,
+) -> Result<Vec<u8>, SitError> {
+    if generations.is_empty() {
+        return Err(SitError::Malformed("empty network type bitmap"));
+    }
+    let mut body = [0u8; 8];
+    body[4..8].copy_from_slice(&generations.to_bitmap().to_le_bytes());
+    Ok(frame_header(
+        msg_id::SET_ALLOWED_NETWORK_TYPE_BITMAP,
+        token,
+        &body,
+    ))
 }
 
 /// `NETWORK_SCAN` (0x0734) sub-command: start a PLMN search.
@@ -213,6 +317,86 @@ mod tests {
             parse_network_selection_mode(&f),
             Err(SitError::Unsupported { .. })
         ));
+    }
+
+    /// The three captured bitmaps, each identified by its test marker.
+    #[test]
+    fn allowed_network_type_bitmap_matches_capture() {
+        let two_g = NetworkGenerations {
+            gsm: true,
+            ..Default::default()
+        };
+        let two_and_three_g = NetworkGenerations {
+            gsm: true,
+            umts: true,
+            ..Default::default()
+        };
+        assert_eq!(two_g.to_bitmap(), 0x0000_0206);
+        assert_eq!(two_and_three_g.to_bitmap(), 0x0000_037e);
+        assert_eq!(NetworkGenerations::ALL.to_bitmap(), 0x0004_03fe);
+
+        // "forced 2g" request, token 0x02e9.
+        assert_eq!(
+            build_set_allowed_network_type_bitmap(0x02e9, two_g).unwrap(),
+            vec![
+                0x00, 0x00, 0x4f, 0x07, 0x10, 0x00, 0xe9, 0x02, 0x00, 0x00, 0x00, 0x00, 0x06, 0x02,
+                0x00, 0x00,
+            ]
+        );
+        // "forced 3g" request, token 0x0370.
+        assert_eq!(
+            build_set_allowed_network_type_bitmap(0x0370, two_and_three_g).unwrap(),
+            vec![
+                0x00, 0x00, 0x4f, 0x07, 0x10, 0x00, 0x70, 0x03, 0x00, 0x00, 0x00, 0x00, 0x7e, 0x03,
+                0x00, 0x00,
+            ]
+        );
+        // rild's boot default, token 0x01de.
+        assert_eq!(
+            build_set_allowed_network_type_bitmap(0x01de, NetworkGenerations::ALL).unwrap(),
+            vec![
+                0x00, 0x00, 0x4f, 0x07, 0x10, 0x00, 0xde, 0x01, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x03,
+                0x04, 0x00,
+            ]
+        );
+        assert!(build_set_allowed_network_type_bitmap(0, NetworkGenerations::default()).is_err());
+    }
+
+    /// Captured read-back, token 0x03ec: the default mask.
+    #[test]
+    fn allowed_network_type_bitmap_round_trips() {
+        let f = [
+            0x01, 0x00, 0x50, 0x07, 0x10, 0x00, 0xec, 0x03, 0x00, 0x00, 0x00, 0x00, 0xfe, 0x03,
+            0x04, 0x00,
+        ];
+        assert_eq!(
+            parse_allowed_network_type_bitmap(&f).unwrap(),
+            NetworkGenerations::ALL
+        );
+        assert_eq!(
+            build_get_allowed_network_type_bitmap(0x03ec),
+            vec![0x00, 0x00, 0x50, 0x07, 0x0c, 0x00, 0xec, 0x03, 0x00, 0x00, 0x00, 0x00]
+        );
+
+        // Each family round-trips, and a partial family still reads as that one.
+        for g in [
+            NetworkGenerations::ALL,
+            NetworkGenerations {
+                gsm: true,
+                umts: false,
+                lte: true,
+                nr: false,
+            },
+            NetworkGenerations {
+                gsm: false,
+                umts: false,
+                lte: false,
+                nr: true,
+            },
+        ] {
+            assert_eq!(NetworkGenerations::from_bitmap(g.to_bitmap()), g);
+        }
+        assert!(NetworkGenerations::from_bitmap(0x0000_0002).gsm);
     }
 
     /// Rebuild the captured `tier-1-5-manual-operator` start-scan request
