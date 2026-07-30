@@ -45,7 +45,7 @@ pub struct Operator {
     pub long_name: String,
 }
 
-fn read_plmn(src: &[u8]) -> String {
+pub(crate) fn read_plmn(src: &[u8]) -> String {
     src.iter()
         .take(6)
         .take_while(|b| b.is_ascii_digit())

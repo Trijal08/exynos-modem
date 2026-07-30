@@ -351,3 +351,55 @@ pub unsafe extern "C" fn samsung_sit_build_get_call_list(
 ) -> SamsungSitStatus {
     emit_bytes(sit::build_get_call_list(token), out, out_len)
 }
+
+/// Build a `SET_NETWORK_SELECTION_AUTO` (0x0704) request: header only.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_network_selection_auto(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_set_network_selection_auto(token), out, out_len)
+}
+
+/// Build a `SET_NETWORK_SELECTION_MANUAL` (0x0705) request for one PLMN on one
+/// radio technology (the registration `rat` numbering, e.g. 14 = LTE).
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_network_selection_manual(
+    token: u16,
+    plmn: *const c_char,
+    rat: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let plmn = match cstr(plmn) {
+        Ok(s) => s,
+        Err(s) => return s,
+    };
+    emit_result(
+        sit::build_set_network_selection_manual(token, plmn, rat),
+        out,
+        out_len,
+    )
+}
+
+/// Build a `NETWORK_SCAN` (0x0734) request that starts a PLMN search. Results
+/// arrive as `NET_SCAN_RESULT` (0x0736) indications.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_start_network_scan(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_start_network_scan(token), out, out_len)
+}
+
+/// Build a `NETWORK_SCAN` (0x0734) request that stops a running search.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_stop_network_scan(
+    token: u16,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_stop_network_scan(token), out, out_len)
+}

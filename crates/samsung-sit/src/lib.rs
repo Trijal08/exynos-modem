@@ -41,7 +41,12 @@ pub use cell_info::{
     CellInfoWcdma,
 };
 pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair};
-pub use network::{parse_network_selection_mode, parse_ps_service, NetworkSelectionMode};
+pub use network::{
+    build_set_network_selection_auto, build_set_network_selection_manual, build_start_network_scan,
+    build_stop_network_scan, parse_net_scan_result, parse_network_selection_manual_result,
+    parse_network_selection_mode, parse_ps_service, NetworkSelectionMode, ScannedNetwork,
+    SCAN_RAT_LTE,
+};
 pub use radio::{parse_radio_state, RadioState};
 pub use registration::{parse_operator, parse_registration, Operator, Registration};
 pub use signal::{parse_signal, GsmSignal, LteSignal, Nr5gSignal, Signal, WcdmaSignal};
@@ -92,9 +97,13 @@ pub mod msg_id {
     pub const GET_DATA_REGISTRATION: u16 = 0x0701;
     pub const GET_OPERATOR: u16 = 0x0702;
     pub const QUERY_NETWORK_SELECTION_MODE: u16 = 0x0703;
+    pub const SET_NETWORK_SELECTION_AUTO: u16 = 0x0704;
+    pub const SET_NETWORK_SELECTION_MANUAL: u16 = 0x0705;
     pub const GET_CELL_INFO_LIST: u16 = 0x070c;
     pub const SERVING_NETWORK: u16 = 0x070e;
     pub const GET_PS_SERVICE: u16 = 0x0711;
+    pub const NETWORK_SCAN: u16 = 0x0734;
+    pub const NET_SCAN_RESULT: u16 = 0x0736;
     pub const SET_PREFERRED_DATA_MODEM: u16 = 0x0740;
     pub const SET_RADIO_POWER: u16 = 0x0800;
     pub const GET_RADIO_POWER: u16 = 0x0801;

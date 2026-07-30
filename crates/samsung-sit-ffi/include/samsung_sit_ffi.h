@@ -214,6 +214,21 @@ typedef struct {
     char number[84];
 } SamsungSitCall;
 
+typedef struct {
+    /*
+     NUL-terminated PLMN digits (MCC+MNC).
+     */
+    char plmn[7];
+    /*
+     1 on the PLMN the CP is currently registered on.
+     */
+    uint8_t serving;
+    /*
+     Raw scan RAT id; 2 is LTE (`SAMSUNG_SIT_SCAN_RAT_LTE`).
+     */
+    uint8_t rat;
+} SamsungSitScannedNetwork;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -379,6 +394,38 @@ SamsungSitStatus samsung_sit_build_hangup(uint16_t token,
  */
 SamsungSitStatus samsung_sit_build_get_call_list(uint16_t token, uint8_t **out, size_t *out_len);
 
+/*
+ Build a `SET_NETWORK_SELECTION_AUTO` (0x0704) request: header only.
+ */
+SamsungSitStatus samsung_sit_build_set_network_selection_auto(uint16_t token,
+                                                              uint8_t **out,
+                                                              size_t *out_len);
+
+/*
+ Build a `SET_NETWORK_SELECTION_MANUAL` (0x0705) request for one PLMN on one
+ radio technology (the registration `rat` numbering, e.g. 14 = LTE).
+ */
+SamsungSitStatus samsung_sit_build_set_network_selection_manual(uint16_t token,
+                                                                const char *plmn,
+                                                                uint8_t rat,
+                                                                uint8_t **out,
+                                                                size_t *out_len);
+
+/*
+ Build a `NETWORK_SCAN` (0x0734) request that starts a PLMN search. Results
+ arrive as `NET_SCAN_RESULT` (0x0736) indications.
+ */
+SamsungSitStatus samsung_sit_build_start_network_scan(uint16_t token,
+                                                      uint8_t **out,
+                                                      size_t *out_len);
+
+/*
+ Build a `NETWORK_SCAN` (0x0734) request that stops a running search.
+ */
+SamsungSitStatus samsung_sit_build_stop_network_scan(uint16_t token,
+                                                     uint8_t **out,
+                                                     size_t *out_len);
+
 SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
                                                size_t len,
                                                SamsungSitRadioState *out_state);
@@ -463,6 +510,33 @@ SamsungSitStatus samsung_sit_parse_call_list(const uint8_t *data,
  Free an array returned by `samsung_sit_parse_call_list`.
  */
 void samsung_sit_call_list_free(SamsungSitCall *ptr, size_t count);
+
+/*
+ Read the outcome of a `SET_NETWORK_SELECTION_MANUAL` (0x0705) ack into
+ `*out_result`: 0 on success, and on the captured failures 2 for a PLMN that
+ was not available and 7 for one that answered with a registration reject.
+ The transport status is zero in all three cases, so this is the only signal.
+ */
+SamsungSitStatus samsung_sit_parse_network_selection_manual_result(const uint8_t *data,
+                                                                   size_t len,
+                                                                   uint16_t *out_result);
+
+/*
+ Parse a `NET_SCAN_RESULT` (0x0736) indication into a heap array of
+ `*out_count` networks (`*out_networks`), freed with
+ [`samsung_sit_scanned_network_list_free`]. The CP repeats every network found
+ so far in each batch, so callers should replace rather than accumulate. An
+ empty batch yields a null pointer and a zero count.
+ */
+SamsungSitStatus samsung_sit_parse_net_scan_result(const uint8_t *data,
+                                                   size_t len,
+                                                   SamsungSitScannedNetwork **out_networks,
+                                                   size_t *out_count);
+
+/*
+ Free an array returned by [`samsung_sit_parse_net_scan_result`].
+ */
+void samsung_sit_scanned_network_list_free(SamsungSitScannedNetwork *ptr, size_t count);
 
 #ifdef __cplusplus
 }  // extern "C"

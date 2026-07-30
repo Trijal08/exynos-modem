@@ -6,7 +6,7 @@ use core::ffi::c_char;
 
 use samsung_sit::{
     Call, CarrierSimInfo, CellInfoLte, DataCall, IpPair, Operator, RadioState, Registration,
-    Signal, SimSlotStatus, SimStatus,
+    ScannedNetwork, Signal, SimSlotStatus, SimStatus,
 };
 
 use crate::{SamsungSitRadioState, MAX_PORTS, MAX_SLOTS};
@@ -370,6 +370,26 @@ impl From<Call> for SamsungSitCall {
         o.index = c.index;
         o.incoming = u8::from(c.incoming);
         copy_cstr(&mut o.number, &c.number);
+        o
+    }
+}
+
+#[repr(C)]
+pub struct SamsungSitScannedNetwork {
+    /// NUL-terminated PLMN digits (MCC+MNC).
+    pub plmn: [c_char; 7],
+    /// 1 on the PLMN the CP is currently registered on.
+    pub serving: u8,
+    /// Raw scan RAT id; 2 is LTE (`SAMSUNG_SIT_SCAN_RAT_LTE`).
+    pub rat: u8,
+}
+
+impl From<ScannedNetwork> for SamsungSitScannedNetwork {
+    fn from(n: ScannedNetwork) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        copy_cstr(&mut o.plmn, &n.plmn);
+        o.serving = u8::from(n.serving);
+        o.rat = n.rat;
         o
     }
 }

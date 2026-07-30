@@ -7,7 +7,8 @@ use samsung_sit::{self as sit, SitError};
 use crate::{
     in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
     SamsungSitDataCall, SamsungSitOperator, SamsungSitRadioState, SamsungSitRegistration,
-    SamsungSitSignal, SamsungSitSimSlotStatus, SamsungSitSimStatus, SamsungSitStatus,
+    SamsungSitScannedNetwork, SamsungSitSignal, SamsungSitSimSlotStatus, SamsungSitSimStatus,
+    SamsungSitStatus,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -249,6 +250,85 @@ pub unsafe extern "C" fn samsung_sit_parse_call_list(
 /// Free an array returned by `samsung_sit_parse_call_list`.
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_call_list_free(ptr: *mut SamsungSitCall, count: usize) {
+    if ptr.is_null() || count == 0 {
+        return;
+    }
+    drop(Box::from_raw(core::ptr::slice_from_raw_parts_mut(
+        ptr, count,
+    )));
+}
+
+/// Read the outcome of a `SET_NETWORK_SELECTION_MANUAL` (0x0705) ack into
+/// `*out_result`: 0 on success, and on the captured failures 2 for a PLMN that
+/// was not available and 7 for one that answered with a registration reject.
+/// The transport status is zero in all three cases, so this is the only signal.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_network_selection_manual_result(
+    data: *const u8,
+    len: usize,
+    out_result: *mut u16,
+) -> SamsungSitStatus {
+    if out_result.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let buf = match in_slice(data, len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    match sit::parse_network_selection_manual_result(buf) {
+        Ok(r) => {
+            out_result.write(r);
+            SamsungSitStatus::Ok
+        }
+        Err(e) => status_from_err(&e),
+    }
+}
+
+/// Parse a `NET_SCAN_RESULT` (0x0736) indication into a heap array of
+/// `*out_count` networks (`*out_networks`), freed with
+/// [`samsung_sit_scanned_network_list_free`]. The CP repeats every network found
+/// so far in each batch, so callers should replace rather than accumulate. An
+/// empty batch yields a null pointer and a zero count.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_net_scan_result(
+    data: *const u8,
+    len: usize,
+    out_networks: *mut *mut SamsungSitScannedNetwork,
+    out_count: *mut usize,
+) -> SamsungSitStatus {
+    if out_networks.is_null() || out_count.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let buf = match in_slice(data, len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    match sit::parse_net_scan_result(buf) {
+        Ok(networks) => {
+            let converted: Vec<SamsungSitScannedNetwork> =
+                networks.into_iter().map(Into::into).collect();
+            let n = converted.len();
+            if n == 0 {
+                out_networks.write(core::ptr::null_mut());
+                out_count.write(0);
+                return SamsungSitStatus::Ok;
+            }
+            let ptr =
+                Box::into_raw(converted.into_boxed_slice()).cast::<SamsungSitScannedNetwork>();
+            out_networks.write(ptr);
+            out_count.write(n);
+            SamsungSitStatus::Ok
+        }
+        Err(e) => status_from_err(&e),
+    }
+}
+
+/// Free an array returned by [`samsung_sit_parse_net_scan_result`].
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_scanned_network_list_free(
+    ptr: *mut SamsungSitScannedNetwork,
+    count: usize,
+) {
     if ptr.is_null() || count == 0 {
         return;
     }
