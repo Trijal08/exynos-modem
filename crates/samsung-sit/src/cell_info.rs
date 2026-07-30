@@ -145,6 +145,13 @@ pub fn parse_cell_info_list(frame: &[u8]) -> Result<Vec<CellInfoLte>, SitError> 
     Ok(parse_cell_info(frame)?.lte)
 }
 
+/// NR-only view, the companion to [`parse_cell_info_list`]. Under EN-DC the CP
+/// reports the NR leg as extra type-5 records alongside the LTE ones, so a
+/// caller wanting to know whether NR is in reach has to read both views.
+pub fn parse_cell_info_nr_list(frame: &[u8]) -> Result<Vec<CellInfoNr>, SitError> {
+    Ok(parse_cell_info(frame)?.nr)
+}
+
 fn parse_lte(record: &[u8]) -> Result<CellInfoLte, SitError> {
     let lte = record.get(3..).ok_or(SitError::Truncated)?;
     if lte.len() < 6 {

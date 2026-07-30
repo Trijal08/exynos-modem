@@ -37,8 +37,8 @@ pub use call::{
     build_answer, build_dial, build_get_call_list, build_hangup, parse_call_list, Call, CallState,
 };
 pub use cell_info::{
-    parse_cell_info, parse_cell_info_list, CellInfoGsm, CellInfoList, CellInfoLte, CellInfoNr,
-    CellInfoWcdma,
+    parse_cell_info, parse_cell_info_list, parse_cell_info_nr_list, CellInfoGsm, CellInfoList,
+    CellInfoLte, CellInfoNr, CellInfoWcdma,
 };
 pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair};
 pub use network::{

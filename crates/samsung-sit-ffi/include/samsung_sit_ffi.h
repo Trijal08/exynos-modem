@@ -239,6 +239,29 @@ typedef struct {
     uint8_t rat;
 } SamsungSitScannedNetwork;
 
+/*
+ One NR cell record. Under EN-DC these arrive alongside the LTE records, so an
+ empty array means the CP is not reporting any NR cell in reach.
+ */
+typedef struct {
+    uint8_t registered;
+    uint8_t connection_status;
+    char operator_id[7];
+    /*
+     NR Cell Identity, 36-bit.
+     */
+    uint64_t nci;
+    uint32_t physical_ci;
+    uint32_t tac;
+    uint32_t nrarfcn;
+    int32_t ss_rsrp;
+    int32_t ss_rsrq;
+    int32_t ss_sinr;
+    int32_t csi_rsrp;
+    int32_t csi_rsrq;
+    int32_t csi_sinr;
+} SamsungSitCellInfoNr;
+
 #ifdef __cplusplus
 extern "C" {
 #endif // __cplusplus
@@ -571,6 +594,23 @@ void samsung_sit_scanned_network_list_free(SamsungSitScannedNetwork *ptr, size_t
 SamsungSitStatus samsung_sit_parse_allowed_network_type_bitmap(const uint8_t *data,
                                                                size_t len,
                                                                SamsungSitNetworkGenerations *out);
+
+/*
+ Parse the NR (type-5) records of a cell-info response into a heap array of
+ `*out_count` cells (`*out_cells`), freed with
+ [`samsung_sit_nr_cell_info_list_free`]. The companion to
+ [`samsung_sit_parse_cell_info_list`]: under EN-DC both views are populated,
+ and an empty NR array means the CP reports no NR cell in reach.
+ */
+SamsungSitStatus samsung_sit_parse_nr_cell_info_list(const uint8_t *data,
+                                                     size_t len,
+                                                     SamsungSitCellInfoNr **out_cells,
+                                                     size_t *out_count);
+
+/*
+ Free an array returned by [`samsung_sit_parse_nr_cell_info_list`].
+ */
+void samsung_sit_nr_cell_info_list_free(SamsungSitCellInfoNr *ptr, size_t count);
 
 #ifdef __cplusplus
 }  // extern "C"

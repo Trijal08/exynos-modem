@@ -5,8 +5,8 @@
 use core::ffi::c_char;
 
 use samsung_sit::{
-    Call, CarrierSimInfo, CellInfoLte, DataCall, IpPair, NetworkGenerations, Operator, RadioState,
-    Registration, ScannedNetwork, Signal, SimSlotStatus, SimStatus,
+    Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, IpPair, NetworkGenerations, Operator,
+    RadioState, Registration, ScannedNetwork, Signal, SimSlotStatus, SimStatus,
 };
 
 use crate::{SamsungSitRadioState, MAX_PORTS, MAX_SLOTS};
@@ -423,5 +423,45 @@ impl From<SamsungSitNetworkGenerations> for NetworkGenerations {
             lte: g.lte != 0,
             nr: g.nr != 0,
         }
+    }
+}
+
+/// One NR cell record. Under EN-DC these arrive alongside the LTE records, so an
+/// empty array means the CP is not reporting any NR cell in reach.
+#[repr(C)]
+pub struct SamsungSitCellInfoNr {
+    pub registered: u8,
+    pub connection_status: u8,
+    pub operator_id: [c_char; 7],
+    /// NR Cell Identity, 36-bit.
+    pub nci: u64,
+    pub physical_ci: u32,
+    pub tac: u32,
+    pub nrarfcn: u32,
+    pub ss_rsrp: i32,
+    pub ss_rsrq: i32,
+    pub ss_sinr: i32,
+    pub csi_rsrp: i32,
+    pub csi_rsrq: i32,
+    pub csi_sinr: i32,
+}
+
+impl From<CellInfoNr> for SamsungSitCellInfoNr {
+    fn from(c: CellInfoNr) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.registered = u8::from(c.registered);
+        o.connection_status = c.connection_status;
+        copy_cstr(&mut o.operator_id, &c.operator_id);
+        o.nci = c.nci;
+        o.physical_ci = c.physical_ci;
+        o.tac = c.tac;
+        o.nrarfcn = c.nrarfcn;
+        o.ss_rsrp = c.ss_rsrp;
+        o.ss_rsrq = c.ss_rsrq;
+        o.ss_sinr = c.ss_sinr;
+        o.csi_rsrp = c.csi_rsrp;
+        o.csi_rsrq = c.csi_rsrq;
+        o.csi_sinr = c.csi_sinr;
+        o
     }
 }
