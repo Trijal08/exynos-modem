@@ -34,7 +34,8 @@ pub use builders::{
     build_set_data_profile, build_set_fast_dormancy_info, build_set_indication_filter,
     build_set_initial_attach_apn, build_set_logical_slot_mapping, build_set_modem_config,
     build_set_preferred_modem, build_set_radio_power, build_set_screen_state,
-    build_setup_data_call, DeactReason, LogicalSlotMapping, PdpType,
+    build_setup_data_call, apn_type, ApnAuth, AuthType, DeactReason, LogicalSlotMapping,
+    PdpType,
 };
 pub use call::{
     build_answer, build_dial, build_get_call_list, build_hangup, parse_call_list, Call, CallState,
@@ -82,6 +83,9 @@ pub const STATUS_SIZE: usize = 4;
 pub const STATUS_OFFSET: usize = 10;
 /// Longest APN the CP accepts in a data profile / setup request.
 pub const MAX_APN_LEN: usize = 100;
+/// Longest username or password: the RIL copies at most 49 bytes into a
+/// 50-byte slot, so the field is 49 characters plus a NUL.
+pub const MAX_CREDENTIAL_LEN: usize = 49;
 /// The slot-status table always carries this many physical-slot records.
 pub const MAX_SLOTS: usize = 4;
 /// Maximum ports per physical slot (modern MEP layout).

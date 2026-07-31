@@ -132,6 +132,22 @@ typedef enum {
 } SamsungSitEfStructure;
 
 /*
+ Credentials for an APN, for the three requests that name one.
+
+ Pass NULL wherever this is accepted to send none, which is the ordinary
+ case. `user` and `password` may each be NULL independently and are treated
+ as empty. `auth_type` is the CP's own numbering -- 0 none, 1 PAP, 2 CHAP,
+ 3 either -- and anything outside that range is rejected rather than
+ silently clamped, so a caller passing Android's "unknown" (-1) hears about
+ it instead of quietly authenticating with nothing.
+ */
+typedef struct {
+    uint8_t auth_type;
+    const char *user;
+    const char *password;
+} SamsungSitApnAuth;
+
+/*
  Input mapping entry for `samsung_sit_build_set_logical_slot_mapping`.
  */
 typedef struct {
@@ -497,18 +513,23 @@ SamsungSitStatus samsung_sit_build_set_preferred_modem(uint16_t token,
 SamsungSitStatus samsung_sit_build_set_data_profile(uint16_t token,
                                                     const char *apn,
                                                     SamsungSitPdpType pdp,
+                                                    uint32_t apn_types,
+                                                    const SamsungSitApnAuth *auth,
                                                     uint8_t **out,
                                                     size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_set_initial_attach_apn(uint16_t token,
                                                           const char *apn,
                                                           SamsungSitPdpType pdp,
+                                                          const SamsungSitApnAuth *auth,
                                                           uint8_t **out,
                                                           size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_setup_data_call(uint16_t token,
                                                    const char *apn,
                                                    SamsungSitPdpType pdp,
+                                                   uint32_t apn_types,
+                                                   const SamsungSitApnAuth *auth,
                                                    uint8_t **out,
                                                    size_t *out_len);
 

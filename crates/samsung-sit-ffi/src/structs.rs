@@ -553,6 +553,21 @@ pub struct SamsungSitLogicalSlotMapping {
     pub port_id: u8,
 }
 
+/// Credentials for an APN, for the three requests that name one.
+///
+/// Pass NULL wherever this is accepted to send none, which is the ordinary
+/// case. `user` and `password` may each be NULL independently and are treated
+/// as empty. `auth_type` is the CP's own numbering -- 0 none, 1 PAP, 2 CHAP,
+/// 3 either -- and anything outside that range is rejected rather than
+/// silently clamped, so a caller passing Android's "unknown" (-1) hears about
+/// it instead of quietly authenticating with nothing.
+#[repr(C)]
+pub struct SamsungSitApnAuth {
+    pub auth_type: u8,
+    pub user: *const core::ffi::c_char,
+    pub password: *const core::ffi::c_char,
+}
+
 /// One entry of a `GET_CALL_LIST` response.
 ///
 /// `state` is the raw `RIL_CallState` rather than a shim-local enum: the wire

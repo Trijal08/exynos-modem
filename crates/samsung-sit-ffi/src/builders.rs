@@ -7,9 +7,39 @@ use core::ffi::c_char;
 use samsung_sit as sit;
 
 use crate::{
-    cstr, emit_bytes, emit_result, in_slice, SamsungSitDeactReason, SamsungSitLogicalSlotMapping,
-    SamsungSitNetworkGenerations, SamsungSitPdpType, SamsungSitRadioState, SamsungSitStatus,
+    cstr, emit_bytes, emit_result, in_slice, SamsungSitApnAuth, SamsungSitDeactReason,
+    SamsungSitLogicalSlotMapping, SamsungSitNetworkGenerations, SamsungSitPdpType,
+    SamsungSitRadioState, SamsungSitStatus,
 };
+
+/// Borrow an optional C string as `&str`, treating NULL as empty. Credentials
+/// are absent far more often than present, so NULL is not an error here the way
+/// it is for an APN.
+unsafe fn cstr_or_empty<'a>(s: *const c_char) -> Result<&'a str, SamsungSitStatus> {
+    if s.is_null() {
+        return Ok("");
+    }
+    cstr(s)
+}
+
+/// Convert the C credential struct, with NULL meaning "no authentication".
+unsafe fn apn_auth<'a>(auth: *const SamsungSitApnAuth) -> Result<sit::ApnAuth<'a>, SamsungSitStatus> {
+    if auth.is_null() {
+        return Ok(sit::ApnAuth::default());
+    }
+    let auth = &*auth;
+    Ok(sit::ApnAuth {
+        auth: match auth.auth_type {
+            0 => sit::AuthType::None,
+            1 => sit::AuthType::Pap,
+            2 => sit::AuthType::Chap,
+            3 => sit::AuthType::PapOrChap,
+            _ => return Err(SamsungSitStatus::ArgOutOfRange),
+        },
+        user: cstr_or_empty(auth.user)?,
+        password: cstr_or_empty(auth.password)?,
+    })
+}
 
 /// Wrap an arbitrary body in the 8-byte SIT request header.
 #[no_mangle]
@@ -91,6 +121,8 @@ pub unsafe extern "C" fn samsung_sit_build_set_data_profile(
     token: u16,
     apn: *const c_char,
     pdp: SamsungSitPdpType,
+    apn_types: u32,
+    auth: *const SamsungSitApnAuth,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
@@ -98,8 +130,12 @@ pub unsafe extern "C" fn samsung_sit_build_set_data_profile(
         Ok(a) => a,
         Err(s) => return s,
     };
+    let auth = match apn_auth(auth) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
     emit_result(
-        sit::build_set_data_profile(token, apn, pdp.into()),
+        sit::build_set_data_profile(token, apn, pdp.into(), apn_types, &auth),
         out,
         out_len,
     )
@@ -110,6 +146,7 @@ pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn(
     token: u16,
     apn: *const c_char,
     pdp: SamsungSitPdpType,
+    auth: *const SamsungSitApnAuth,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
@@ -117,8 +154,12 @@ pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn(
         Ok(a) => a,
         Err(s) => return s,
     };
+    let auth = match apn_auth(auth) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
     emit_result(
-        sit::build_set_initial_attach_apn(token, apn, pdp.into()),
+        sit::build_set_initial_attach_apn(token, apn, pdp.into(), &auth),
         out,
         out_len,
     )
@@ -129,6 +170,8 @@ pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
     token: u16,
     apn: *const c_char,
     pdp: SamsungSitPdpType,
+    apn_types: u32,
+    auth: *const SamsungSitApnAuth,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
@@ -136,8 +179,12 @@ pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
         Ok(a) => a,
         Err(s) => return s,
     };
+    let auth = match apn_auth(auth) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
     emit_result(
-        sit::build_setup_data_call(token, apn, pdp.into()),
+        sit::build_setup_data_call(token, apn, pdp.into(), apn_types, &auth),
         out,
         out_len,
     )

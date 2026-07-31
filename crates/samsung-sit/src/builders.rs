@@ -1,7 +1,12 @@
 //! Request builders -- one per SIT request id. Bodies are reverse-engineered
 //! from the downstream RIL and pinned against captured frames.
 
-use crate::{frame_header, msg_id, RadioState, SitError, MAX_APN_LEN, MAX_SLOTS, SHA1_LEN};
+use binrw::{io::Cursor, BinWrite};
+
+use crate::{
+    frame_header, msg_id, RadioState, SitError, MAX_APN_LEN, MAX_CREDENTIAL_LEN, MAX_SLOTS,
+    SHA1_LEN,
+};
 
 /// A logical-stack -> physical-slot/port mapping entry for `0x0250`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,21 +31,135 @@ pub enum PdpType {
     Ipv4v6 = 3,
 }
 
+/// Radio technology in a data request (`@0x0d`), the same numbering the
+/// registration responses use.
+const RAT_LTE: u8 = 0x0e;
+/// The context id we ask for. `TRACE NEEDED`: this is also the attach
+/// context's, so a second concurrent PDN -- IMS, when VoLTE lands -- will need
+/// a distinct one.
+const ATTACH_CID: u8 = 1;
+/// Android's `ApnTypes` bitmask, describing what a context is for. The bit
+/// values are pinned: every one of the 13 distinct masks in the corpus
+/// decomposes into these with nothing left over, and each matches the purpose
+/// of the APN carrying it.
+///
+/// | bit | | bit | |
+/// |---|---|---|---|
+/// | 0x001 | DEFAULT | 0x040 | IMS |
+/// | 0x002 | MMS | 0x100 | IA (initial attach) |
+/// | 0x004 | SUPL | 0x200 | EMERGENCY |
+/// | 0x008 | DUN | 0x800 | XCAP |
+/// | 0x010 | HIPRI | | |
+///
+/// The RIL corroborates three of them directly: `GetProtocolApnType` tests
+/// `CanHandleType` against `0x40` for IMS, `0x200` for emergency and `1` for
+/// default when it derives the separate SIT apn-type byte at `@0x0f`.
+pub mod apn_type {
+    pub const DEFAULT: u32 = 0x001;
+    pub const MMS: u32 = 0x002;
+    pub const SUPL: u32 = 0x004;
+    pub const DUN: u32 = 0x008;
+    pub const HIPRI: u32 = 0x010;
+    pub const FOTA: u32 = 0x020;
+    pub const IMS: u32 = 0x040;
+    pub const IA: u32 = 0x100;
+    pub const EMERGENCY: u32 = 0x200;
+    pub const XCAP: u32 = 0x800;
+}
+
+/// `@0xf5` selects the request layout: 1 is the 638-byte v2, anything else the
+/// 983-byte v3 that carries the traffic descriptor.
+const SETUP_DATA_CALL_V3: u8 = 2;
+/// The CP's own apn-type byte at `@0x0f`, which the RIL derives separately from
+/// the bitmask: 0 for an ordinary context, 1 for IMS, 2 for emergency.
+const SIT_APN_TYPE_NORMAL: u8 = 0;
+/// `@0xdb` asks the network for P-CSCF addresses: 0 none, 1 v4, 2 v6, 3 both.
+/// The vendor sends 0 unless the APN is IMS or emergency capable, which is why
+/// an ordinary internet context asks for none.
+const PCSCF_REQUEST_NONE: u8 = 0;
+/// `td_mask` bit for "a DNN follows".
+const TD_MASK_DNN: u32 = 2;
+
 fn le32(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-/// Copy an APN into a NUL-padded fixed field, with the CP's length rules.
-fn copy_apn(dst: &mut [u8], apn: &str) -> Result<(), SitError> {
+/// Check an APN against the CP's length rules, returning it for a struct field.
+fn check_apn(apn: &str) -> Result<&str, SitError> {
     if apn.is_empty() {
         return Err(SitError::ApnRequired);
     }
-    let bytes = apn.as_bytes();
-    if bytes.len() > MAX_APN_LEN || bytes.len() >= dst.len() {
+    if apn.len() > MAX_APN_LEN {
         return Err(SitError::ArgTooLong("APN"));
     }
-    dst[..bytes.len()].copy_from_slice(bytes);
-    Ok(())
+    Ok(apn)
+}
+
+/// Check a credential. Empty is the ordinary case, unlike an APN.
+fn check_credential<'a>(value: &'a str, what: &'static str) -> Result<&'a str, SitError> {
+    if value.len() > MAX_CREDENTIAL_LEN {
+        return Err(SitError::ArgTooLong(what));
+    }
+    Ok(value)
+}
+
+/// Render a checked string into its NUL-padded fixed field.
+///
+/// The width belongs to the field rather than the value, so it is a const
+/// parameter. Callers check the length first; a value that does not fit is a
+/// bug in this module, not a runtime condition.
+fn fixed<const N: usize>(s: &str) -> [u8; N] {
+    let mut buf = [0u8; N];
+    buf[..s.len()].copy_from_slice(s.as_bytes());
+    buf
+}
+
+/// Serialize a request body. Every field is fixed-size and the sink is a
+/// `Vec`, so there is nothing here that can fail at runtime.
+fn body_of<T: BinWrite + binrw::meta::WriteEndian>(request: &T) -> Vec<u8>
+where
+    for<'a> <T as BinWrite>::Args<'a>: Default,
+{
+    let mut cursor = Cursor::new(Vec::new());
+    request
+        .write(&mut cursor)
+        .expect("SIT request body serialization is infallible");
+    cursor.into_inner()
+}
+
+/// How the network wants an APN's credentials presented.
+///
+/// The numbering is the CP's own, read out of the RIL's
+/// `ConvertAuthTypeToProtocolAuthType`, which is a clamp rather than a table:
+/// it passes 1..=3 through and turns everything else -- including Android's
+/// "unknown" (-1) -- into 0.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum AuthType {
+    #[default]
+    None = 0,
+    Pap = 1,
+    Chap = 2,
+    /// Let the network pick between PAP and CHAP.
+    PapOrChap = 3,
+}
+
+/// The credentials an APN carries.
+///
+/// Every request that names an APN carries the same triple; only where it sits
+/// differs. `SETUP_DATA_CALL` and `SET_INITIAL_ATTACH_APN` put the username at
+/// `@0x75`, the password at `@0xa7` and the type at `@0xd9`; `SET_DATA_PROFILE`
+/// leads with the type at `@0x77` and follows it with the two strings.
+///
+/// `TRACE NEEDED`: these offsets come from the RIL decompile alone. Every
+/// captured request has empty credentials -- the SIMs traced so far need none --
+/// so nothing on the wire confirms them, in particular that the username
+/// precedes the password rather than the other way round.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ApnAuth<'a> {
+    pub auth: AuthType,
+    pub user: &'a str,
+    pub password: &'a str,
 }
 
 /// A bare query request: 4 reserved zero bytes.
@@ -60,18 +179,105 @@ pub fn build_set_preferred_modem(token: u16, modem_index: u8) -> Vec<u8> {
     frame_header(msg_id::SET_PREFERRED_DATA_MODEM, token, &body)
 }
 
+/// `SET_DATA_PROFILE` (0x0613), 238-byte body.
+///
+/// Offsets in the comments are frame offsets, which is what the RIL decompile
+/// and the notes both use; the body starts 8 bytes in, so a field's position
+/// here is its frame offset minus 8. Every field the vendor builder writes is
+/// named, including the ones we always leave zero -- what the CP is willing to
+/// be told is part of the protocol whether or not we use it.
+///
+/// This request leads its credentials with the auth type, unlike the two below.
+#[derive(BinWrite)]
+#[bw(little)]
+struct SetDataProfileRequest<'a> {
+    #[bw(pad_before = 4)]
+    profile_id: u32, // @0x0c  0xffffffff = let the CP assign
+    #[bw(map = |s: &&str| fixed::<101>(s))]
+    apn: &'a str, // @0x10
+    pdp_type: u8,         // @0x75
+    roaming_pdp_type: u8, // @0x76
+    auth: u8,             // @0x77
+    #[bw(map = |s: &&str| fixed::<50>(s))]
+    user: &'a str, // @0x78
+    #[bw(map = |s: &&str| fixed::<50>(s))]
+    password: &'a str, // @0xaa
+    /// @0xdc, unmapped: the one byte between the password and the connection
+    /// limits that nothing in the decompile writes.
+    _unmapped: u8,
+    /// @0xdd maxConns/maxConnsTime, copied verbatim from the vendor's
+    /// RIL_DataProfileInfo. The compiler merged the copy, so the boundaries
+    /// inside these eight bytes are not pinned down.
+    _max_conns: [u8; 8],
+    wait_time: u32,           // @0xe5
+    enabled: u8,              // @0xe9
+    supported_apn_types: u32, // @0xea
+    /// @0xee which radio technologies the profile applies to. The vendor sets
+    /// this per APN; leaving it zero has never been refused.
+    bearer_bitmask: u32,
+    _reserved: u32, // @0xf2  zero in every captured profile
+}
+
 /// `pdp` fills both the profile's protocol (`@0x75`) and its roaming protocol
 /// (`@0x76`); the corpus always sets the two together.
-pub fn build_set_data_profile(token: u16, apn: &str, pdp: PdpType) -> Result<Vec<u8>, SitError> {
-    let mut body = vec![0u8; 238];
-    body[4..8].fill(0xff); // profile id: automatic
-    copy_apn(&mut body[8..109], apn)?;
-    body[109] = pdp as u8;
-    body[110] = pdp as u8;
-    body[225] = 1;
-    body[226] = 7;
-    body[227] = 1;
-    Ok(frame_header(msg_id::SET_DATA_PROFILE, token, &body))
+pub fn build_set_data_profile(
+    token: u16,
+    apn: &str,
+    pdp: PdpType,
+    apn_types: u32,
+    auth: &ApnAuth,
+) -> Result<Vec<u8>, SitError> {
+    let request = SetDataProfileRequest {
+        profile_id: u32::MAX,
+        apn: check_apn(apn)?,
+        pdp_type: pdp as u8,
+        roaming_pdp_type: pdp as u8,
+        auth: auth.auth as u8,
+        user: check_credential(auth.user, "APN username")?,
+        password: check_credential(auth.password, "APN password")?,
+        _unmapped: 0,
+        _max_conns: [0u8; 8],
+        wait_time: 0,
+        enabled: 1,
+        supported_apn_types: apn_types,
+        bearer_bitmask: 0,
+        _reserved: 0,
+    };
+    Ok(frame_header(
+        msg_id::SET_DATA_PROFILE,
+        token,
+        &body_of(&request),
+    ))
+}
+
+/// `SET_INITIAL_ATTACH_APN` (0x0603), 243-byte body. Shares its whole head --
+/// through the credentials, the auth type, the PDP type and the P-CSCF request
+/// -- with `SETUP_DATA_CALL` below, and adds a roaming pair at the end. It
+/// carries no apn-type bitmask: the attach APN is whatever it is.
+#[derive(BinWrite)]
+#[bw(little)]
+struct SetInitialAttachApnRequest<'a> {
+    #[bw(pad_before = 4)]
+    cid: u8, // @0x0c  the attach context
+    rat: u8,             // @0x0d  0x0e = LTE, 0x16 when the PDP type is NON-IP
+    tethered_profile: u8, // @0x0e  the vendor's dataProfileId == 1 test
+    sit_apn_type: u8,    // @0x0f  0 normal, 1 IMS, 2 emergency
+    #[bw(map = |s: &&str| fixed::<101>(s))]
+    apn: &'a str, // @0x10
+    #[bw(map = |s: &&str| fixed::<50>(s))]
+    user: &'a str, // @0x75
+    #[bw(map = |s: &&str| fixed::<50>(s))]
+    password: &'a str, // @0xa7
+    auth: u8,          // @0xd9
+    pdp_type: u8,      // @0xda
+    pcscf_request: u8, // @0xdb
+    /// @0xdc..@0xf8, unmapped for this request. `SETUP_DATA_CALL` puts the
+    /// handover addresses in the same place, but the attach builder is a
+    /// separate function and nothing in it writes here.
+    _unmapped: [u8; 28],
+    roaming_pdp_type: u8,      // @0xf8
+    roaming_pcscf_request: u8, // @0xf9
+    _reserved: u8,             // @0xfa  last byte of the request
 }
 
 /// `pdp` fills both the attach protocol (`@0xda`) and its roaming counterpart
@@ -80,45 +286,152 @@ pub fn build_set_initial_attach_apn(
     token: u16,
     apn: &str,
     pdp: PdpType,
+    auth: &ApnAuth,
 ) -> Result<Vec<u8>, SitError> {
-    let mut body = vec![0u8; 243];
-    body[4] = 1;
-    body[5] = 0x0e;
-    copy_apn(&mut body[8..210], apn)?;
-    body[210] = pdp as u8;
-    body[240] = pdp as u8;
-    Ok(frame_header(msg_id::SET_INITIAL_ATTACH_APN, token, &body))
+    let request = SetInitialAttachApnRequest {
+        cid: ATTACH_CID,
+        rat: RAT_LTE,
+        tethered_profile: 0,
+        sit_apn_type: SIT_APN_TYPE_NORMAL,
+        apn: check_apn(apn)?,
+        user: check_credential(auth.user, "APN username")?,
+        password: check_credential(auth.password, "APN password")?,
+        auth: auth.auth as u8,
+        pdp_type: pdp as u8,
+        pcscf_request: PCSCF_REQUEST_NONE,
+        _unmapped: [0u8; 28],
+        roaming_pdp_type: pdp as u8,
+        roaming_pcscf_request: PCSCF_REQUEST_NONE,
+        _reserved: 0,
+    };
+    Ok(frame_header(
+        msg_id::SET_INITIAL_ATTACH_APN,
+        token,
+        &body_of(&request),
+    ))
 }
 
-/// Build a `SETUP_DATA_CALL` (0x0600) request. The 975-byte body is a sparse
-/// template with fixed markers and the APN at offset 8, filled imperatively.
-/// `pdp` is the requested PDP type at `@0xda`; the CP answers with the family it
+/// `SETUP_DATA_CALL` (0x0600), 975-byte body -- the v3 layout, selected by
+/// `version`. The v2 one stops at `@0x27e`, which is where the traffic
+/// descriptor's extension begins.
+///
+/// `pdp_type` is what we ask the network for; the CP answers with the family it
 /// actually granted, which can be narrower (an IPv4v6 request on an IPv4-only
 /// APN comes back `addr_type = 1`).
-///
-/// The tail from `@0x105` is the traffic-descriptor block that
-/// `ProtocolPsBuilder::FillSliceInfo` writes, and leaving it zero is not
-/// neutral. `@0x105` is `matchAllRuleAllowed` -- the builder names it in its own
-/// log line -- and a zero there tells the CP it may *not* fall back on the
-/// catch-all URSP rule. With no attach APN there is nothing else to match, so
-/// the CP refuses the call with `MATCH_ALL_RULE_NOT_ALLOWED` (2253) and returns
-/// no address at all. All 44 captured downstream requests send 1 here, a
-/// `td_mask` of 2 (a DNN follows) and the APN again as that DNN.
-pub fn build_setup_data_call(token: u16, apn: &str, pdp: PdpType) -> Result<Vec<u8>, SitError> {
-    let mut body = vec![0u8; 975];
-    body[4] = 1;
-    body[5] = 0x0e;
-    copy_apn(&mut body[8..210], apn)?;
-    body[210] = pdp as u8;
-    body[233] = 7;
-    body[234] = 1;
-    body[237] = 2;
-    body[244..248].fill(0xff);
-    body[249..253].fill(0xff);
-    body[253] = 1; // @0x105 match_all_rule_allowed
-    body[254] = 2; // @0x106 td_mask: a DNN follows
-    copy_apn(&mut body[258..359], apn)?; // @0x10a DNN, the APN again
-    Ok(frame_header(msg_id::SETUP_DATA_CALL, token, &body))
+#[derive(BinWrite)]
+#[bw(little)]
+struct SetupDataCallRequest<'a> {
+    #[bw(pad_before = 4)]
+    cid: u8, // @0x0c  host-chosen, echoed back in the response
+    rat: u8,              // @0x0d
+    tethered_profile: u8, // @0x0e
+    sit_apn_type: u8,     // @0x0f
+    #[bw(map = |s: &&str| fixed::<101>(s))]
+    apn: &'a str, // @0x10
+    #[bw(map = |s: &&str| fixed::<50>(s))]
+    user: &'a str, // @0x75
+    #[bw(map = |s: &&str| fixed::<50>(s))]
+    password: &'a str, // @0xa7
+    auth: u8,          // @0xd9
+    pdp_type: u8,      // @0xda
+    pcscf_request: u8, // @0xdb
+    /// @0xdc/@0xe0, written only on an IWLAN handover, when the reason is
+    /// HANDOVER and the address comes out of the RIL's `addresses` string.
+    handover_ipv4: [u8; 4],
+    handover_ipv6: [u8; 16],
+    _unmapped: u8,  // @0xf0  the vendor writes an explicit zero here
+    apn_types: u32, // @0xf1
+    version: u8,    // @0xf5
+    /// The slice descriptor. `sd` and `mapped_sd` are -1 for "no slice", which
+    /// is what every captured request sends -- this network has no URSP rules
+    /// for us and the CP falls back on the catch-all below.
+    pdu_session_id: u32, // @0xf6
+    slice_valid: u8, // @0xfa
+    sst: u8,         // @0xfb
+    sd: u32,         // @0xfc
+    mapped_sst: u8,  // @0x100
+    mapped_sd: u32,  // @0x101
+    /// Zero here forbids the catch-all URSP rule, and with no attach APN there
+    /// is nothing else to match, so the CP answers MATCH_ALL_RULE_NOT_ALLOWED
+    /// (2253) with no address. Every captured request sends 1.
+    match_all_rule_allowed: u8, // @0x105
+    td_mask: u32, // @0x106
+    #[bw(map = |s: &&str| fixed::<101>(s))]
+    dnn: &'a str, // @0x10a
+    os_app_id: [u8; 255],  // @0x16f
+    td_tail: [u8; 16],     // @0x26e
+    /// The v3 extension: a traffic descriptor's IP 3-tuple, then the same
+    /// again in a packed record at @0x3b5. Never non-zero in the corpus.
+    td_ipv4: [u8; 4], // @0x27e
+    td_ipv4_alt: [u8; 4],  // @0x282
+    td_ipv6: [u8; 16],     // @0x286
+    td_ipv6_prefix_len: u8, // @0x296
+    td_protocol_id: u8,    // @0x297
+    td_remote_port: u16,   // @0x298
+    td_port_range_start: u16, // @0x29a
+    td_port_range_end: u16, // @0x29c
+    _unmapped_tail: [u8; 23], // @0x29e  nothing in the decompile writes it
+    connection_capabilities: u8, // @0x2b5
+    #[bw(map = |s: &&str| fixed::<255>(s))]
+    fqdn: &'a str, // @0x2b6
+    ip3tuple: [u8; 33], // @0x3b5
+    always_on_pdu: u8,  // @0x3d6  last byte of the request
+}
+
+pub fn build_setup_data_call(
+    token: u16,
+    apn: &str,
+    pdp: PdpType,
+    apn_types: u32,
+    auth: &ApnAuth,
+) -> Result<Vec<u8>, SitError> {
+    let apn = check_apn(apn)?;
+    let request = SetupDataCallRequest {
+        cid: ATTACH_CID,
+        rat: RAT_LTE,
+        tethered_profile: 0,
+        sit_apn_type: SIT_APN_TYPE_NORMAL,
+        apn,
+        user: check_credential(auth.user, "APN username")?,
+        password: check_credential(auth.password, "APN password")?,
+        auth: auth.auth as u8,
+        pdp_type: pdp as u8,
+        pcscf_request: PCSCF_REQUEST_NONE,
+        handover_ipv4: [0u8; 4],
+        handover_ipv6: [0u8; 16],
+        _unmapped: 0,
+        apn_types,
+        version: SETUP_DATA_CALL_V3,
+        pdu_session_id: 0,
+        slice_valid: 0,
+        sst: 0,
+        sd: u32::MAX,
+        mapped_sst: 0,
+        mapped_sd: u32::MAX,
+        match_all_rule_allowed: 1,
+        td_mask: TD_MASK_DNN,
+        dnn: apn,
+        os_app_id: [0u8; 255],
+        td_tail: [0u8; 16],
+        td_ipv4: [0u8; 4],
+        td_ipv4_alt: [0u8; 4],
+        td_ipv6: [0u8; 16],
+        td_ipv6_prefix_len: 0,
+        td_protocol_id: 0,
+        td_remote_port: 0,
+        td_port_range_start: 0,
+        td_port_range_end: 0,
+        _unmapped_tail: [0u8; 23],
+        connection_capabilities: 0,
+        fqdn: "",
+        ip3tuple: [0u8; 33],
+        always_on_pdu: 0,
+    };
+    Ok(frame_header(
+        msg_id::SETUP_DATA_CALL,
+        token,
+        &body_of(&request),
+    ))
 }
 
 /// Why a data call is being torn down, in the CP's own numbering (`@0x0d`).
@@ -263,22 +576,28 @@ mod tests {
 
     #[test]
     fn data_requests() {
-        let profile = build_set_data_profile(1, "internet", PdpType::Ipv4).unwrap();
+        let profile = build_set_data_profile(1, "internet", PdpType::Ipv4, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
         assert_eq!(profile.len(), 246);
         assert_eq!(&profile[16..24], b"internet");
         assert_eq!(profile[12], 0xff);
         assert_eq!(profile[0x75], 1);
         assert_eq!(profile[0xe9], 1);
 
-        let attach = build_set_initial_attach_apn(2, "internet", PdpType::Ipv4).unwrap();
+        let attach = build_set_initial_attach_apn(2, "internet", PdpType::Ipv4, &ApnAuth::default()).unwrap();
         assert_eq!(attach.len(), 251);
         assert_eq!(&attach[16..24], b"internet");
         assert_eq!(attach[0xda], 1);
         assert_eq!(attach[0xf8], 1);
 
-        let setup = build_setup_data_call(3, "internet", PdpType::Ipv4).unwrap();
+        let setup = build_setup_data_call(3, "internet", PdpType::Ipv4, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
         assert_eq!(setup.len(), 983);
-        assert_eq!(setup[0xf1], 7);
+        // @0xf1 is a u32, not two bytes, and it is the caller's to choose:
+        // it describes the APN, so only whoever knows what the context is for
+        // can fill it in.
+        assert_eq!(
+            u32::from_le_bytes(setup[0xf1..0xf5].try_into().unwrap()),
+            apn_type::DEFAULT
+        );
         assert_eq!(setup[0xfc], 0xff);
         assert_eq!(setup[0x101], 0xff);
         // The traffic descriptor: without these the CP answers 2253.
@@ -362,8 +681,61 @@ mod tests {
 
         assert_eq!(build_set_preferred_modem(1, 0)[12], 0);
         assert!(matches!(
-            build_set_data_profile(1, "", PdpType::Ipv4v6),
+            build_set_data_profile(1, "", PdpType::Ipv4v6, apn_type::DEFAULT, &ApnAuth::default()),
             Err(SitError::ApnRequired)
+        ));
+    }
+
+    /// Credentials reach all three data requests. `SET_DATA_PROFILE` leads with
+    /// the auth type and follows it with the strings; the other two put the
+    /// strings first and the type after. Offsets are from the RIL decompile
+    /// only -- no captured frame carries credentials -- so pin them here.
+    #[test]
+    fn credentials_land_at_the_offsets_each_request_uses() {
+        let auth = ApnAuth {
+            auth: AuthType::Chap,
+            user: "alice",
+            password: "s3cret",
+        };
+
+        let profile = build_set_data_profile(1, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &auth).unwrap();
+        assert_eq!(profile[0x77], 2);
+        assert_eq!(&profile[0x78..0x7d], b"alice");
+        assert_eq!(&profile[0xaa..0xb0], b"s3cret");
+
+        for frame in [
+            build_set_initial_attach_apn(2, "internet", PdpType::Ipv4v6, &auth).unwrap(),
+            build_setup_data_call(3, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &auth).unwrap(),
+        ] {
+            assert_eq!(&frame[0x75..0x7a], b"alice");
+            assert_eq!(&frame[0xa7..0xad], b"s3cret");
+            assert_eq!(frame[0xd9], 2);
+            // The APN field stops short of the username rather than running
+            // over it, and the type byte stops short of the PDP type.
+            assert_eq!(&frame[0x10..0x18], b"internet");
+            assert_eq!(frame[0x74], 0);
+            assert_eq!(frame[0xda], 3);
+        }
+    }
+
+    /// No credentials is the ordinary case, and must leave the fields zeroed
+    /// rather than erroring the way an empty APN does.
+    #[test]
+    fn absent_credentials_are_not_an_error() {
+        let frame = build_setup_data_call(1, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
+        assert_eq!(frame[0xd9], 0);
+        assert!(frame[0x75..0xd9].iter().all(|&b| b == 0));
+
+        let too_long = "x".repeat(MAX_CREDENTIAL_LEN + 1);
+        assert!(matches!(
+            build_setup_data_call(
+                1,
+                "internet",
+                PdpType::Ipv4v6,
+                apn_type::DEFAULT,
+                &ApnAuth { auth: AuthType::Pap, user: &too_long, password: "" },
+            ),
+            Err(SitError::ArgTooLong("APN username"))
         ));
     }
 
@@ -372,14 +744,15 @@ mod tests {
     #[test]
     fn pdp_type_selects_the_address_families() {
         for (pdp, want) in [(PdpType::Ipv4, 1), (PdpType::Ipv6, 2), (PdpType::Ipv4v6, 3)] {
-            let profile = build_set_data_profile(1, "internet", pdp).unwrap();
+            let profile = build_set_data_profile(1, "internet", pdp, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
             assert_eq!((profile[0x75], profile[0x76]), (want, want));
 
-            let attach = build_set_initial_attach_apn(2, "internet", pdp).unwrap();
+            let attach = build_set_initial_attach_apn(2, "internet", pdp, &ApnAuth::default()).unwrap();
             assert_eq!((attach[0xda], attach[0xf8]), (want, want));
 
-            let setup = build_setup_data_call(3, "internet", pdp).unwrap();
+            let setup = build_setup_data_call(3, "internet", pdp, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
             assert_eq!(setup[0xda], want);
         }
     }
 }
+
