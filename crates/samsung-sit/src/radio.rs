@@ -39,23 +39,32 @@ pub fn parse_radio_state(frame: &[u8]) -> Result<RadioState, SitError> {
         le32(frame, HEADER_SIZE)?
     };
 
-    match hdr.id {
-        // GET normalizes 2..10 all to radio-on.
+    // The two messages do NOT share a value space, and each has its own vendor
+    // converter to the Android `RIL_RadioState` (0 OFF, 1 UNAVAILABLE, 10 ON):
+    //
+    //   GET: ProtocolNetRadioStateRespAdapter::ConvertRilRadioState
+    //        (stream.so @ 0x4bf60) -- 0 -> 0, 2..=10 -> 10, everything else -> 1.
+    //   IND: ProtocolRadioStateAdapter::ConvertRilRadioState (@ 0x4c0f0) --
+    //        a 3-entry table at .rodata 0x2aad0 = {0, 0, 10} for 0..=2, and 1
+    //        for anything above.
+    //
+    // So an indication's 1 means *off* while a GET's 1 means *unavailable*, and
+    // a GET reports off as 0. Reading both through one mapping is what made
+    // `mm-sit-tool radio off` sit in its poll until it gave up with "SIT radio
+    // did not reach state 1": the CP answered 0 fifteen times and every one
+    // decoded as unknown.
+    Ok(match hdr.id {
         msg_id::GET_RADIO_POWER => match state {
-            0 => Ok(RadioState::Unknown),
-            1 => Ok(RadioState::Off),
-            2..=10 => Ok(RadioState::On),
-            other => Err(SitError::Unsupported {
-                what: "radio state",
-                value: other as usize,
-            }),
+            0 => RadioState::Off,
+            2..=10 => RadioState::On,
+            _ => RadioState::Unknown,
         },
-        _ => Ok(match state {
-            0 | 1 => RadioState::Unknown,
+        _ => match state {
+            0 | 1 => RadioState::Off,
             2 => RadioState::On,
-            _ => RadioState::Off,
-        }),
-    }
+            _ => RadioState::Unknown,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -68,13 +77,48 @@ mod tests {
         let get_on = [1, 0, 1, 8, 16, 0, 1, 0, 0, 0, 0, 0, 2, 0, 0, 0];
         let get_android_on = [1, 0, 1, 8, 16, 0, 1, 0, 0, 0, 0, 0, 10, 0, 0, 0];
         let ind_on = [2, 0, 2, 8, 12, 0, 0, 0, 2, 0, 0, 0];
-        let ind_unknown = [2, 0, 2, 8, 12, 0, 0, 0, 1, 0, 0, 0];
 
         assert_eq!(parse_radio_state(&get_on).unwrap(), RadioState::On);
         assert_eq!(parse_radio_state(&get_android_on).unwrap(), RadioState::On);
         assert_eq!(parse_radio_state(&ind_on).unwrap(), RadioState::On);
+    }
+
+    /// A whole power cycle off the mainline trace, in the order the CP sent it.
+    /// These are the frames the old mapping could not read: nothing in this
+    /// sequence ever decoded as `Off`.
+    #[test]
+    fn a_radio_off_is_visible_in_both_the_poll_and_the_indication() {
+        // GET right after SET_RADIO_POWER(1): the CP reports 0, repeatedly.
+        let get_off = [1, 0, 1, 8, 16, 0, 0xaa, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        // The indication that accompanies it carries 1 -- the value asked for,
+        // not the value GET reports.
+        let ind_off = [2, 0, 2, 8, 12, 0, 0, 0, 1, 0, 0, 0];
+        // And the one at early boot, before the CP has brought the radio up.
+        let ind_boot = [2, 0, 2, 8, 12, 0, 0, 0, 0, 0, 0, 0];
+
+        assert_eq!(parse_radio_state(&get_off).unwrap(), RadioState::Off);
+        assert_eq!(parse_radio_state(&ind_off).unwrap(), RadioState::Off);
+        assert_eq!(parse_radio_state(&ind_boot).unwrap(), RadioState::Off);
+    }
+
+    /// GET's 1 is UNAVAILABLE, not off -- the CP answers it while it is still
+    /// coming up (first poll of the session, before any SET_RADIO_POWER).
+    #[test]
+    fn a_get_of_one_is_unavailable_not_off() {
+        let get_unavailable = [1, 0, 1, 8, 16, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0];
+        let get_out_of_range = [1, 0, 1, 8, 16, 0, 1, 0, 0, 0, 0, 0, 99, 0, 0, 0];
+        let ind_out_of_range = [2, 0, 2, 8, 12, 0, 0, 0, 7, 0, 0, 0];
+
         assert_eq!(
-            parse_radio_state(&ind_unknown).unwrap(),
+            parse_radio_state(&get_unavailable).unwrap(),
+            RadioState::Unknown
+        );
+        assert_eq!(
+            parse_radio_state(&get_out_of_range).unwrap(),
+            RadioState::Unknown
+        );
+        assert_eq!(
+            parse_radio_state(&ind_out_of_range).unwrap(),
             RadioState::Unknown
         );
     }
