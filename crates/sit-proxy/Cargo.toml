@@ -1,0 +1,24 @@
+[package]
+name = "sit-proxy"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "Multiplexing owner for the Exynos SIT control ports, so ModemManager and debug tools can share them"
+
+[[bin]]
+name = "sit-proxy"
+path = "src/main.rs"
+
+[dependencies]
+# Header framing only. The proxy routes on the 8-byte header and never parses a
+# payload; frame_length() is the codec's documented entry point for exactly this
+# transport-side reassembly.
+samsung-sit = { path = "../samsung-sit" }
+# poll(2), AF_UNIX sockets and SO_PEERCRED. The workspace has no async runtime
+# and this daemon watches a handful of fds, not thousands -- an executor would
+# dominate a binary this small.
+libc = "0.2"
+# Tiny zero-dependency argument parser, as in exynos-modem (clap's derive would
+# dominate the image).
+lexopt = "0.3"
