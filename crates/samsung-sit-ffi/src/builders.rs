@@ -7,7 +7,7 @@ use core::ffi::c_char;
 use samsung_sit as sit;
 
 use crate::{
-    cstr, emit_bytes, emit_result, in_slice, SamsungSitLogicalSlotMapping,
+    cstr, emit_bytes, emit_result, in_slice, SamsungSitDeactReason, SamsungSitLogicalSlotMapping,
     SamsungSitNetworkGenerations, SamsungSitPdpType, SamsungSitRadioState, SamsungSitStatus,
 };
 
@@ -147,12 +147,12 @@ pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
 pub unsafe extern "C" fn samsung_sit_build_deactivate_data_call(
     token: u16,
     cid: u8,
-    reason: u8,
+    reason: SamsungSitDeactReason,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
     emit_bytes(
-        sit::build_deactivate_data_call(token, cid, reason),
+        sit::build_deactivate_data_call(token, cid, reason.into()),
         out,
         out_len,
     )

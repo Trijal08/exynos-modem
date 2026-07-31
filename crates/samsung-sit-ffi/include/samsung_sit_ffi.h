@@ -66,7 +66,10 @@ typedef enum {
     SAMSUNG_SIT_STATUS_UNEXPECTED_MESSAGE = 4,
     SAMSUNG_SIT_STATUS_NOT_A_RESPONSE = 5,
     SAMSUNG_SIT_STATUS_NOT_AN_INDICATION = 6,
-    SAMSUNG_SIT_STATUS_TRANSPORT_STATUS = 7,
+    /*
+     The CP rejected the request; its status byte said so.
+     */
+    SAMSUNG_SIT_STATUS_CP_STATUS = 7,
     SAMSUNG_SIT_STATUS_TRUNCATED = 8,
     SAMSUNG_SIT_STATUS_TOO_MANY_SLOTS = 9,
     SAMSUNG_SIT_STATUS_FIELD_TOO_LONG = 10,
@@ -102,6 +105,16 @@ typedef enum {
     SAMSUNG_SIT_PDP_TYPE_IPV6 = 2,
     SAMSUNG_SIT_PDP_TYPE_IPV4V6 = 3,
 } SamsungSitPdpType;
+
+/*
+ Why a data call is being torn down. `PdpReset` is the RIL's own
+ `DEACT_REASON_PDP_RESET`, which a context the CP refuses to drop normally
+ does respond to.
+ */
+typedef enum {
+    SAMSUNG_SIT_DEACT_REASON_NORMAL = 0,
+    SAMSUNG_SIT_DEACT_REASON_PDP_RESET = 2,
+} SamsungSitDeactReason;
 
 /*
  How an elementary file is organised, from a `GET_RESPONSE`.
@@ -478,7 +491,7 @@ SamsungSitStatus samsung_sit_build_setup_data_call(uint16_t token,
 
 SamsungSitStatus samsung_sit_build_deactivate_data_call(uint16_t token,
                                                         uint8_t cid,
-                                                        uint8_t reason,
+                                                        SamsungSitDeactReason reason,
                                                         uint8_t **out,
                                                         size_t *out_len);
 
@@ -821,14 +834,11 @@ SamsungSitStatus samsung_sit_parse_call_list(const uint8_t *data,
 void samsung_sit_call_list_free(SamsungSitCall *ptr, size_t count);
 
 /*
- Read the outcome of a `SET_NETWORK_SELECTION_MANUAL` (0x0705) ack into
- `*out_result`: 0 on success, and on the captured failures 2 for a PLMN that
- was not available and 7 for one that answered with a registration reject.
- The transport status is zero in all three cases, so this is the only signal.
+ Validate a `SET_NETWORK_SELECTION_MANUAL` ack. There is nothing to read out
+ of it -- a refusal is the CP's status, reported as an error here (captured
+ refusals carry 2 `GENERIC_FAILURE` and 7 `CANCELLED`).
  */
-SamsungSitStatus samsung_sit_parse_network_selection_manual_result(const uint8_t *data,
-                                                                   size_t len,
-                                                                   uint16_t *out_result);
+SamsungSitStatus samsung_sit_parse_network_selection_manual_ack(const uint8_t *data, size_t len);
 
 /*
  Parse a `NET_SCAN_RESULT` (0x0736) indication into a heap array of

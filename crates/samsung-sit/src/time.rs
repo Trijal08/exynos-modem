@@ -145,10 +145,10 @@ mod tests {
         ));
 
         let mut failed = captured();
-        failed[8] = 2; // non-zero transport status
+        failed[10] = 2; // the CP's status byte: GENERIC_FAILURE
         assert!(matches!(
             parse_nitz_time(&failed),
-            Err(SitError::TransportStatus(2))
+            Err(SitError::CpStatus(2))
         ));
     }
 }

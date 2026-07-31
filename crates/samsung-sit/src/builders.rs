@@ -109,10 +109,28 @@ pub fn build_setup_data_call(token: u16, apn: &str, pdp: PdpType) -> Result<Vec<
     Ok(frame_header(msg_id::SETUP_DATA_CALL, token, &body))
 }
 
-pub fn build_deactivate_data_call(token: u16, cid: u8, reason: u8) -> Vec<u8> {
+/// Why a data call is being torn down, in the CP's own numbering (`@0x0d`).
+///
+/// Downstream sends [`Normal`](DeactReason::Normal) for an ordinary teardown.
+/// [`PdpReset`](DeactReason::PdpReset) is named in the RIL binary --
+/// `PsService::tryDeactPdpOnAbnormalState` logs `"IPv4 is 0000,
+/// DEACT_REASON_PDP_RESET"` before passing 2 -- and is what it reaches for when
+/// a context is up but broken. That distinction is load-bearing: a context the
+/// CP declines to drop for `Normal` (status 2, `GENERIC_FAILURE`) does go down
+/// for `PdpReset`, which is the only way to make it renegotiate its address
+/// families. HW-confirmed 2026-07-31.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[repr(u8)]
+pub enum DeactReason {
+    #[default]
+    Normal = 0,
+    PdpReset = 2,
+}
+
+pub fn build_deactivate_data_call(token: u16, cid: u8, reason: DeactReason) -> Vec<u8> {
     let mut body = [0u8; 6];
     body[4] = cid;
-    body[5] = reason;
+    body[5] = reason as u8;
     frame_header(msg_id::DEACTIVATE_DATA_CALL, token, &body)
 }
 
@@ -252,7 +270,7 @@ mod tests {
         assert_eq!(setup[0xfc], 0xff);
         assert_eq!(setup[0x101], 0xff);
 
-        let deact = build_deactivate_data_call(4, 1, 0);
+        let deact = build_deactivate_data_call(4, 1, DeactReason::Normal);
         assert_eq!(deact.len(), 14);
         assert_eq!(deact[12], 1);
 

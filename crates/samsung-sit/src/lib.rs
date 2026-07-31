@@ -34,7 +34,7 @@ pub use builders::{
     build_set_data_profile, build_set_fast_dormancy_info, build_set_indication_filter,
     build_set_initial_attach_apn, build_set_logical_slot_mapping, build_set_modem_config,
     build_set_preferred_modem, build_set_radio_power, build_set_screen_state,
-    build_setup_data_call, LogicalSlotMapping, PdpType,
+    build_setup_data_call, DeactReason, LogicalSlotMapping, PdpType,
 };
 pub use call::{
     build_answer, build_dial, build_get_call_list, build_hangup, parse_call_list, Call, CallState,
@@ -48,7 +48,7 @@ pub use network::{
     build_get_allowed_network_type_bitmap, build_set_allowed_network_type_bitmap,
     build_set_network_selection_auto, build_set_network_selection_manual, build_start_network_scan,
     build_stop_network_scan, parse_allowed_network_type_bitmap, parse_net_scan_result,
-    parse_network_selection_manual_result, parse_network_selection_mode, parse_ps_service,
+    parse_network_selection_manual_ack, parse_network_selection_mode, parse_ps_service,
     NetworkGenerations, NetworkSelectionMode, ScannedNetwork, SCAN_RAT_LTE,
 };
 pub use radio::{parse_radio_state, RadioState};
@@ -67,10 +67,16 @@ pub use sms::{
 pub use time::{parse_nitz_time, NitzTime};
 pub use uicc::{parse_file_control_parameters, EfStructure, FileControlParameters};
 
-/// 8-byte SIT application header that prefixes every message, both directions.
+/// Bytes before an *indication*'s payload: type, rfu, id, length, and the two
+/// low bytes of the token slot. A request/response header is really 10 bytes
+/// (see [`SitHeader`]), but every builder here writes its four `@8..=11` bytes
+/// as part of the body, so this stays the framing unit.
 pub const HEADER_SIZE: usize = 8;
-/// 4-byte status word that follows the header in every *response*.
+/// Bytes between [`HEADER_SIZE`] and a *response*'s payload: the token's high
+/// half, the status byte and its pad.
 pub const STATUS_SIZE: usize = 4;
+/// Offset of a response's status byte: immediately after the 10-byte header.
+pub const STATUS_OFFSET: usize = 10;
 /// Longest APN the CP accepts in a data profile / setup request.
 pub const MAX_APN_LEN: usize = 100;
 /// The slot-status table always carries this many physical-slot records.
@@ -150,7 +156,17 @@ pub mod msg_id {
     pub const OEM_CONFIG: u16 = 0x4605;
 }
 
-/// The 8-byte application header. Dense and sequential.
+/// The application header, as this crate frames it: 8 bytes with a 16-bit
+/// token.
+///
+/// The CP's own header is **10 bytes with a `u32` token at `@6`** --
+/// `ProtocolBaseAdapter::GetToken` reads `*(u32 *)(msg + 6)`, and only for
+/// request/response; an indication has no token and its payload starts at `@8`.
+/// Keeping the low half here is safe because the token counter is a `u16`, so
+/// `@8`/`@9` are always zero on the wire either way, and it keeps the builders'
+/// body offsets unchanged. It does mean those two bytes are *not* a status:
+/// a response's status is the single byte at [`STATUS_OFFSET`]. See
+/// `research/sit-protocol.md`.
 #[derive(Debug, Clone, PartialEq, Eq, BinRead, BinWrite)]
 #[brw(little)]
 pub struct SitHeader {
@@ -159,6 +175,7 @@ pub struct SitHeader {
     pub id: u16,
     /// Total frame length *including* this header.
     pub length: u16,
+    /// Low half of the CP's 32-bit token.
     pub token: u16,
 }
 
@@ -191,8 +208,10 @@ pub enum SitError {
     NotAResponse,
     /// An indication parser was handed a non-indication frame.
     NotAnIndication,
-    /// The CP reported a non-zero transport status.
-    TransportStatus(u16),
+    /// The CP rejected the request: its status byte at [`STATUS_OFFSET`] was
+    /// non-zero. The value is the RCM result code, which the downstream RIL
+    /// maps to an Android `RIL_Errno` (see [`status_name`]).
+    CpStatus(u8),
     /// The frame ended before a required field.
     Truncated,
     /// The slot-status count byte exceeds [`MAX_SLOTS`].
@@ -219,7 +238,13 @@ impl std::fmt::Display for SitError {
             }
             SitError::NotAResponse => write!(f, "SIT message is not a response"),
             SitError::NotAnIndication => write!(f, "SIT message is not an indication"),
-            SitError::TransportStatus(s) => write!(f, "SIT transport error status {s}"),
+            SitError::CpStatus(s) => {
+                write!(
+                    f,
+                    "SIT request rejected by the CP: status {s} ({})",
+                    status_name(*s)
+                )
+            }
             SitError::Truncated => write!(f, "SIT frame is truncated"),
             SitError::TooManySlots(n) => write!(f, "SIT slot status reports {n} slots"),
             SitError::FieldTooLong(field) => write!(f, "SIT {field} field exceeds its wire slot"),
@@ -233,6 +258,42 @@ impl std::fmt::Display for SitError {
 }
 
 impl std::error::Error for SitError {}
+
+/// Name of an RCM result code, for error messages.
+///
+/// The downstream RIL turns this byte into an Android `RIL_Errno` through a
+/// 33-entry table (`vendor.radio.protocol.sit.base.so`, `.rodata @ 0x80d8`):
+/// the identity for 0..=17, then vendor-specific. Only the identity range is
+/// named here -- above it the mapping is to error *values* the AOSP enum does
+/// not name, so the number itself is the more honest thing to print.
+pub fn status_name(code: u8) -> &'static str {
+    match code {
+        0 => "SUCCESS",
+        1 => "RADIO_NOT_AVAILABLE",
+        2 => "GENERIC_FAILURE",
+        3 => "PASSWORD_INCORRECT",
+        4 => "SIM_PIN2",
+        5 => "SIM_PUK2",
+        6 => "REQUEST_NOT_SUPPORTED",
+        7 => "CANCELLED",
+        8 => "OP_NOT_ALLOWED_DURING_VOICE_CALL",
+        9 => "OP_NOT_ALLOWED_BEFORE_REG_TO_NW",
+        10 => "SMS_SEND_FAIL_RETRY",
+        11 => "SIM_ABSENT",
+        12 => "SUBSCRIPTION_NOT_AVAILABLE",
+        13 => "MODE_NOT_SUPPORTED",
+        14 => "FDN_CHECK_FAILURE",
+        15 => "ILLEGAL_SIM_OR_ME",
+        16 => "MISSING_RESOURCE",
+        17 => "NO_SUCH_ELEMENT",
+        18 => "SIM_FULL",
+        22 => "REQUEST_NOT_SUPPORTED",
+        30 => "NO_MEMORY",
+        32 => "NO_RESOURCES",
+        19..=21 | 23 | 24 | 31 => "GENERIC_FAILURE",
+        _ => "unknown",
+    }
+}
 
 pub(crate) fn binrw_err(e: binrw::Error) -> SitError {
     SitError::Binrw(e.to_string())
@@ -306,7 +367,7 @@ pub fn frame_length(buf: &[u8]) -> Result<u16, SitError> {
 /// for a response -- carries a zero transport status word. This is the shared
 /// preamble behind every parser: whichever parser the caller reaches for, a
 /// wrong id, wrong direction, or CP error status maps to the same
-/// `UnexpectedMessage` / `NotAResponse` / `NotAnIndication` / `TransportStatus`
+/// `UnexpectedMessage` / `NotAResponse` / `NotAnIndication` / `CpStatus`
 /// error. Returns the parsed header so a caller accepting several ids can branch
 /// on `hdr.id`.
 pub(crate) fn expect_message(frame: &[u8], allowed: &[(u16, u8)]) -> Result<SitHeader, SitError> {
@@ -325,9 +386,9 @@ pub(crate) fn expect_message(frame: &[u8], allowed: &[(u16, u8)]) -> Result<SitH
         });
     }
     if kind == msg_type::RESPONSE {
-        let status = le16(frame, HEADER_SIZE)?;
+        let status = *frame.get(STATUS_OFFSET).ok_or(SitError::Truncated)?;
         if status != 0 {
-            return Err(SitError::TransportStatus(status));
+            return Err(SitError::CpStatus(status));
         }
     }
     Ok(hdr)

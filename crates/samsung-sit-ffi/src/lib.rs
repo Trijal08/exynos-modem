@@ -70,7 +70,8 @@ pub enum SamsungSitStatus {
     UnexpectedMessage = 4,
     NotAResponse = 5,
     NotAnIndication = 6,
-    TransportStatus = 7,
+    /// The CP rejected the request; its status byte said so.
+    CpStatus = 7,
     Truncated = 8,
     TooManySlots = 9,
     FieldTooLong = 10,
@@ -103,6 +104,25 @@ pub enum SamsungSitPdpType {
     Ipv4v6 = 3,
 }
 
+/// Why a data call is being torn down. `PdpReset` is the RIL's own
+/// `DEACT_REASON_PDP_RESET`, which a context the CP refuses to drop normally
+/// does respond to.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SamsungSitDeactReason {
+    Normal = 0,
+    PdpReset = 2,
+}
+
+impl From<SamsungSitDeactReason> for samsung_sit::DeactReason {
+    fn from(r: SamsungSitDeactReason) -> Self {
+        match r {
+            SamsungSitDeactReason::Normal => Self::Normal,
+            SamsungSitDeactReason::PdpReset => Self::PdpReset,
+        }
+    }
+}
+
 impl From<SamsungSitPdpType> for samsung_sit::PdpType {
     fn from(p: SamsungSitPdpType) -> Self {
         match p {
@@ -122,7 +142,7 @@ impl From<&SitError> for SamsungSitStatus {
             SitError::UnexpectedMessage { .. } => Self::UnexpectedMessage,
             SitError::NotAResponse => Self::NotAResponse,
             SitError::NotAnIndication => Self::NotAnIndication,
-            SitError::TransportStatus(_) => Self::TransportStatus,
+            SitError::CpStatus(_) => Self::CpStatus,
             SitError::Truncated => Self::Truncated,
             SitError::TooManySlots(_) => Self::TooManySlots,
             SitError::FieldTooLong(_) => Self::FieldTooLong,
@@ -170,7 +190,7 @@ pub extern "C" fn samsung_sit_status_name(status: SamsungSitStatus) -> *const c_
         SamsungSitStatus::UnexpectedMessage => b"unexpected message id\0",
         SamsungSitStatus::NotAResponse => b"not a response\0",
         SamsungSitStatus::NotAnIndication => b"not an indication\0",
-        SamsungSitStatus::TransportStatus => b"transport error status\0",
+        SamsungSitStatus::CpStatus => b"CP rejected the request\0",
         SamsungSitStatus::Truncated => b"truncated frame\0",
         SamsungSitStatus::TooManySlots => b"too many slots\0",
         SamsungSitStatus::FieldTooLong => b"field too long\0",

@@ -261,13 +261,10 @@ mod tests {
     }
 
     #[test]
-    fn rejects_transport_error_status() {
+    fn rejects_cp_error_status() {
         let mut f = base_frame();
-        f[8] = 133; // non-zero status (the carrier-config cause-133 shape)
-        assert!(matches!(
-            parse_data_call(&f),
-            Err(SitError::TransportStatus(133))
-        ));
+        f[10] = 2; // GENERIC_FAILURE, the shape a refused request comes back in
+        assert!(matches!(parse_data_call(&f), Err(SitError::CpStatus(2))));
     }
 
     #[test]

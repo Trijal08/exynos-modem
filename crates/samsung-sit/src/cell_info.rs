@@ -409,13 +409,13 @@ mod tests {
     }
 
     #[test]
-    fn rejects_transport_error_status() {
+    fn rejects_cp_error_status() {
         let mut raw = [0u8; 332];
         raw[..8].copy_from_slice(&[1, 0, 0x0c, 0x07, 0x4c, 0x01, 1, 0]);
-        raw[8] = 0x22; // non-zero transport status word (offset 8)
+        raw[10] = 0x22; // the CP's status byte, past the 32-bit token
         assert!(matches!(
             parse_cell_info_list(&raw),
-            Err(SitError::TransportStatus(0x22))
+            Err(SitError::CpStatus(0x22))
         ));
     }
 }

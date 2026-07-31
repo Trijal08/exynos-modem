@@ -1,7 +1,7 @@
 //! Radio power state: `SET_RADIO_POWER` (0x0800) / `GET_RADIO_POWER` (0x0801)
 //! responses and the `RADIO_STATE_CHANGED` (0x0802) indication.
 
-use crate::{expect_message, le16, le32, msg_id, msg_type, SitError, HEADER_SIZE};
+use crate::{expect_message, le32, msg_id, msg_type, SitError, HEADER_SIZE, STATUS_SIZE};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -11,27 +11,32 @@ pub enum RadioState {
     On = 2,
 }
 
+/// Parse a `GET_RADIO_POWER` (0x0801) response or a `RADIO_STATE_CHANGED`
+/// (0x0802) indication.
+///
+/// `SET_RADIO_POWER` (0x0800) is deliberately *not* accepted: its reply carries
+/// no state. A successful one is 13 bytes whose single payload byte is zero,
+/// and the 12-byte reply the CP sends when the radio is already in the
+/// requested state is an ordinary error response -- status `2`
+/// (`GENERIC_FAILURE`) at `@10`, which [`expect_message`] now reports. An
+/// earlier reading took that byte for the resulting state, which happened to
+/// agree only because [`RadioState::On`] is also 2; asking for *off* while
+/// already off decoded as "on".
 pub fn parse_radio_state(frame: &[u8]) -> Result<RadioState, SitError> {
     let hdr = expect_message(
         frame,
         &[
-            (msg_id::SET_RADIO_POWER, msg_type::RESPONSE),
             (msg_id::GET_RADIO_POWER, msg_type::RESPONSE),
             (msg_id::RADIO_STATE_CHANGED, msg_type::INDICATION),
         ],
     )?;
 
-    // The "already in state" SET reply is 12 bytes with the state overlaid as a
-    // u16 at offset 10; everything else carries a u32 (at 12 for GET, else 8).
-    let state = if hdr.id == msg_id::SET_RADIO_POWER && frame.len() == 12 {
-        le16(frame, 10)? as u32
+    // The response carries the state past its status word; the indication has
+    // neither token nor status, so its payload starts right after the header.
+    let state = if hdr.id == msg_id::GET_RADIO_POWER {
+        le32(frame, HEADER_SIZE + STATUS_SIZE)?
     } else {
-        let off = if hdr.id == msg_id::GET_RADIO_POWER {
-            12
-        } else {
-            HEADER_SIZE
-        };
-        le32(frame, off)?
+        le32(frame, HEADER_SIZE)?
     };
 
     match hdr.id {
@@ -45,20 +50,11 @@ pub fn parse_radio_state(frame: &[u8]) -> Result<RadioState, SitError> {
                 value: other as usize,
             }),
         },
-        msg_id::RADIO_STATE_CHANGED => Ok(match state {
+        _ => Ok(match state {
             0 | 1 => RadioState::Unknown,
             2 => RadioState::On,
             _ => RadioState::Off,
         }),
-        _ => match state {
-            0 => Ok(RadioState::Unknown),
-            1 => Ok(RadioState::Off),
-            2 => Ok(RadioState::On),
-            other => Err(SitError::Unsupported {
-                what: "radio state",
-                value: other as usize,
-            }),
-        },
     }
 }
 

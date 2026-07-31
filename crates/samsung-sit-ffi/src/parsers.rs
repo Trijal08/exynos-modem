@@ -339,28 +339,20 @@ pub unsafe extern "C" fn samsung_sit_call_list_free(ptr: *mut SamsungSitCall, co
     )));
 }
 
-/// Read the outcome of a `SET_NETWORK_SELECTION_MANUAL` (0x0705) ack into
-/// `*out_result`: 0 on success, and on the captured failures 2 for a PLMN that
-/// was not available and 7 for one that answered with a registration reject.
-/// The transport status is zero in all three cases, so this is the only signal.
+/// Validate a `SET_NETWORK_SELECTION_MANUAL` ack. There is nothing to read out
+/// of it -- a refusal is the CP's status, reported as an error here (captured
+/// refusals carry 2 `GENERIC_FAILURE` and 7 `CANCELLED`).
 #[no_mangle]
-pub unsafe extern "C" fn samsung_sit_parse_network_selection_manual_result(
+pub unsafe extern "C" fn samsung_sit_parse_network_selection_manual_ack(
     data: *const u8,
     len: usize,
-    out_result: *mut u16,
 ) -> SamsungSitStatus {
-    if out_result.is_null() {
-        return SamsungSitStatus::NullPointer;
-    }
     let buf = match in_slice(data, len) {
         Ok(b) => b,
         Err(s) => return s,
     };
-    match sit::parse_network_selection_manual_result(buf) {
-        Ok(r) => {
-            out_result.write(r);
-            SamsungSitStatus::Ok
-        }
+    match sit::parse_network_selection_manual_ack(buf) {
+        Ok(()) => SamsungSitStatus::Ok,
         Err(e) => status_from_err(&e),
     }
 }

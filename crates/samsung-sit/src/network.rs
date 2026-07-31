@@ -84,9 +84,15 @@ pub fn build_set_network_selection_manual(
 /// Read the outcome of a `SET_NETWORK_SELECTION_MANUAL` (0x0705) ack. The
 /// transport status (`u16 @8`) is zero even when the selection failed, so the
 /// real result lives in the trailing half of the 4-byte status word.
-pub fn parse_network_selection_manual_result(frame: &[u8]) -> Result<u16, SitError> {
+/// Validate a `SET_NETWORK_SELECTION_MANUAL` ack.
+///
+/// There is nothing to read out of it: the ack is header + status only, and a
+/// refusal *is* the status. Earlier this returned a "result word" read from
+/// `@10`, which was this same status byte before it was identified -- captured
+/// refusals carry 2 (`GENERIC_FAILURE`) and 7 (`CANCELLED`) there.
+pub fn parse_network_selection_manual_ack(frame: &[u8]) -> Result<(), SitError> {
     expect_ok_response(frame, msg_id::SET_NETWORK_SELECTION_MANUAL)?;
-    crate::le16(frame, 10)
+    Ok(())
 }
 
 /// Which radio generations the CP may use, as
@@ -472,7 +478,7 @@ mod tests {
     /// The three captured acks: the home network accepted, one PLMN unavailable,
     /// and one that answered with a registration reject.
     #[test]
-    fn network_selection_manual_result_is_past_the_transport_status() {
+    fn network_selection_manual_refusal_is_a_status() {
         let ok = [
             0x01, 0x00, 0x05, 0x07, 0x0c, 0x00, 0x41, 0x04, 0x00, 0x00, 0x00, 0x00,
         ];
@@ -482,12 +488,17 @@ mod tests {
         let denied = [
             0x01, 0x00, 0x05, 0x07, 0x0c, 0x00, 0x90, 0x04, 0x00, 0x00, 0x07, 0x00,
         ];
-        assert_eq!(parse_network_selection_manual_result(&ok).unwrap(), 0);
-        assert_eq!(
-            parse_network_selection_manual_result(&unavailable).unwrap(),
-            2
-        );
-        assert_eq!(parse_network_selection_manual_result(&denied).unwrap(), 7);
+        // Captured acks: the byte at @10 is the CP's status, so a refusal is an
+        // error rather than a value to inspect.
+        assert!(parse_network_selection_manual_ack(&ok).is_ok());
+        assert!(matches!(
+            parse_network_selection_manual_ack(&unavailable),
+            Err(SitError::CpStatus(2))
+        ));
+        assert!(matches!(
+            parse_network_selection_manual_ack(&denied),
+            Err(SitError::CpStatus(7))
+        ));
     }
 
     /// The captured single-record `NET_SCAN_RESULT` shape, on the 001/01 test
