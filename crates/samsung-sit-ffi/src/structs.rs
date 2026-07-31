@@ -6,8 +6,8 @@ use core::ffi::c_char;
 
 use samsung_sit::{
     Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, EfStructure, FileControlParameters,
-    IpPair, NetworkGenerations, NitzTime, Operator, RadioState, Registration, ScannedNetwork,
-    Signal, SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver,
+    IpPair, NetworkGenerations, NitzTime, Operator, RadioState, Registration, RegistrationFailure,
+    ScannedNetwork, Signal, SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver,
 };
 
 use crate::{SamsungSitRadioState, MAX_APPS, MAX_PORTS, MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU};
@@ -252,6 +252,38 @@ pub struct SamsungSitOperator {
     pub plmn: [c_char; 7],
     pub operator_short: [c_char; 33],
     pub operator_long: [c_char; 65],
+}
+
+/// A network's refusal of an attach, from `REGISTRATION_FAILED` (0x074a).
+/// `cause` and `additional_cause` use `SAMSUNG_SIT_CAUSE_NONE` when the CP
+/// reports none.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SamsungSitRegistrationFailure {
+    pub plmn: [c_char; 7],
+    pub circuit_switched: u8,
+    pub packet_switched: u8,
+    pub cause: u16,
+    pub additional_cause: u16,
+    /// The network is asking for a fresh attach rather than refusing outright.
+    pub retryable: u8,
+}
+
+/// Stands in for an absent cause; no 3GPP cause uses it, and it keeps the
+/// "absent" case out of the valid 0..=255 range.
+pub const SAMSUNG_SIT_CAUSE_NONE: u16 = 0xffff;
+
+impl From<RegistrationFailure> for SamsungSitRegistrationFailure {
+    fn from(f: RegistrationFailure) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        copy_cstr(&mut o.plmn, &f.plmn);
+        o.circuit_switched = f.circuit_switched as u8;
+        o.packet_switched = f.packet_switched as u8;
+        o.cause = f.cause.map_or(SAMSUNG_SIT_CAUSE_NONE, u16::from);
+        o.additional_cause = f.additional_cause.map_or(SAMSUNG_SIT_CAUSE_NONE, u16::from);
+        o.retryable = f.is_retryable() as u8;
+        o
+    }
 }
 
 impl From<Operator> for SamsungSitOperator {

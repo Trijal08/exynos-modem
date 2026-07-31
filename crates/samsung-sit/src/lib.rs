@@ -52,7 +52,10 @@ pub use network::{
     NetworkGenerations, NetworkSelectionMode, ScannedNetwork, SCAN_RAT_LTE,
 };
 pub use radio::{parse_radio_state, RadioState};
-pub use registration::{parse_operator, parse_registration, Operator, Registration};
+pub use registration::{
+    parse_operator, parse_registration, parse_registration_failed, Operator, Registration,
+    RegistrationFailure,
+};
 pub use signal::{parse_signal, GsmSignal, LteSignal, Nr5gSignal, Signal, WcdmaSignal};
 pub use sim::{
     app_state, build_get_facility_lock, build_sim_io, parse_carrier_sim_info, parse_facility_lock,
@@ -132,6 +135,7 @@ pub mod msg_id {
     pub const GET_PS_SERVICE: u16 = 0x0711;
     pub const NETWORK_SCAN: u16 = 0x0734;
     pub const NET_SCAN_RESULT: u16 = 0x0736;
+    pub const REGISTRATION_FAILED: u16 = 0x074a;
     pub const SET_ALLOWED_NETWORK_TYPE_BITMAP: u16 = 0x074f;
     pub const GET_ALLOWED_NETWORK_TYPE_BITMAP: u16 = 0x0750;
     pub const SET_PREFERRED_DATA_MODEM: u16 = 0x0740;

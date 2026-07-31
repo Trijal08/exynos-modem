@@ -8,8 +8,9 @@ use crate::{
     in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
     SamsungSitCellInfoNr, SamsungSitDataCall, SamsungSitFileControlParameters,
     SamsungSitNetworkGenerations, SamsungSitNitzTime, SamsungSitOperator, SamsungSitRadioState,
-    SamsungSitRegistration, SamsungSitScannedNetwork, SamsungSitSignal, SamsungSitSimIoResponse,
-    SamsungSitSimSlotStatus, SamsungSitSimStatus, SamsungSitSmsDeliver, SamsungSitStatus,
+    SamsungSitRegistration, SamsungSitRegistrationFailure, SamsungSitScannedNetwork,
+    SamsungSitSignal, SamsungSitSimIoResponse, SamsungSitSimSlotStatus, SamsungSitSimStatus,
+    SamsungSitSmsDeliver, SamsungSitStatus,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -149,6 +150,17 @@ pub unsafe extern "C" fn samsung_sit_parse_operator(
     out: *mut SamsungSitOperator,
 ) -> SamsungSitStatus {
     fill(data, len, out, sit::parse_operator)
+}
+
+/// Parse a `REGISTRATION_FAILED` (0x074a) indication: which PLMN refused the
+/// attach, for which domain, and the 3GPP cause it gave.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_registration_failed(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitRegistrationFailure,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_registration_failed)
 }
 
 #[no_mangle]

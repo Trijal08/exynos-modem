@@ -55,6 +55,12 @@
 #define SAMSUNG_SIT_MAX_SIM_IO_DATA 512
 
 /*
+ Stands in for an absent cause; no 3GPP cause uses it, and it keeps the
+ "absent" case out of the valid 0..=255 range.
+ */
+#define SAMSUNG_SIT_CAUSE_NONE 65535
+
+/*
  Result code returned by every FFI entry point. `Ok` is 0; the rest mirror
  [`SitError`], with three extra codes for FFI-boundary faults.
  */
@@ -263,6 +269,23 @@ typedef struct {
     char operator_short[33];
     char operator_long[65];
 } SamsungSitOperator;
+
+/*
+ A network's refusal of an attach, from `REGISTRATION_FAILED` (0x074a).
+ `cause` and `additional_cause` use `SAMSUNG_SIT_CAUSE_NONE` when the CP
+ reports none.
+ */
+typedef struct {
+    char plmn[7];
+    uint8_t circuit_switched;
+    uint8_t packet_switched;
+    uint16_t cause;
+    uint16_t additional_cause;
+    /*
+     The network is asking for a fresh attach rather than refusing outright.
+     */
+    uint8_t retryable;
+} SamsungSitRegistrationFailure;
 
 typedef struct {
     uint8_t version;
@@ -763,6 +786,14 @@ SamsungSitStatus samsung_sit_parse_nitz_time(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_operator(const uint8_t *data,
                                             size_t len,
                                             SamsungSitOperator *out);
+
+/*
+ Parse a `REGISTRATION_FAILED` (0x074a) indication: which PLMN refused the
+ attach, for which domain, and the 3GPP cause it gave.
+ */
+SamsungSitStatus samsung_sit_parse_registration_failed(const uint8_t *data,
+                                                       size_t len,
+                                                       SamsungSitRegistrationFailure *out);
 
 SamsungSitStatus samsung_sit_parse_signal(const uint8_t *data, size_t len, SamsungSitSignal *out);
 

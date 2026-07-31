@@ -38,6 +38,76 @@ pub fn parse_registration(frame: &[u8]) -> Result<Registration, SitError> {
     })
 }
 
+/// A network's refusal of an attach, from `REGISTRATION_FAILED` (0x074a).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RegistrationFailure {
+    /// The PLMN that refused us, as its digits.
+    pub plmn: String,
+    /// The domain the attempt covered. The CP rejects a combined attach and its
+    /// domain-specific retries separately, so one refusal arrives as several of
+    /// these within a few milliseconds.
+    pub circuit_switched: bool,
+    pub packet_switched: bool,
+    /// 3GPP reject cause (TS 24.301 EMM / TS 24.008 GMM), `None` when the CP
+    /// says it does not have one.
+    pub cause: Option<u8>,
+    /// Slice-specific cause from TS 24.501 6.4.2, `None` when absent.
+    pub additional_cause: Option<u8>,
+}
+
+impl RegistrationFailure {
+    /// Whether the network is telling us to simply attach again.
+    ///
+    /// Only cause 10 says that: "implicitly detached" means the network has no
+    /// context for this UE and TS 24.301 5.5.3.2.5 has the UE start a *new*
+    /// attach. The other causes seen on this hardware are not retryable in any
+    /// useful sense -- 11 (PLMN not allowed) is what writes the forbidden-PLMN
+    /// list, and 15 (no suitable cells in tracking area) is answered by cell
+    /// reselection, which is the CP's own job. Retrying either would be a busy
+    /// loop against a network that has already made up its mind.
+    pub fn is_retryable(&self) -> bool {
+        self.cause == Some(10)
+    }
+}
+
+/// Parse a `REGISTRATION_FAILED` (0x074a) indication.
+///
+/// Layout from `ProtocolRegistrationFailedAdapter::Init`
+/// (`vendor.radio.protocol.sit.stream.so` @ `0x4edc0`), which fills the AOSP
+/// `IRadioNetworkIndication.registrationFailed` arguments: a 6-byte ASCII PLMN
+/// at `@8` (`'#'` pads a two-digit MNC), the domain at `@14` indexed through a
+/// table into the `Domain` bitfield, then the cause and the slice-specific
+/// additional cause, each using `0xff` for "not available". A 282-byte
+/// `CellIdentity` follows at `@17`, which this does not decode.
+pub fn parse_registration_failed(frame: &[u8]) -> Result<RegistrationFailure, SitError> {
+    expect_message(
+        frame,
+        &[(msg_id::REGISTRATION_FAILED, msg_type::INDICATION)],
+    )?;
+    // The adapter requires a frame long enough to hold the additional cause.
+    if frame.len() <= 0x10 {
+        return Err(SitError::Truncated);
+    }
+
+    // Domain byte -> AOSP Domain bitfield (CS = 1, PS = 2), via the vendor's
+    // 3-entry table at .rodata 0x2aafc = {3, 1, 2} indexed by `byte - 1`.
+    let domain = match frame[0x0e] {
+        1 => 3,
+        2 => 1,
+        3 => 2,
+        _ => 0,
+    };
+    let optional = |b: u8| if b == 0xff { None } else { Some(b) };
+
+    Ok(RegistrationFailure {
+        plmn: read_plmn(&frame[8..0x0e]),
+        circuit_switched: domain & 1 != 0,
+        packet_switched: domain & 2 != 0,
+        cause: optional(frame[0x0f]),
+        additional_cause: optional(frame[0x10]),
+    })
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Operator {
     pub plmn: String,
@@ -163,5 +233,72 @@ mod tests {
         // still malformed (header + 4-byte status, nothing at plmn_off = 12).
         let resp = [0x01, 0x00, 0x02, 0x07, 0x0c, 0x00, 0x00, 0x00, 0, 0, 0, 0];
         assert!(matches!(parse_operator(&resp), Err(SitError::Malformed(_))));
+    }
+
+    /// A `REGISTRATION_FAILED` carrying `plmn`, `domain` and `cause`. The real
+    /// frames are 299 bytes, all but the first 17 being a CellIdentity this does
+    /// not read.
+    fn reject(plmn: &[u8; 6], domain: u8, cause: u8, additional: u8) -> Vec<u8> {
+        let mut f = vec![0u8; 299];
+        f[0] = msg_type::INDICATION;
+        f[2..4].copy_from_slice(&msg_id::REGISTRATION_FAILED.to_le_bytes());
+        let len = f.len() as u16;
+        f[4..6].copy_from_slice(&len.to_le_bytes());
+        f[8..0x0e].copy_from_slice(plmn);
+        f[0x0e] = domain;
+        f[0x0f] = cause;
+        f[0x10] = additional;
+        f
+    }
+
+    /// The burst this hardware produced on a boot that would not attach: the
+    /// home network refusing a combined attach and then the PS-only retry, both
+    /// with cause 10.
+    #[test]
+    fn the_home_network_refusing_an_attach_decodes() {
+        let combined = parse_registration_failed(&reject(b"26203#", 1, 10, 0)).unwrap();
+        assert_eq!(combined.plmn, "26203");
+        assert!(combined.circuit_switched && combined.packet_switched);
+        assert_eq!(combined.cause, Some(10));
+        assert_eq!(combined.additional_cause, Some(0));
+        assert!(combined.is_retryable(), "cause 10 means attach again");
+
+        let ps_only = parse_registration_failed(&reject(b"26203#", 3, 10, 0)).unwrap();
+        assert!(!ps_only.circuit_switched && ps_only.packet_switched);
+        assert!(ps_only.is_retryable());
+
+        let cs_only = parse_registration_failed(&reject(b"26202#", 2, 15, 0)).unwrap();
+        assert!(cs_only.circuit_switched && !cs_only.packet_switched);
+    }
+
+    /// The causes from the downstream corpus. Neither is worth retrying: 11
+    /// writes the forbidden-PLMN list, 15 is answered by cell reselection.
+    #[test]
+    fn a_permanent_refusal_is_not_retryable() {
+        for (plmn, cause) in [(b"26223#", 11u8), (b"26202#", 15), (b"26201#", 15)] {
+            let f = parse_registration_failed(&reject(plmn, 1, cause, 0)).unwrap();
+            assert_eq!(f.cause, Some(cause));
+            assert!(!f.is_retryable(), "cause {cause} must not be retried");
+        }
+    }
+
+    #[test]
+    fn an_absent_cause_reads_as_absent_not_as_255() {
+        let f = parse_registration_failed(&reject(b"26203#", 1, 0xff, 0xff)).unwrap();
+        assert_eq!(f.cause, None);
+        assert_eq!(f.additional_cause, None);
+        assert!(!f.is_retryable());
+    }
+
+    #[test]
+    fn a_frame_too_short_for_the_causes_is_rejected() {
+        let mut f = reject(b"26203#", 1, 10, 0);
+        f.truncate(0x10);
+        let len = f.len() as u16;
+        f[4..6].copy_from_slice(&len.to_le_bytes());
+        assert!(matches!(
+            parse_registration_failed(&f),
+            Err(SitError::Truncated)
+        ));
     }
 }
