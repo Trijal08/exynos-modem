@@ -95,6 +95,15 @@ pub fn build_set_initial_attach_apn(
 /// `pdp` is the requested PDP type at `@0xda`; the CP answers with the family it
 /// actually granted, which can be narrower (an IPv4v6 request on an IPv4-only
 /// APN comes back `addr_type = 1`).
+///
+/// The tail from `@0x105` is the traffic-descriptor block that
+/// `ProtocolPsBuilder::FillSliceInfo` writes, and leaving it zero is not
+/// neutral. `@0x105` is `matchAllRuleAllowed` -- the builder names it in its own
+/// log line -- and a zero there tells the CP it may *not* fall back on the
+/// catch-all URSP rule. With no attach APN there is nothing else to match, so
+/// the CP refuses the call with `MATCH_ALL_RULE_NOT_ALLOWED` (2253) and returns
+/// no address at all. All 44 captured downstream requests send 1 here, a
+/// `td_mask` of 2 (a DNN follows) and the APN again as that DNN.
 pub fn build_setup_data_call(token: u16, apn: &str, pdp: PdpType) -> Result<Vec<u8>, SitError> {
     let mut body = vec![0u8; 975];
     body[4] = 1;
@@ -106,6 +115,9 @@ pub fn build_setup_data_call(token: u16, apn: &str, pdp: PdpType) -> Result<Vec<
     body[237] = 2;
     body[244..248].fill(0xff);
     body[249..253].fill(0xff);
+    body[253] = 1; // @0x105 match_all_rule_allowed
+    body[254] = 2; // @0x106 td_mask: a DNN follows
+    copy_apn(&mut body[258..359], apn)?; // @0x10a DNN, the APN again
     Ok(frame_header(msg_id::SETUP_DATA_CALL, token, &body))
 }
 
@@ -269,6 +281,10 @@ mod tests {
         assert_eq!(setup[0xf1], 7);
         assert_eq!(setup[0xfc], 0xff);
         assert_eq!(setup[0x101], 0xff);
+        // The traffic descriptor: without these the CP answers 2253.
+        assert_eq!(setup[0x105], 1);
+        assert_eq!(u32::from_le_bytes(setup[0x106..0x10a].try_into().unwrap()), 2);
+        assert_eq!(&setup[0x10a..0x112], b"internet");
 
         let deact = build_deactivate_data_call(4, 1, DeactReason::Normal);
         assert_eq!(deact.len(), 14);
