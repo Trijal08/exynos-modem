@@ -1,4 +1,5 @@
-//! Equipment identity: the `GET_IMEI` (0x0401) response.
+//! Equipment identity and version: the `GET_IMEI` (0x0401) and
+//! `GET_BASE_BAND_VERSION` (0x0901) responses.
 //!
 //! The CP keeps the IMEI itself, so this is a local read rather than anything
 //! that reaches the network. The request is the plain 12-byte query
@@ -14,6 +15,9 @@
 //! `research/sit-protocol.md`.
 
 use crate::{expect_ok_response, msg_id, SitError};
+
+/// Selector asking for every version field. Downstream sends nothing else.
+pub const VERSION_ALL_FIELDS: u8 = 0xff;
 
 /// Offset of the length byte: immediately after the response's status word.
 const LEN_OFFSET: usize = 12;
@@ -111,5 +115,133 @@ mod tests {
         let mut failed = captured();
         failed[10] = 2; // the CP's status byte: GENERIC_FAILURE
         assert!(matches!(parse_imei(&failed), Err(SitError::CpStatus(2))));
+    }
+}
+
+/// The CP's version block, as `GET_BASE_BAND_VERSION` (0x0901) reports it.
+///
+/// Each field is `None` when the CP's validity mask says it is absent. A field
+/// the CP has never been provisioned with reads as present but empty, or (for
+/// the model) as the literal `UNKN`, which is what this device does and what
+/// downstream sees on it too.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BaseBandVersion {
+    /// The CP firmware build, e.g. `g5300t-<date>-<date>-B-<n>`. This is the
+    /// same string the AT service answers `+CGMR` with.
+    pub sw_ver: Option<String>,
+    pub hw_ver: Option<String>,
+    pub rf_cal_date: Option<String>,
+    pub prod_code: Option<String>,
+    /// Provisioned model id, `UNKN` on parts that never got one.
+    pub model_id: Option<String>,
+    /// The baseband part, e.g. `5300`. The only field that distinguishes one
+    /// Shannon modem from another, so it is what a model string is built from.
+    pub cp_chipset: Option<String>,
+}
+
+/// Fields of the 0x0901 response, from `ProtocolMiscVersionAdapter` in the
+/// downstream protocol library. Offsets are frame offsets; each size is the gap
+/// to the next accessor.
+const VERSION_FIELDS: &[(usize, usize)] = &[
+    (0x0d, 0x2d - 0x0d), // sw_ver
+    (0x2d, 0x4d - 0x2d), // hw_ver
+    (0x4d, 0x6d - 0x4d), // rf_cal_date
+    (0x6d, 0x8d - 0x6d), // prod_code
+    (0x8d, 0x9e - 0x8d), // model_id
+    (0x106, 21),         // cp_chipset: last accessor, size from the wire
+];
+/// Offset of the validity mask.
+const VERSION_MASK: usize = 0x0c;
+
+/// Read one NUL-terminated ASCII field, or `None` when it is empty.
+fn version_field(frame: &[u8], off: usize, size: usize) -> Option<String> {
+    let raw = frame.get(off..off + size)?;
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let s = std::str::from_utf8(&raw[..end]).ok()?.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Parse a `GET_BASE_BAND_VERSION` (0x0901) response.
+///
+/// The request must carry a selector at `@12` -- build it with
+/// [`crate::build_get_base_band_version`]. Asking with a short frame, so that
+/// the selector is missing, returns a partially filled block with a mask that
+/// varies between identical requests; that is the CP answering a request for
+/// nothing, not a half-initialised modem.
+///
+/// `mask @0x0c` is a per-field validity bitmap. Only two bits are pinned --
+/// `0x80` for `cp_chipset` and `0x10` for `model_id` -- because a correct
+/// request returns `0xff` and never varies. Rather than guess the rest, a field
+/// is reported when it is non-empty, which agrees with the mask on every frame
+/// seen and degrades safely if a bit assignment is wrong.
+pub fn parse_base_band_version(frame: &[u8]) -> Result<BaseBandVersion, SitError> {
+    expect_ok_response(frame, msg_id::GET_BASE_BAND_VERSION)?;
+    if frame.len() <= VERSION_MASK {
+        return Err(SitError::Truncated);
+    }
+
+    let mut f = VERSION_FIELDS
+        .iter()
+        .map(|&(off, size)| version_field(frame, off, size));
+    Ok(BaseBandVersion {
+        sw_ver: f.next().flatten(),
+        hw_ver: f.next().flatten(),
+        rf_cal_date: f.next().flatten(),
+        prod_code: f.next().flatten(),
+        model_id: f.next().flatten(),
+        cp_chipset: f.next().flatten(),
+    })
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    /// The live response, trimmed to the fields this parses.
+    fn captured() -> Vec<u8> {
+        let mut f = vec![0u8; 333];
+        f[..8].copy_from_slice(&[1, 0, 0x01, 0x09, 77, 1, 1, 0]);
+        f[VERSION_MASK] = 0xff;
+        let sw = b"g5300t-250909-251024-B-14326967";
+        f[0x0d..0x0d + sw.len()].copy_from_slice(sw);
+        f[0x2d] = b'2';
+        f[0x8d..0x8d + 4].copy_from_slice(b"UNKN");
+        f[0x106..0x106 + 4].copy_from_slice(b"5300");
+        f
+    }
+
+    #[test]
+    fn version_from_captured_response() {
+        let v = parse_base_band_version(&captured()).unwrap();
+        assert_eq!(v.sw_ver.as_deref(), Some("g5300t-250909-251024-B-14326967"));
+        assert_eq!(v.hw_ver.as_deref(), Some("2"));
+        assert_eq!(v.model_id.as_deref(), Some("UNKN"));
+        assert_eq!(v.cp_chipset.as_deref(), Some("5300"));
+        assert_eq!(v.rf_cal_date, None);
+        assert_eq!(v.prod_code, None);
+    }
+
+    #[test]
+    fn an_empty_block_yields_no_fields() {
+        let mut f = captured();
+        f[0x0d..].fill(0);
+        let v = parse_base_band_version(&f).unwrap();
+        assert_eq!(v, BaseBandVersion::default());
+    }
+
+    #[test]
+    fn short_and_mismatched_frames_are_errors() {
+        let short = [1, 0, 0x01, 0x09, 12, 0, 1, 0, 0, 0, 0, 0];
+        assert!(matches!(
+            parse_base_band_version(&short),
+            Err(SitError::Truncated)
+        ));
+
+        let mut failed = captured();
+        failed[10] = 2;
+        assert!(matches!(
+            parse_base_band_version(&failed),
+            Err(SitError::CpStatus(2))
+        ));
     }
 }

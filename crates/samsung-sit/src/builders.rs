@@ -167,6 +167,18 @@ pub fn build_query(id: u16, token: u16) -> Vec<u8> {
     frame_header(id, token, &[0u8; 4])
 }
 
+/// `GET_BASE_BAND_VERSION` (0x0901), 13 bytes: `u32 rsvd @8`, `u8 selector @12`.
+///
+/// The selector is not optional. A bare 12-byte query leaves it off and the CP
+/// answers a partially filled block whose validity mask varies between
+/// identical requests; downstream always sends
+/// [`crate::VERSION_ALL_FIELDS`] and always gets a complete one back.
+pub fn build_get_base_band_version(token: u16, selector: u8) -> Vec<u8> {
+    let mut body = [0u8; 5];
+    body[4] = selector;
+    frame_header(msg_id::GET_BASE_BAND_VERSION, token, &body)
+}
+
 pub fn build_set_radio_power(token: u16, state: RadioState) -> Vec<u8> {
     let mut body = [0u8; 10];
     le32(&mut body, 4, state as u32);

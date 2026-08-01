@@ -43,6 +43,17 @@
 #define SAMSUNG_SIT_MAX_SMSC_LEN 12
 
 /*
+ Size of each string field in a [`SamsungSitBaseBandVersion`], the longest
+ the 0x0901 block carries plus a NUL.
+ */
+#define SAMSUNG_SIT_MAX_VERSION_FIELD 33
+
+/*
+ Selector asking 0x0901 for every field; the only one downstream sends.
+ */
+#define SAMSUNG_SIT_VERSION_ALL_FIELDS 255
+
+/*
  Buffer a caller must provide to `samsung_sit_parse_imei`.
  */
 #define SAMSUNG_SIT_MAX_IMEI_LEN 15
@@ -177,6 +188,19 @@ typedef struct {
     uint8_t lte;
     uint8_t nr;
 } SamsungSitNetworkGenerations;
+
+/*
+ The CP's version block. Every field is a NUL-terminated string, empty when
+ the CP does not report it.
+ */
+typedef struct {
+    char sw_ver[SAMSUNG_SIT_MAX_VERSION_FIELD];
+    char hw_ver[SAMSUNG_SIT_MAX_VERSION_FIELD];
+    char rf_cal_date[SAMSUNG_SIT_MAX_VERSION_FIELD];
+    char prod_code[SAMSUNG_SIT_MAX_VERSION_FIELD];
+    char model_id[SAMSUNG_SIT_MAX_VERSION_FIELD];
+    char cp_chipset[SAMSUNG_SIT_MAX_VERSION_FIELD];
+} SamsungSitBaseBandVersion;
 
 typedef struct {
     uint8_t app_type;
@@ -508,6 +532,15 @@ SamsungSitStatus samsung_sit_build_request(uint16_t id,
                                            uint8_t **out,
                                            size_t *out_len);
 
+/*
+ Build `GET_BASE_BAND_VERSION` (0x0901). The selector is mandatory; pass
+ SAMSUNG_SIT_VERSION_ALL_FIELDS unless there is a reason not to.
+ */
+SamsungSitStatus samsung_sit_build_get_base_band_version(uint16_t token,
+                                                         uint8_t selector,
+                                                         uint8_t **out,
+                                                         size_t *out_len);
+
 SamsungSitStatus samsung_sit_build_query(uint16_t id,
                                          uint16_t token,
                                          uint8_t **out,
@@ -756,6 +789,14 @@ SamsungSitStatus samsung_sit_build_sim_io(uint16_t token,
                                           size_t aid_len,
                                           uint8_t **out,
                                           size_t *out_len);
+
+/*
+ Parse a `GET_BASE_BAND_VERSION` (0x0901) response. Fields the CP does not
+ report come back as empty strings rather than as an error.
+ */
+SamsungSitStatus samsung_sit_parse_base_band_version(const uint8_t *data,
+                                                     size_t len,
+                                                     SamsungSitBaseBandVersion *out);
 
 /*
  Parse a `QUERY_NETWORK_SELECTION_MODE` (0x0703) response: whether the CP is

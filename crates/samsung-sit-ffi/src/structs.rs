@@ -6,14 +6,15 @@ use core::ffi::c_char;
 
 use samsung_sit::{
     Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, EfStructure, FileControlParameters,
-    IpPair, NetworkGenerations, NetworkSelectionMode, NitzTime, Operator, RadioState,
+    BaseBandVersion, IpPair, NetworkGenerations, NetworkSelectionMode, NitzTime, Operator,
+    RadioState,
     Registration, RegistrationFailure,
     ScannedNetwork, Signal, SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver,
 };
 
 use crate::{
     SamsungSitNetworkSelectionMode, SamsungSitRadioState, MAX_APPS, MAX_PORTS,
-    MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU,
+    MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU, MAX_VERSION_FIELD,
 };
 
 /// Copy `s` into a fixed NUL-terminated C buffer, truncating to fit.
@@ -23,6 +24,42 @@ fn copy_cstr(dst: &mut [c_char], s: &str) {
     let n = bytes.len().min(dst.len() - 1);
     for (d, &b) in dst.iter_mut().zip(&bytes[..n]) {
         *d = b as c_char;
+    }
+}
+
+/// The CP's version block. Every field is a NUL-terminated string, empty when
+/// the CP does not report it.
+#[repr(C)]
+pub struct SamsungSitBaseBandVersion {
+    pub sw_ver: [c_char; MAX_VERSION_FIELD],
+    pub hw_ver: [c_char; MAX_VERSION_FIELD],
+    pub rf_cal_date: [c_char; MAX_VERSION_FIELD],
+    pub prod_code: [c_char; MAX_VERSION_FIELD],
+    pub model_id: [c_char; MAX_VERSION_FIELD],
+    pub cp_chipset: [c_char; MAX_VERSION_FIELD],
+}
+
+impl From<BaseBandVersion> for SamsungSitBaseBandVersion {
+    fn from(v: BaseBandVersion) -> Self {
+        let mut out = Self {
+            sw_ver: [0; MAX_VERSION_FIELD],
+            hw_ver: [0; MAX_VERSION_FIELD],
+            rf_cal_date: [0; MAX_VERSION_FIELD],
+            prod_code: [0; MAX_VERSION_FIELD],
+            model_id: [0; MAX_VERSION_FIELD],
+            cp_chipset: [0; MAX_VERSION_FIELD],
+        };
+        for (dst, src) in [
+            (&mut out.sw_ver, v.sw_ver),
+            (&mut out.hw_ver, v.hw_ver),
+            (&mut out.rf_cal_date, v.rf_cal_date),
+            (&mut out.prod_code, v.prod_code),
+            (&mut out.model_id, v.model_id),
+            (&mut out.cp_chipset, v.cp_chipset),
+        ] {
+            copy_cstr(dst, src.as_deref().unwrap_or(""));
+        }
+        out
     }
 }
 

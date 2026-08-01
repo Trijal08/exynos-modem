@@ -48,6 +48,13 @@ pub const MAX_APPS: usize = 8;
 pub const MAX_SMSC_LEN: usize = 12;
 const _: () = assert!(MAX_SMSC_LEN == samsung_sit::MAX_SMSC_LEN);
 
+/// Size of each string field in a [`SamsungSitBaseBandVersion`], the longest
+/// the 0x0901 block carries plus a NUL.
+pub const MAX_VERSION_FIELD: usize = 33;
+/// Selector asking 0x0901 for every field; the only one downstream sends.
+pub const VERSION_ALL_FIELDS: u8 = 0xff;
+const _: () = assert!(VERSION_ALL_FIELDS == samsung_sit::VERSION_ALL_FIELDS);
+
 /// Buffer a caller must provide to `samsung_sit_parse_imei`.
 pub const MAX_IMEI_LEN: usize = 15;
 const _: () = assert!(MAX_IMEI_LEN == samsung_sit::MAX_IMEI_LEN);

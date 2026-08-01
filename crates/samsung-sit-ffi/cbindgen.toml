@@ -34,6 +34,8 @@ header = """/* SPDX-License-Identifier: GPL-2.0-or-later */
 "MAX_SMS_PDU" = "SAMSUNG_SIT_MAX_SMS_PDU"
 "MAX_SMSC_LEN" = "SAMSUNG_SIT_MAX_SMSC_LEN"
 "MAX_IMEI_LEN" = "SAMSUNG_SIT_MAX_IMEI_LEN"
+"MAX_VERSION_FIELD" = "SAMSUNG_SIT_MAX_VERSION_FIELD"
+"VERSION_ALL_FIELDS" = "SAMSUNG_SIT_VERSION_ALL_FIELDS"
 
 [enum]
 rename_variants = "QualifiedScreamingSnakeCase"

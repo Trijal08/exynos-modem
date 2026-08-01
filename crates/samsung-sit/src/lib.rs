@@ -31,7 +31,8 @@ mod uicc;
 
 pub use builders::{
     build_carrier_manifest, build_deactivate_data_call, build_device_info,
-    build_get_data_call_list, build_oem_config, build_query, build_set_ap_system_time,
+    build_get_base_band_version, build_get_data_call_list, build_oem_config, build_query,
+    build_set_ap_system_time,
     build_set_data_profile, build_set_fast_dormancy_info, build_set_indication_filter,
     build_set_initial_attach_apn, build_set_logical_slot_mapping, build_set_modem_config,
     build_set_preferred_modem, build_set_radio_power, build_set_screen_state,
@@ -46,7 +47,9 @@ pub use cell_info::{
     CellInfoLte, CellInfoNr, CellInfoWcdma,
 };
 pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair};
-pub use identity::{parse_imei, MAX_IMEI_LEN};
+pub use identity::{
+    parse_base_band_version, parse_imei, BaseBandVersion, MAX_IMEI_LEN, VERSION_ALL_FIELDS,
+};
 pub use network::{
     build_get_allowed_network_type_bitmap, build_set_allowed_network_type_bitmap,
     build_set_network_selection_auto, build_set_network_selection_manual, build_start_network_scan,
@@ -124,6 +127,7 @@ pub mod msg_id {
     pub const SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
     pub const SET_LOGICAL_SLOT_MAPPING: u16 = 0x0250;
     pub const GET_IMEI: u16 = 0x0401;
+    pub const GET_BASE_BAND_VERSION: u16 = 0x0901;
     pub const SETUP_DATA_CALL: u16 = 0x0600;
     pub const DEACTIVATE_DATA_CALL: u16 = 0x0601;
     pub const GET_DATA_CALL_LIST: u16 = 0x0602;

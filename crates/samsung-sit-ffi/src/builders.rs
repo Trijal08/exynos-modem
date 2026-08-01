@@ -77,6 +77,18 @@ pub unsafe extern "C" fn samsung_sit_build_request(
     emit_bytes(frame, out, out_len)
 }
 
+/// Build `GET_BASE_BAND_VERSION` (0x0901). The selector is mandatory; pass
+/// SAMSUNG_SIT_VERSION_ALL_FIELDS unless there is a reason not to.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_get_base_band_version(
+    token: u16,
+    selector: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_bytes(sit::build_get_base_band_version(token, selector), out, out_len)
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_query(
     id: u16,

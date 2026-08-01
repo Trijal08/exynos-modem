@@ -5,7 +5,7 @@
 use samsung_sit::{self as sit, SitError};
 
 use crate::{
-    in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
+    in_slice, status_from_err, SamsungSitBaseBandVersion, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
     SamsungSitCellInfoNr, SamsungSitDataCall, SamsungSitFileControlParameters,
     SamsungSitNetworkGenerations, SamsungSitNetworkSelectionMode, SamsungSitNitzTime,
     SamsungSitOperator, SamsungSitRadioState,
@@ -35,6 +35,17 @@ unsafe fn fill<T, U: From<T>>(
         }
         Err(e) => status_from_err(&e),
     }
+}
+
+/// Parse a `GET_BASE_BAND_VERSION` (0x0901) response. Fields the CP does not
+/// report come back as empty strings rather than as an error.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_base_band_version(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitBaseBandVersion,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_base_band_version)
 }
 
 /// Parse a `QUERY_NETWORK_SELECTION_MODE` (0x0703) response: whether the CP is
