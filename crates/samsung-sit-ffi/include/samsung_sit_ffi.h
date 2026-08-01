@@ -791,6 +791,14 @@ SamsungSitStatus samsung_sit_build_sim_io(uint16_t token,
                                           size_t *out_len);
 
 /*
+ Parse a `GET_RC_NETWORK_TYPE` (0x0718) response: the generations the modem
+ has, as opposed to the ones it is currently allowed to use.
+ */
+SamsungSitStatus samsung_sit_parse_radio_capability(const uint8_t *data,
+                                                    size_t len,
+                                                    SamsungSitNetworkGenerations *out);
+
+/*
  Parse a `GET_BASE_BAND_VERSION` (0x0901) response. Fields the CP does not
  report come back as empty strings rather than as an error.
  */

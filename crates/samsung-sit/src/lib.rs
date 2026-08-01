@@ -55,6 +55,7 @@ pub use network::{
     build_set_network_selection_auto, build_set_network_selection_manual, build_start_network_scan,
     build_stop_network_scan, parse_allowed_network_type_bitmap, parse_net_scan_result,
     parse_network_selection_manual_ack, parse_network_selection_mode, parse_ps_service,
+    parse_radio_capability,
     NetworkGenerations, NetworkSelectionMode, ScannedNetwork, SCAN_RAT_LTE,
 };
 pub use radio::{parse_radio_state, RadioState};
@@ -141,6 +142,7 @@ pub mod msg_id {
     pub const QUERY_NETWORK_SELECTION_MODE: u16 = 0x0703;
     pub const SET_NETWORK_SELECTION_AUTO: u16 = 0x0704;
     pub const SET_NETWORK_SELECTION_MANUAL: u16 = 0x0705;
+    pub const GET_RADIO_CAPABILITY: u16 = 0x0718;
     pub const GET_CELL_INFO_LIST: u16 = 0x070c;
     pub const SERVING_NETWORK: u16 = 0x070e;
     pub const GET_PS_SERVICE: u16 = 0x0711;

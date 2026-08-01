@@ -37,6 +37,17 @@ unsafe fn fill<T, U: From<T>>(
     }
 }
 
+/// Parse a `GET_RC_NETWORK_TYPE` (0x0718) response: the generations the modem
+/// has, as opposed to the ones it is currently allowed to use.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_radio_capability(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitNetworkGenerations,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_radio_capability)
+}
+
 /// Parse a `GET_BASE_BAND_VERSION` (0x0901) response. Fields the CP does not
 /// report come back as empty strings rather than as an error.
 #[no_mangle]

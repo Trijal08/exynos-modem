@@ -168,6 +168,23 @@ impl NetworkGenerations {
     }
 }
 
+/// Parse a `GET_RC_NETWORK_TYPE` (0x0718) response: which radio generations the
+/// modem *has*, as opposed to which it is currently permitted to use.
+///
+/// Same bitmap space as `GET_ALLOWED_NETWORK_TYPE_BITMAP`, but it names one
+/// representative bit per generation rather than expanding every technology:
+/// `0x00040288` on a part that does GSM, UMTS, LTE and NR, where the allowed
+/// bitmap's own "everything" is `0x000403fe`. [`NetworkGenerations::from_bitmap`]
+/// tests each group for any bit, so it reads both encodings.
+///
+/// Confirmed a capability rather than a setting by restricting the modem to 2G
+/// on hardware: `0x0750` went to `0x00000206` and `0x070b` to `0x00000001`,
+/// while this stayed `0x00040288`.
+pub fn parse_radio_capability(frame: &[u8]) -> Result<NetworkGenerations, SitError> {
+    expect_ok_response(frame, msg_id::GET_RADIO_CAPABILITY)?;
+    Ok(NetworkGenerations::from_bitmap(le32(frame, 12)?))
+}
+
 /// Build a `GET_ALLOWED_NETWORK_TYPE_BITMAP` (0x0750) request: a bare query.
 pub fn build_get_allowed_network_type_bitmap(token: u16) -> Vec<u8> {
     crate::build_query(msg_id::GET_ALLOWED_NETWORK_TYPE_BITMAP, token)
