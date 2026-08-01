@@ -128,6 +128,14 @@ typedef enum {
 } SamsungSitDeactReason;
 
 /*
+ How the CP is choosing a network: the CP's own numbering.
+ */
+typedef enum {
+    SAMSUNG_SIT_NETWORK_SELECTION_MODE_AUTOMATIC = 0,
+    SAMSUNG_SIT_NETWORK_SELECTION_MODE_MANUAL = 1,
+} SamsungSitNetworkSelectionMode;
+
+/*
  How an elementary file is organised, from a `GET_RESPONSE`.
  */
 typedef enum {
@@ -748,6 +756,14 @@ SamsungSitStatus samsung_sit_build_sim_io(uint16_t token,
                                           size_t aid_len,
                                           uint8_t **out,
                                           size_t *out_len);
+
+/*
+ Parse a `QUERY_NETWORK_SELECTION_MODE` (0x0703) response: whether the CP is
+ choosing a network by itself or has been pinned to one.
+ */
+SamsungSitStatus samsung_sit_parse_network_selection_mode(const uint8_t *data,
+                                                          size_t len,
+                                                          SamsungSitNetworkSelectionMode *out_mode);
 
 SamsungSitStatus samsung_sit_parse_radio_state(const uint8_t *data,
                                                size_t len,

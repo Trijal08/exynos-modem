@@ -7,7 +7,8 @@ use samsung_sit::{self as sit, SitError};
 use crate::{
     in_slice, status_from_err, SamsungSitCall, SamsungSitCarrierSimInfo, SamsungSitCellInfoLte,
     SamsungSitCellInfoNr, SamsungSitDataCall, SamsungSitFileControlParameters,
-    SamsungSitNetworkGenerations, SamsungSitNitzTime, SamsungSitOperator, SamsungSitRadioState,
+    SamsungSitNetworkGenerations, SamsungSitNetworkSelectionMode, SamsungSitNitzTime,
+    SamsungSitOperator, SamsungSitRadioState,
     SamsungSitRegistration, SamsungSitRegistrationFailure, SamsungSitScannedNetwork,
     SamsungSitSignal, SamsungSitSimIoResponse, SamsungSitSimSlotStatus, SamsungSitSimStatus,
     SamsungSitSmsDeliver, SamsungSitStatus,
@@ -34,6 +35,17 @@ unsafe fn fill<T, U: From<T>>(
         }
         Err(e) => status_from_err(&e),
     }
+}
+
+/// Parse a `QUERY_NETWORK_SELECTION_MODE` (0x0703) response: whether the CP is
+/// choosing a network by itself or has been pinned to one.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_network_selection_mode(
+    data: *const u8,
+    len: usize,
+    out_mode: *mut SamsungSitNetworkSelectionMode,
+) -> SamsungSitStatus {
+    fill(data, len, out_mode, sit::parse_network_selection_mode)
 }
 
 #[no_mangle]

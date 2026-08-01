@@ -97,6 +97,14 @@ pub enum SamsungSitRadioState {
     On = 2,
 }
 
+/// How the CP is choosing a network: the CP's own numbering.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SamsungSitNetworkSelectionMode {
+    Automatic = 0,
+    Manual = 1,
+}
+
 /// Address families to ask the network for in a data context. The values are
 /// the CP's own (`IP`, `IPV6`, `IPV4V6`), so they also match the `addr_type` a
 /// data-call response reports back.

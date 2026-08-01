@@ -6,11 +6,15 @@ use core::ffi::c_char;
 
 use samsung_sit::{
     Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, EfStructure, FileControlParameters,
-    IpPair, NetworkGenerations, NitzTime, Operator, RadioState, Registration, RegistrationFailure,
+    IpPair, NetworkGenerations, NetworkSelectionMode, NitzTime, Operator, RadioState,
+    Registration, RegistrationFailure,
     ScannedNetwork, Signal, SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver,
 };
 
-use crate::{SamsungSitRadioState, MAX_APPS, MAX_PORTS, MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU};
+use crate::{
+    SamsungSitNetworkSelectionMode, SamsungSitRadioState, MAX_APPS, MAX_PORTS,
+    MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU,
+};
 
 /// Copy `s` into a fixed NUL-terminated C buffer, truncating to fit.
 fn copy_cstr(dst: &mut [c_char], s: &str) {
@@ -19,6 +23,15 @@ fn copy_cstr(dst: &mut [c_char], s: &str) {
     let n = bytes.len().min(dst.len() - 1);
     for (d, &b) in dst.iter_mut().zip(&bytes[..n]) {
         *d = b as c_char;
+    }
+}
+
+impl From<NetworkSelectionMode> for SamsungSitNetworkSelectionMode {
+    fn from(m: NetworkSelectionMode) -> Self {
+        match m {
+            NetworkSelectionMode::Automatic => Self::Automatic,
+            NetworkSelectionMode::Manual => Self::Manual,
+        }
     }
 }
 
