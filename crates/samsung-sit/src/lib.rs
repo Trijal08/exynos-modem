@@ -28,6 +28,7 @@ mod slot_status;
 mod sms;
 mod time;
 mod uicc;
+mod versions;
 
 pub use builders::{
     build_carrier_manifest, build_deactivate_data_call, build_device_info,
@@ -77,6 +78,9 @@ pub use sms::{
 };
 pub use time::{parse_nitz_time, NitzTime};
 pub use uicc::{parse_file_control_parameters, EfStructure, FileControlParameters};
+pub use versions::{
+    parse_struct_versions, StructVersions, CELL_INFO_VERSION, SIGNAL_STRENGTH_VERSION,
+};
 
 /// Bytes before an *indication*'s payload: type, rfu, id, length, and the two
 /// low bytes of the token slot. A request/response header is really 10 bytes

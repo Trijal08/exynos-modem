@@ -11,7 +11,7 @@ use crate::{
     SamsungSitOperator, SamsungSitRadioState,
     SamsungSitRegistration, SamsungSitRegistrationFailure, SamsungSitScannedNetwork,
     SamsungSitSignal, SamsungSitSimIoResponse, SamsungSitSimSlotStatus, SamsungSitSimStatus,
-    SamsungSitSmsDeliver, SamsungSitStatus,
+    SamsungSitSmsDeliver, SamsungSitStatus, SamsungSitStructVersions,
 };
 
 /// Run parser `f` over `data`/`len` and write `U::from(result)` into `out`.
@@ -57,6 +57,17 @@ pub unsafe extern "C" fn samsung_sit_parse_base_band_version(
     out: *mut SamsungSitBaseBandVersion,
 ) -> SamsungSitStatus {
     fill(data, len, out, sit::parse_base_band_version)
+}
+
+/// Parse a `SET_DEVICE_INFO` (0x0922) response: the struct versions the CP
+/// announces for cell-info, cell-identity and signal-strength.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_struct_versions(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitStructVersions,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_struct_versions)
 }
 
 /// Parse a `QUERY_NETWORK_SELECTION_MODE` (0x0703) response: whether the CP is

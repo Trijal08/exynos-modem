@@ -213,6 +213,24 @@ typedef struct {
     char cp_chipset[SAMSUNG_SIT_MAX_VERSION_FIELD];
 } SamsungSitBaseBandVersion;
 
+/*
+ The struct versions the CP announced in its `SET_DEVICE_INFO` reply, with
+ the codec's verdict on each. A version of 0 means the CP did not name that
+ layout, which is not an error and counts as supported: a layout it stays
+ quiet about is one it has made no claim about.
+ */
+typedef struct {
+    uint8_t cell_info;
+    uint8_t cell_identity;
+    uint8_t signal_strength;
+    /*
+     Zero when this codec has no parser for the announced version.
+     */
+    uint8_t cell_info_supported;
+    uint8_t cell_identity_supported;
+    uint8_t signal_strength_supported;
+} SamsungSitStructVersions;
+
 typedef struct {
     uint8_t app_type;
     uint8_t aid_len;
@@ -824,6 +842,14 @@ SamsungSitStatus samsung_sit_parse_radio_capability(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_base_band_version(const uint8_t *data,
                                                      size_t len,
                                                      SamsungSitBaseBandVersion *out);
+
+/*
+ Parse a `SET_DEVICE_INFO` (0x0922) response: the struct versions the CP
+ announces for cell-info, cell-identity and signal-strength.
+ */
+SamsungSitStatus samsung_sit_parse_struct_versions(const uint8_t *data,
+                                                   size_t len,
+                                                   SamsungSitStructVersions *out);
 
 /*
  Parse a `QUERY_NETWORK_SELECTION_MODE` (0x0703) response: whether the CP is

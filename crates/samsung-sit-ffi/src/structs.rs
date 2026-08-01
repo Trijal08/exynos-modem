@@ -9,7 +9,7 @@ use samsung_sit::{
     BaseBandVersion, IpPair, NetworkGenerations, NetworkSelectionMode, NitzTime, Operator,
     RadioState,
     Registration, RegistrationFailure,
-    ScannedNetwork, Signal, SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver,
+    ScannedNetwork, Signal, SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver, StructVersions,
 };
 
 use crate::{
@@ -60,6 +60,34 @@ impl From<BaseBandVersion> for SamsungSitBaseBandVersion {
             copy_cstr(dst, src.as_deref().unwrap_or(""));
         }
         out
+    }
+}
+
+/// The struct versions the CP announced in its `SET_DEVICE_INFO` reply, with
+/// the codec's verdict on each. A version of 0 means the CP did not name that
+/// layout, which is not an error and counts as supported: a layout it stays
+/// quiet about is one it has made no claim about.
+#[repr(C)]
+pub struct SamsungSitStructVersions {
+    pub cell_info: u8,
+    pub cell_identity: u8,
+    pub signal_strength: u8,
+    /// Zero when this codec has no parser for the announced version.
+    pub cell_info_supported: u8,
+    pub cell_identity_supported: u8,
+    pub signal_strength_supported: u8,
+}
+
+impl From<StructVersions> for SamsungSitStructVersions {
+    fn from(v: StructVersions) -> Self {
+        Self {
+            cell_info: v.cell_info.unwrap_or(0),
+            cell_identity: v.cell_identity.unwrap_or(0),
+            signal_strength: v.signal_strength.unwrap_or(0),
+            cell_info_supported: v.cell_info_supported() as u8,
+            cell_identity_supported: v.cell_identity_supported() as u8,
+            signal_strength_supported: v.signal_strength_supported() as u8,
+        }
     }
 }
 
