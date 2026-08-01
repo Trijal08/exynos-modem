@@ -34,6 +34,8 @@ pub enum PdpType {
 /// Radio technology in a data request (`@0x0d`), the same numbering the
 /// registration responses use.
 const RAT_LTE: u8 = 0x0e;
+/// Size of each string field in `SET_DEVICE_INFO`, NUL included.
+pub const DEVICE_INFO_FIELD: usize = 32;
 /// The context id we ask for. `TRACE NEEDED`: this is also the attach
 /// context's, so a second concurrent PDN -- IMS, when VoLTE lands -- will need
 /// a distinct one.
@@ -536,16 +538,32 @@ pub fn build_set_modem_config(token: u16) -> Vec<u8> {
     frame_header(msg_id::SET_MODEM_CONFIG, token, &[0u8; 5])
 }
 
-pub fn build_device_info(token: u16, model: &str, build: &str) -> Result<Vec<u8>, SitError> {
-    if model.len() > 31 {
-        return Err(SitError::ArgTooLong("device model"));
-    }
-    if build.len() > 95 {
-        return Err(SitError::ArgTooLong("device build"));
-    }
+/// `SET_DEVICE_INFO` (0x0922): what the *AP* is, told to the CP.
+///
+/// Three 32-byte NUL-padded fields, confirmed against the corpus: the model at
+/// body+4, the OS build at body+36 and the board codename at body+68 (e.g.
+/// `Pixel 9a` / `BP4A.251205.006` / `tegu`). The build varies between captures,
+/// so the CP takes it as free text.
+///
+/// Each is capped at 31 characters plus a NUL. An earlier version allowed 95
+/// for the build, which would have written straight through the codename field.
+pub fn build_device_info(
+    token: u16,
+    model: &str,
+    build: &str,
+    codename: &str,
+) -> Result<Vec<u8>, SitError> {
     let mut body = vec![0u8; 132];
-    body[4..4 + model.len()].copy_from_slice(model.as_bytes());
-    body[36..36 + build.len()].copy_from_slice(build.as_bytes());
+    for (off, value, what) in [
+        (4usize, model, "device model"),
+        (36, build, "device build"),
+        (68, codename, "device codename"),
+    ] {
+        if value.len() > DEVICE_INFO_FIELD - 1 {
+            return Err(SitError::ArgTooLong(what));
+        }
+        body[off..off + value.len()].copy_from_slice(value.as_bytes());
+    }
     Ok(frame_header(msg_id::DEVICE_INFO, token, &body))
 }
 
@@ -630,10 +648,14 @@ mod tests {
 
     #[test]
     fn config_requests() {
-        let info = build_device_info(2, "Pixel 9a", "TEST.BUILD").unwrap();
+        let info = build_device_info(2, "Pixel 9a", "TEST.BUILD", "tegu").unwrap();
         assert_eq!(info.len(), 140);
         assert_eq!(&info[12..20], b"Pixel 9a");
         assert_eq!(&info[44..54], b"TEST.BUILD");
+        assert_eq!(&info[76..80], b"tegu");
+        // Each field is 31 characters plus a NUL; a longer one used to run
+        // straight through the field after it.
+        assert!(build_device_info(2, "m", &"x".repeat(32), "c").is_err());
 
         let sha1: [u8; 20] = std::array::from_fn(|i| i as u8);
         let manifest = build_carrier_manifest(3, "/vendor/firmware/carrierconfig", &sha1).unwrap();

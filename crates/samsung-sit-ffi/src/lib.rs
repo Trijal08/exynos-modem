@@ -55,6 +55,10 @@ pub const MAX_VERSION_FIELD: usize = 33;
 pub const VERSION_ALL_FIELDS: u8 = 0xff;
 const _: () = assert!(VERSION_ALL_FIELDS == samsung_sit::VERSION_ALL_FIELDS);
 
+/// Size of each string field in `samsung_sit_build_device_info`, NUL included.
+pub const MAX_DEVICE_INFO_FIELD: usize = 32;
+const _: () = assert!(MAX_DEVICE_INFO_FIELD == samsung_sit::DEVICE_INFO_FIELD);
+
 /// Buffer a caller must provide to `samsung_sit_parse_imei`.
 pub const MAX_IMEI_LEN: usize = 15;
 const _: () = assert!(MAX_IMEI_LEN == samsung_sit::MAX_IMEI_LEN);

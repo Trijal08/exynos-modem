@@ -54,6 +54,11 @@
 #define SAMSUNG_SIT_VERSION_ALL_FIELDS 255
 
 /*
+ Size of each string field in `samsung_sit_build_device_info`, NUL included.
+ */
+#define SAMSUNG_SIT_MAX_DEVICE_INFO_FIELD 32
+
+/*
  Buffer a caller must provide to `samsung_sit_parse_imei`.
  */
 #define SAMSUNG_SIT_MAX_IMEI_LEN 15
@@ -628,6 +633,7 @@ SamsungSitStatus samsung_sit_build_set_modem_config(uint16_t token, uint8_t **ou
 SamsungSitStatus samsung_sit_build_device_info(uint16_t token,
                                                const char *model,
                                                const char *build,
+                                               const char *codename,
                                                uint8_t **out,
                                                size_t *out_len);
 

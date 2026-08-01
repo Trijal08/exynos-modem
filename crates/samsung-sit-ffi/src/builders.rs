@@ -310,6 +310,7 @@ pub unsafe extern "C" fn samsung_sit_build_device_info(
     token: u16,
     model: *const c_char,
     build: *const c_char,
+    codename: *const c_char,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
@@ -321,7 +322,15 @@ pub unsafe extern "C" fn samsung_sit_build_device_info(
         Ok(a) => a,
         Err(s) => return s,
     };
-    emit_result(sit::build_device_info(token, model, build), out, out_len)
+    let codename = match cstr(codename) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    emit_result(
+        sit::build_device_info(token, model, build, codename),
+        out,
+        out_len,
+    )
 }
 
 /// `sha1` must point to [`sit::SHA1_LEN`] (20) bytes.
