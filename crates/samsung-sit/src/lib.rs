@@ -169,6 +169,9 @@ pub mod msg_id {
     pub const SET_MODEM_CONFIG: u16 = 0x093f;
     pub const SET_AP_SYSTEM_TIME: u16 = 0x0949;
     pub const GET_NITZ_TIME: u16 = 0x0955;
+    /// The CP pushing a NITZ as it arrives: the `GET_NITZ_TIME` payload with no
+    /// status word, so 33 bytes rather than 37.
+    pub const NITZ_TIME_RECEIVED: u16 = 0x0905;
     /// SMS over IMS: the same three roles as the classic group, used while the
     /// CP is IMS-registered.
     pub const IMS_SEND_SMS: u16 = 0x0d1b;
