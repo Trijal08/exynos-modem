@@ -10,8 +10,8 @@
 //! `@13`. Its two neighbours in the group share that shape --
 //! `0x0402 GET_IMEISV` answers 17 characters (IMEI plus the two software-version
 //! digits) and `0x0403 GET_DEV_ID` concatenates four such fields, IMEI, IMEISV,
-//! ESN and MEID, the last two empty on a device with no CDMA past. Neither is
-//! parsed here because nothing needs them; the layouts are in
+//! ESN and MEID, the last two empty on a device with no CDMA past. `GET_DEV_ID`
+//! is not parsed here because nothing needs it; its layout is in
 //! `research/sit-protocol.md`.
 
 use crate::{expect_ok_response, msg_id, SitError};
@@ -21,13 +21,20 @@ pub const VERSION_ALL_FIELDS: u8 = 0xff;
 
 /// Offset of the length byte: immediately after the response's status word.
 const LEN_OFFSET: usize = 12;
-/// Longest IMEI, so the longest string this field can carry.
+/// Longest IMEI, so the longest string that field can carry.
 pub const MAX_IMEI_LEN: usize = 15;
+/// Longest IMEISV: the whole IMEI, check digit included, plus the two
+/// software-version digits. TS 23.003 6.2.2 replaces the check digit rather
+/// than keeping it, so 16 would be the standard length -- this CP answers 17.
+pub const MAX_IMEISV_LEN: usize = MAX_IMEI_LEN + SOFTWARE_VERSION_LEN;
+/// Digits of software version an IMEISV ends with.
+pub const SOFTWARE_VERSION_LEN: usize = 2;
 
-/// Parse a `GET_IMEI` (0x0401) response.
+/// Read the length-prefixed decimal string the identity responses share:
+/// `u8 len @12`, digits at `@13`.
 ///
 /// `Ok(None)` means the CP answered with an empty field. That happens on a
-/// board whose IMEI has not been provisioned, which is a state to report as
+/// board whose identity has not been provisioned, which is a state to report as
 /// "unknown" rather than to fail on; a short frame or one whose length byte
 /// runs past the end is still an error.
 ///
@@ -35,8 +42,13 @@ pub const MAX_IMEI_LEN: usize = 15;
 /// identifier that reaches ModemManager gets published on D-Bus and folded into
 /// the device identifier, so it is worth refusing a garbage one outright
 /// instead of passing it on.
-pub fn parse_imei(frame: &[u8]) -> Result<Option<String>, SitError> {
-    expect_ok_response(frame, msg_id::GET_IMEI)?;
+fn parse_identity(
+    frame: &[u8],
+    id: u16,
+    max: usize,
+    what: &'static str,
+) -> Result<Option<String>, SitError> {
+    expect_ok_response(frame, id)?;
     if frame.len() <= LEN_OFFSET {
         return Err(SitError::Truncated);
     }
@@ -45,17 +57,39 @@ pub fn parse_imei(frame: &[u8]) -> Result<Option<String>, SitError> {
     if len == 0 {
         return Ok(None);
     }
-    if len > MAX_IMEI_LEN {
-        return Err(SitError::Malformed("IMEI longer than 15 characters"));
+    if len > max {
+        return Err(SitError::Malformed(what));
     }
     let digits = frame
         .get(LEN_OFFSET + 1..LEN_OFFSET + 1 + len)
         .ok_or(SitError::Truncated)?;
     if !digits.iter().all(u8::is_ascii_digit) {
-        return Err(SitError::Malformed("IMEI is not decimal"));
+        return Err(SitError::Malformed(what));
     }
 
     Ok(Some(digits.iter().map(|&b| b as char).collect()))
+}
+
+/// Parse a `GET_IMEI` (0x0401) response.
+pub fn parse_imei(frame: &[u8]) -> Result<Option<String>, SitError> {
+    parse_identity(frame, msg_id::GET_IMEI, MAX_IMEI_LEN, "IMEI")
+}
+
+/// Parse a `GET_IMEISV` (0x0402) response down to the software version: the two
+/// trailing digits, which are the CP firmware's own version number.
+///
+/// This is what `OEM_CONFIG` (0x4605) carries, so it is the only part of the
+/// response anything wants. `Ok(None)` on an unprovisioned CP, as for the IMEI;
+/// an IMEISV too short to hold a version is malformed rather than absent,
+/// because the length byte then contradicts the field it introduces.
+pub fn parse_software_version(frame: &[u8]) -> Result<Option<String>, SitError> {
+    let Some(imeisv) = parse_identity(frame, msg_id::GET_IMEISV, MAX_IMEISV_LEN, "IMEISV")? else {
+        return Ok(None);
+    };
+    if imeisv.len() <= SOFTWARE_VERSION_LEN {
+        return Err(SitError::Malformed("IMEISV carries no software version"));
+    }
+    Ok(Some(imeisv[imeisv.len() - SOFTWARE_VERSION_LEN..].to_string()))
 }
 
 #[cfg(test)]
@@ -115,6 +149,61 @@ mod tests {
         let mut failed = captured();
         failed[10] = 2; // the CP's status byte: GENERIC_FAILURE
         assert!(matches!(parse_imei(&failed), Err(SitError::CpStatus(2))));
+    }
+
+    /// The live `GET_IMEISV` response, with the IMEI half replaced by the same
+    /// test value: 17 digits in a 22-byte payload, the last two the software
+    /// version this CP's firmware carries.
+    fn captured_imeisv() -> [u8; 30] {
+        let mut f = [0u8; 30];
+        f[..8].copy_from_slice(&[1, 0, 0x02, 0x04, 30, 0, 1, 0]);
+        f[12] = 17;
+        f[13..30].copy_from_slice(b"49015420323751833");
+        f
+    }
+
+    #[test]
+    fn software_version_is_the_imeisv_tail() {
+        assert_eq!(
+            parse_software_version(&captured_imeisv()).unwrap().unwrap(),
+            "33"
+        );
+    }
+
+    #[test]
+    fn an_unprovisioned_imeisv_is_not_an_error() {
+        let mut f = captured_imeisv();
+        f[12] = 0;
+        assert!(parse_software_version(&f).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_bare_version_without_an_imei_is_malformed() {
+        // A length byte that leaves nothing but the version itself: the field
+        // contradicts what it claims to be, so it is not trusted as a version.
+        let mut f = captured_imeisv();
+        f[12] = 2;
+        assert!(matches!(
+            parse_software_version(&f),
+            Err(SitError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn an_overlong_or_mismatched_imeisv_is_an_error() {
+        let mut too_long = captured_imeisv();
+        too_long[12] = 18;
+        assert!(matches!(
+            parse_software_version(&too_long),
+            Err(SitError::Malformed(_))
+        ));
+
+        // 0x0401 and 0x0402 have the same shape, so the id is the only thing
+        // keeping an IMEI from being read as an IMEISV.
+        assert!(matches!(
+            parse_software_version(&captured()),
+            Err(SitError::UnexpectedMessage { .. })
+        ));
     }
 }
 

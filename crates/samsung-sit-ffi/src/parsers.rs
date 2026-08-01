@@ -162,6 +162,35 @@ pub unsafe extern "C" fn samsung_sit_parse_imei(
     }
 }
 
+/// Read the CP firmware's software version out of a `GET_IMEISV` (0x0402)
+/// reply: the two trailing digits, into `out`/`out_len`, which must have room
+/// for SAMSUNG_SIT_SOFTWARE_VERSION_LEN bytes. An unprovisioned CP is *not* an
+/// error: it comes back as `out_len == 0`.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_software_version(
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    if out.is_null() || out_len.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let buf = match in_slice(data, len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    match sit::parse_software_version(buf) {
+        Ok(version) => {
+            let version = version.unwrap_or_default();
+            core::ptr::copy_nonoverlapping(version.as_ptr(), out, version.len());
+            out_len.write(version.len());
+            SamsungSitStatus::Ok
+        }
+        Err(e) => status_from_err(&e),
+    }
+}
+
 /// Parse the File Control Parameters a `SIM_IO` GET_RESPONSE returned: the
 /// file's structure, size and (for a record file) record geometry. `data`/`len`
 /// are the response's *payload*, not a SIT frame.

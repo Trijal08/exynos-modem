@@ -48,7 +48,8 @@ pub use cell_info::{
 };
 pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair};
 pub use identity::{
-    parse_base_band_version, parse_imei, BaseBandVersion, MAX_IMEI_LEN, VERSION_ALL_FIELDS,
+    parse_base_band_version, parse_imei, parse_software_version, BaseBandVersion, MAX_IMEI_LEN,
+    MAX_IMEISV_LEN, SOFTWARE_VERSION_LEN, VERSION_ALL_FIELDS,
 };
 pub use network::{
     build_get_allowed_network_type_bitmap, build_set_allowed_network_type_bitmap,
@@ -128,6 +129,7 @@ pub mod msg_id {
     pub const SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
     pub const SET_LOGICAL_SLOT_MAPPING: u16 = 0x0250;
     pub const GET_IMEI: u16 = 0x0401;
+    pub const GET_IMEISV: u16 = 0x0402;
     pub const GET_BASE_BAND_VERSION: u16 = 0x0901;
     pub const SETUP_DATA_CALL: u16 = 0x0600;
     pub const DEACTIVATE_DATA_CALL: u16 = 0x0601;

@@ -5,7 +5,7 @@ use binrw::{io::Cursor, BinWrite};
 
 use crate::{
     frame_header, msg_id, RadioState, SitError, MAX_APN_LEN, MAX_CREDENTIAL_LEN, MAX_SLOTS,
-    SHA1_LEN,
+    SHA1_LEN, SOFTWARE_VERSION_LEN,
 };
 
 /// A logical-stack -> physical-slot/port mapping entry for `0x0250`.
@@ -529,9 +529,22 @@ pub fn build_set_ap_system_time(
     Ok(frame_header(msg_id::SET_AP_SYSTEM_TIME, token, &body))
 }
 
-pub fn build_oem_config(token: u16) -> Vec<u8> {
-    // Software-version handshake: ASCII "33" @12, constant in the corpus.
-    frame_header(msg_id::OEM_CONFIG, token, &[0, 0, 0, 0, 0x33, 0x33])
+/// `OEM_CONFIG` (0x4605), which the RIL log names `SET_SW_VERSION_NUMBER`: the
+/// CP firmware's two-digit software version as ASCII at `@12`, a 14-byte frame.
+///
+/// It tracks the firmware across the corpus -- `"33"` on the build this device
+/// runs, `"34"` on a newer one -- and the digits are exactly the two
+/// `GET_IMEISV` (0x0402) appends to the IMEI. Read them there rather than
+/// baking in the value one CP build happened to have; see
+/// [`crate::parse_software_version`].
+pub fn build_oem_config(token: u16, software_version: &str) -> Result<Vec<u8>, SitError> {
+    let digits = software_version.as_bytes();
+    if digits.len() != SOFTWARE_VERSION_LEN || !digits.iter().all(u8::is_ascii_digit) {
+        return Err(SitError::ArgOutOfRange("software version"));
+    }
+    let mut body = [0u8; 4 + SOFTWARE_VERSION_LEN];
+    body[4..].copy_from_slice(digits);
+    Ok(frame_header(msg_id::OEM_CONFIG, token, &body))
 }
 
 pub fn build_set_modem_config(token: u16) -> Vec<u8> {
@@ -684,10 +697,15 @@ mod tests {
         );
         assert!(build_set_ap_system_time(0x42, 2026, 0, 8, 15, 38, 12).is_err());
         assert!(build_set_ap_system_time(0x42, 2026, 13, 8, 15, 38, 12).is_err());
+        // Byte-for-byte the captured downstream frame, once the token matches.
         assert_eq!(
-            build_oem_config(0x43),
+            build_oem_config(0x43, "33").unwrap(),
             &[0x00, 0x00, 0x05, 0x46, 0x0e, 0x00, 0x43, 0x00, 0x00, 0x00, 0x00, 0x00, 0x33, 0x33]
         );
+        assert_eq!(build_oem_config(0x43, "34").unwrap()[12..], [0x33, 0x34]);
+        for bad in ["", "3", "333", "3a"] {
+            assert!(build_oem_config(0x43, bad).is_err());
+        }
         assert_eq!(
             build_set_modem_config(0x44),
             &[0x00, 0x00, 0x3f, 0x09, 0x0d, 0x00, 0x44, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]

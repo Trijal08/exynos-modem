@@ -63,6 +63,11 @@ const _: () = assert!(MAX_DEVICE_INFO_FIELD == samsung_sit::DEVICE_INFO_FIELD);
 pub const MAX_IMEI_LEN: usize = 15;
 const _: () = assert!(MAX_IMEI_LEN == samsung_sit::MAX_IMEI_LEN);
 
+/// Buffer a caller must provide to `samsung_sit_parse_software_version`, and
+/// the exact length `samsung_sit_build_oem_config` wants back.
+pub const SOFTWARE_VERSION_LEN: usize = 2;
+const _: () = assert!(SOFTWARE_VERSION_LEN == samsung_sit::SOFTWARE_VERSION_LEN);
+
 /// PDU slot of a [`SamsungSitSmsDeliver`]. Both deliver indications are fixed
 /// frames whose PDU cannot exceed this; a literal so it reaches the header.
 pub const MAX_SMS_PDU: usize = 244;

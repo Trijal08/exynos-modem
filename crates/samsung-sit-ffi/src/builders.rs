@@ -287,13 +287,20 @@ pub unsafe extern "C" fn samsung_sit_build_set_ap_system_time(
     )
 }
 
+/// `software_version` is the CP firmware's two-digit software version, as
+/// `samsung_sit_parse_software_version` reads it out of a `GET_IMEISV` reply.
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_oem_config(
     token: u16,
+    software_version: *const c_char,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
-    emit_bytes(sit::build_oem_config(token), out, out_len)
+    let software_version = match cstr(software_version) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    emit_result(sit::build_oem_config(token, software_version), out, out_len)
 }
 
 #[no_mangle]

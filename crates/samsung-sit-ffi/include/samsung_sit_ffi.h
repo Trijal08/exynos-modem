@@ -64,6 +64,12 @@
 #define SAMSUNG_SIT_MAX_IMEI_LEN 15
 
 /*
+ Buffer a caller must provide to `samsung_sit_parse_software_version`, and
+ the exact length `samsung_sit_build_oem_config` wants back.
+ */
+#define SAMSUNG_SIT_SOFTWARE_VERSION_LEN 2
+
+/*
  PDU slot of a [`SamsungSitSmsDeliver`]. Both deliver indications are fixed
  frames whose PDU cannot exceed this; a literal so it reaches the header.
  */
@@ -626,7 +632,14 @@ SamsungSitStatus samsung_sit_build_set_ap_system_time(uint16_t token,
                                                       uint8_t **out,
                                                       size_t *out_len);
 
-SamsungSitStatus samsung_sit_build_oem_config(uint16_t token, uint8_t **out, size_t *out_len);
+/*
+ `software_version` is the CP firmware's two-digit software version, as
+ `samsung_sit_parse_software_version` reads it out of a `GET_IMEISV` reply.
+ */
+SamsungSitStatus samsung_sit_build_oem_config(uint16_t token,
+                                              const char *software_version,
+                                              uint8_t **out,
+                                              size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_set_modem_config(uint16_t token, uint8_t **out, size_t *out_len);
 
@@ -860,6 +873,17 @@ SamsungSitStatus samsung_sit_parse_imei(const uint8_t *data,
                                         size_t len,
                                         uint8_t *out,
                                         size_t *out_len);
+
+/*
+ Read the CP firmware's software version out of a `GET_IMEISV` (0x0402)
+ reply: the two trailing digits, into `out`/`out_len`, which must have room
+ for SAMSUNG_SIT_SOFTWARE_VERSION_LEN bytes. An unprovisioned CP is *not* an
+ error: it comes back as `out_len == 0`.
+ */
+SamsungSitStatus samsung_sit_parse_software_version(const uint8_t *data,
+                                                    size_t len,
+                                                    uint8_t *out,
+                                                    size_t *out_len);
 
 /*
  Parse the File Control Parameters a `SIM_IO` GET_RESPONSE returned: the
