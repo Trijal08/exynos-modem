@@ -18,6 +18,7 @@ mod builders;
 mod call;
 mod cell_info;
 mod data_call;
+mod identity;
 mod network;
 mod radio;
 mod registration;
@@ -45,6 +46,7 @@ pub use cell_info::{
     CellInfoLte, CellInfoNr, CellInfoWcdma,
 };
 pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair};
+pub use identity::{parse_imei, MAX_IMEI_LEN};
 pub use network::{
     build_get_allowed_network_type_bitmap, build_set_allowed_network_type_bitmap,
     build_set_network_selection_auto, build_set_network_selection_manual, build_start_network_scan,
@@ -121,6 +123,7 @@ pub mod msg_id {
     pub const GET_SIM_SLOT_STATUS: u16 = 0x024d;
     pub const SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
     pub const SET_LOGICAL_SLOT_MAPPING: u16 = 0x0250;
+    pub const GET_IMEI: u16 = 0x0401;
     pub const SETUP_DATA_CALL: u16 = 0x0600;
     pub const DEACTIVATE_DATA_CALL: u16 = 0x0601;
     pub const GET_DATA_CALL_LIST: u16 = 0x0602;

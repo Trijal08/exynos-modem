@@ -100,6 +100,34 @@ pub unsafe extern "C" fn samsung_sit_parse_smsc_address(
     }
 }
 
+/// Parse a `GET_IMEI` (0x0401) reply into `out`/`out_len`, which must have room
+/// for SAMSUNG_SIT_MAX_IMEI_LEN bytes. An unprovisioned IMEI is *not* an error:
+/// it comes back as `out_len == 0`.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_imei(
+    data: *const u8,
+    len: usize,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    if out.is_null() || out_len.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let buf = match in_slice(data, len) {
+        Ok(b) => b,
+        Err(s) => return s,
+    };
+    match sit::parse_imei(buf) {
+        Ok(imei) => {
+            let imei = imei.unwrap_or_default();
+            core::ptr::copy_nonoverlapping(imei.as_ptr(), out, imei.len());
+            out_len.write(imei.len());
+            SamsungSitStatus::Ok
+        }
+        Err(e) => status_from_err(&e),
+    }
+}
+
 /// Parse the File Control Parameters a `SIM_IO` GET_RESPONSE returned: the
 /// file's structure, size and (for a record file) record geometry. `data`/`len`
 /// are the response's *payload*, not a SIT frame.

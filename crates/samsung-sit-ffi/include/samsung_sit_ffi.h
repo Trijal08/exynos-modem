@@ -43,6 +43,11 @@
 #define SAMSUNG_SIT_MAX_SMSC_LEN 12
 
 /*
+ Buffer a caller must provide to `samsung_sit_parse_imei`.
+ */
+#define SAMSUNG_SIT_MAX_IMEI_LEN 15
+
+/*
  PDU slot of a [`SamsungSitSmsDeliver`]. Both deliver indications are fixed
  frames whose PDU cannot exceed this; a literal so it reaches the header.
  */
@@ -774,6 +779,16 @@ SamsungSitStatus samsung_sit_parse_smsc_address(const uint8_t *data,
                                                 size_t len,
                                                 uint8_t *out,
                                                 size_t *out_len);
+
+/*
+ Parse a `GET_IMEI` (0x0401) reply into `out`/`out_len`, which must have room
+ for SAMSUNG_SIT_MAX_IMEI_LEN bytes. An unprovisioned IMEI is *not* an error:
+ it comes back as `out_len == 0`.
+ */
+SamsungSitStatus samsung_sit_parse_imei(const uint8_t *data,
+                                        size_t len,
+                                        uint8_t *out,
+                                        size_t *out_len);
 
 /*
  Parse the File Control Parameters a `SIM_IO` GET_RESPONSE returned: the

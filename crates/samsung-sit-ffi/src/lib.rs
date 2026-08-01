@@ -48,6 +48,10 @@ pub const MAX_APPS: usize = 8;
 pub const MAX_SMSC_LEN: usize = 12;
 const _: () = assert!(MAX_SMSC_LEN == samsung_sit::MAX_SMSC_LEN);
 
+/// Buffer a caller must provide to `samsung_sit_parse_imei`.
+pub const MAX_IMEI_LEN: usize = 15;
+const _: () = assert!(MAX_IMEI_LEN == samsung_sit::MAX_IMEI_LEN);
+
 /// PDU slot of a [`SamsungSitSmsDeliver`]. Both deliver indications are fixed
 /// frames whose PDU cannot exceed this; a literal so it reaches the header.
 pub const MAX_SMS_PDU: usize = 244;
