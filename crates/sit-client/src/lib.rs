@@ -177,6 +177,16 @@ impl SitClient {
         std::mem::take(&mut self.pending)
     }
 
+    /// Send a request without waiting for anything.
+    ///
+    /// For fire-and-forget writes, and for requests whose effect is observed as
+    /// an indication rather than in the response.
+    pub fn send(&mut self, request: &[u8]) -> Result<(), Error> {
+        self.io.write_all(request)?;
+        self.io.flush()?;
+        Ok(())
+    }
+
     /// Send `request` and wait for the response with the same id and token.
     ///
     /// Frames that are not that response are not discarded: indications are

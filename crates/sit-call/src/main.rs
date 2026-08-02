@@ -8,20 +8,23 @@
 // exynos-modem oem.rs). Throwaway bring-up validation; the real orchestration
 // belongs in the ModemManager samsung-sit plugin's Voice interface.
 //
-// The kernel port allows several openers but reads race on one shared rxq, so:
-//   - `dial` / `monitor` / `list` own the reads while they run;
-//   - `answer` / `hangup` are fire-and-forget writes (safe from a second shell
-//     while a `dial`/`monitor` session owns the reads -- their effect shows up
-//     as a state change in that session).
+// Transport is sit-client, so this goes through sit-proxy and no longer races
+// ModemManager (or itself) for frames on the shared rxq. It used to open the
+// device node directly and work around that race by convention -- `dial` /
+// `monitor` / `list` owned the reads while they ran. That convention is gone;
+// several sit-call invocations and MM can now be up at once.
 //
 // It only prints call state and the dialled/connected number, which on a test
 // device is the operator's own subscriber data.
 
 mod voice_hold;
 
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io;
+use std::path::PathBuf;
 use std::process::exit;
+use std::time::Duration;
+
+use sit_client::SitClient;
 
 use samsung_sit::{
     build_answer, build_dial, build_get_call_list, build_hangup, build_query,
@@ -29,52 +32,13 @@ use samsung_sit::{
     parse_registration, RadioState, HEADER_SIZE,
 };
 
-const DEFAULT_PORT: &str = "/dev/wwan0sit0";
-const MAX_MSG: usize = 4096;
+/// How long to wait for a response before giving up.
+const REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Poll slice while following a call; a quiet port between events is normal,
+/// so this is a heartbeat rather than a deadline.
+const SESSION_POLL: Duration = Duration::from_secs(5);
 
 /// Blocking SIT transport over a single WWAN SIT port.
-struct Sit {
-    f: File,
-    token: u16,
-}
-
-impl Sit {
-    fn open(path: &str) -> io::Result<Sit> {
-        let f = OpenOptions::new().read(true).write(true).open(path)?;
-        Ok(Sit { f, token: 1 })
-    }
-
-    fn next_token(&mut self) -> u16 {
-        let t = self.token;
-        self.token = self.token.wrapping_add(1).max(1);
-        t
-    }
-
-    /// Write exactly one frame (the kernel never short-writes a FMT message).
-    fn send(&mut self, msg: &[u8]) -> io::Result<()> {
-        loop {
-            match self.f.write(msg) {
-                Ok(n) if n == msg.len() => return Ok(()),
-                Ok(n) => return Err(io::Error::other(format!("short write {}/{}", n, msg.len()))),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-
-    /// Read exactly one frame into `buf`, returning its length.
-    fn read_frame<'b>(&mut self, buf: &'b mut [u8]) -> io::Result<&'b [u8]> {
-        loop {
-            match self.f.read(buf) {
-                Ok(0) => return Err(io::Error::other("SIT port closed")),
-                Ok(n) => return Ok(&buf[..n]),
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
-        }
-    }
-}
-
 fn frame_id(frame: &[u8]) -> Option<u16> {
     if frame.len() < HEADER_SIZE {
         return None;
@@ -94,18 +58,17 @@ fn status_of(frame: &[u8]) -> Option<u16> {
         .map(|b| u16::from_le_bytes([b[0], b[1]]))
 }
 
-/// Send a request and read frames until its matching response id arrives,
-/// printing any indications seen in between. Returns the response frame.
-fn request_response(sit: &mut Sit, req: &[u8], want_id: u16) -> io::Result<Vec<u8>> {
-    sit.send(req)?;
-    let mut buf = vec![0u8; MAX_MSG];
-    loop {
-        let frame = sit.read_frame(&mut buf)?;
-        if frame_id(frame) == Some(want_id) && frame_type(frame) == msg_type::RESPONSE {
-            return Ok(frame.to_vec());
-        }
-        report(frame);
+/// Send a request and wait for its response, printing any indications that
+/// arrived in the meantime. The client matches on (id, token), where this used
+/// to match on id alone.
+fn request_response(sit: &mut SitClient, req: &[u8], _want_id: u16) -> io::Result<Vec<u8>> {
+    let rsp = sit
+        .command(req, REPLY_TIMEOUT)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    for ind in sit.take_indications() {
+        report(&ind);
     }
+    Ok(rsp)
 }
 
 /// Print the decoded call list, or a compact line for anything else.
@@ -139,21 +102,22 @@ fn report(frame: &[u8]) {
 /// Own the port's reads: print every frame, and re-poll GET_CALL_LIST whenever
 /// the CP announces a state change (CALL_STATE_CHANGED, 0x0009). Runs until the
 /// port closes or the process is killed.
-fn session(sit: &mut Sit) -> io::Result<()> {
-    let mut buf = vec![0u8; MAX_MSG];
+fn session(sit: &mut SitClient) -> io::Result<()> {
     loop {
-        // Read one frame and act; the borrow ends before we touch `sit` again.
-        let is_state_change = {
-            let frame = sit.read_frame(&mut buf)?;
-            if frame_length(frame).is_err() {
-                continue;
-            }
-            report(frame);
-            frame_id(frame) == Some(samsung_sit::msg_id::CALL_STATE_CHANGED)
+        let frame = match sit.read_frame(SESSION_POLL) {
+            Ok(f) => f,
+            // A quiet port is the normal state between call events.
+            Err(sit_client::Error::Timeout) => continue,
+            Err(e) => return Err(io::Error::other(e.to_string())),
         };
-        if is_state_change {
+        if frame_length(&frame).is_err() {
+            continue;
+        }
+        report(&frame);
+        if frame_id(&frame) == Some(samsung_sit::msg_id::CALL_STATE_CHANGED) {
             let tok = sit.next_token();
-            sit.send(&build_get_call_list(tok))?;
+            sit.send(&build_get_call_list(tok))
+                .map_err(|e| io::Error::other(e.to_string()))?;
         }
     }
 }
@@ -172,17 +136,18 @@ fn usage() -> ! {
            voice-hold [PCM] open+prepare the AoC telephony PCM (device 4) and\n                  \
                        hold it so MODEM_START stays active (Ctrl-C releases);\n                  \
                        does not use the SIT port\n\
-         default port: {}   default PCM: /dev/snd/pcmC0D4p",
-        DEFAULT_PORT
+         --port takes a sit-proxy socket or a device node; the default is\n         \
+         /run/sit-proxy/0, falling back to {}.   default PCM: /dev/snd/pcmC0D4p",
+        sit_client::DEFAULT_DEVS[0]
     );
     exit(2);
 }
 
 fn main() {
     let mut args: Vec<String> = std::env::args().skip(1).collect();
-    let mut port = DEFAULT_PORT.to_string();
+    let mut port: Option<PathBuf> = None;
     if let Some(i) = args.iter().position(|a| a == "--port") {
-        port = args.get(i + 1).cloned().unwrap_or_else(|| usage());
+        port = Some(args.get(i + 1).cloned().unwrap_or_else(|| usage()).into());
         args.drain(i..=i + 1);
     }
     let cmd = args.first().cloned().unwrap_or_else(|| usage());
@@ -198,13 +163,19 @@ fn main() {
         return;
     }
 
-    let mut sit = match Sit::open(&port) {
+    let mut sit = match sit_client::open(port.as_ref(), 0) {
         Ok(s) => s,
         Err(e) => {
-            eprintln!("sit-call: open {}: {}", port, e);
+            eprintln!("sit-call: cannot reach the SIT port: {}", e);
             exit(1);
         }
     };
+    if !sit.via_proxy() {
+        eprintln!(
+            "sit-call: warning: talking to the device node directly; frames will \
+             be lost if ModemManager is also running."
+        );
+    }
 
     let r = (|| -> io::Result<()> {
         match cmd.as_str() {
@@ -214,41 +185,38 @@ fn main() {
                 let req =
                     build_dial(tok, &num).map_err(|e| io::Error::other(format!("{:?}", e)))?;
                 println!("dial {} (token 0x{:04x})", num, tok);
-                sit.send(&req)?;
+                sit.send(&req).map_err(|e| io::Error::other(e.to_string()))?;
                 session(&mut sit)
             }
             "monitor" => {
                 let tok = sit.next_token();
-                sit.send(&build_get_call_list(tok))?;
-                println!("monitoring {} (Ctrl-C to stop)", port);
+                sit.send(&build_get_call_list(tok))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
+                println!("monitoring (Ctrl-C to stop)");
                 session(&mut sit)
             }
             "list" => {
                 let tok = sit.next_token();
-                sit.send(&build_get_call_list(tok))?;
-                let mut buf = vec![0u8; MAX_MSG];
-                // Read until our GET_CALL_LIST response comes back.
-                loop {
-                    let frame = sit.read_frame(&mut buf)?;
-                    if frame_id(frame) == Some(samsung_sit::msg_id::GET_CALL_LIST)
-                        && frame_type(frame) == samsung_sit::msg_type::RESPONSE
-                    {
-                        report(frame);
-                        break;
-                    }
-                }
+                let rsp = request_response(
+                    &mut sit,
+                    &build_get_call_list(tok),
+                    samsung_sit::msg_id::GET_CALL_LIST,
+                )?;
+                report(&rsp);
                 Ok(())
             }
             "answer" => {
                 let tok = sit.next_token();
-                sit.send(&build_answer(tok))?;
+                sit.send(&build_answer(tok))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
                 println!("answer sent (token 0x{:04x})", tok);
                 Ok(())
             }
             "hangup" => {
                 let id: u32 = args.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
                 let tok = sit.next_token();
-                sit.send(&build_hangup(tok, id))?;
+                sit.send(&build_hangup(tok, id))
+                    .map_err(|e| io::Error::other(e.to_string()))?;
                 println!("hangup call {} sent (token 0x{:04x})", id, tok);
                 Ok(())
             }

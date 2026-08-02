@@ -11,4 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 samsung-sit = { path = "../samsung-sit" }
+# Shared SIT transport: goes through sit-proxy, so this no longer races
+# ModemManager for frames on the raw device node.
+sit-client = { path = "../sit-client" }
 libc = "0.2"
