@@ -6,23 +6,24 @@
 //! bands) and `0x0746`/`0x0741` report the serving band rather than a set. See
 //! `research/sit-protocol.md`.
 //!
-//! The response is a leading byte then **two identical 43-byte blocks**. Which
-//! block is which is not settled -- supported versus currently-enabled, or the
-//! two stacks of a DSDS part -- so both are returned as-is rather than named.
-//! They differ only at `+40` on this device (`0x1f` / `0x0f`).
+//! The response is `u8 manual_mode @12` then **two 43-byte blocks**: what the
+//! part supports, and what it is currently restricted to. With no restriction
+//! in force the flag reads 0 and the second block mirrors the first.
 //!
-//! Bit `N-1` of a bitmap means band `N`, little-endian. That numbering is not
-//! assumed: it reproduces this device's published band support exactly for the
-//! two fields that are populated -- WCDMA comes out as its seven UMTS bands with
-//! no extras and none missing, and LTE as all 28 published bands with the gaps
-//! right in detail (no 6, 9-11, 15-16, 27, 31), plus B21 and B75 that the
-//! baseband has and the RF front end need not wire up.
+//! Bit `N-1` of a bitmap means band `N`, little-endian. That numbering is
+//! established twice over. Directly: locking the modem to LTE B20 externally
+//! turned the selection block into a single set bit, bit 19. And by corroboration:
+//! the supported block reproduces this device's published band support exactly --
+//! WCDMA as its seven UMTS bands with no extras and none missing, LTE as all 28
+//! published bands with the gaps right in detail (no 6, 9-11, 15-16, 27, 31),
+//! plus B21 and B75 that the baseband has and the RF front end need not wire up.
 //!
 //! **Nothing here is a setter yet.** `0x0731`'s builder memcpys a caller-supplied
 //! buffer straight in, so the request format is inferred from the response's
 //! rather than attested; [`build_set_manual_band_mode_raw`] exists to echo a
 //! response's own payload back unchanged, which tests that inference without
-//! risking a wrong write.
+//! risking a wrong write. A real setter would write the selection block and the
+//! `manual_mode` flag, which is now known to be what an external lock changes.
 
 use crate::{expect_ok_response, frame_header, msg_id, SitError};
 
@@ -48,7 +49,9 @@ const WCDMA: (usize, usize) = (32, 4);
 /// field's enumeration is *not* the 3GPP band number the other two use. Kept
 /// raw until it is worked out.
 const GSM: (usize, usize) = (36, 4);
-/// The only byte that differs between the two blocks.
+/// Unidentified. Reads `0x1f` in the supported block and `0x0f` in the selection
+/// when unrestricted, dropping to `0x00` when a lock is applied -- so it tracks
+/// the selection rather than distinguishing the blocks. Not decoded.
 const FLAGS: usize = 40;
 
 /// One block of the message: the bands it names, per RAT.
@@ -62,17 +65,43 @@ pub struct BandBlock {
     pub gsm_raw: [u8; 4],
     /// Raw; presumed NR but never seen non-zero, so not decoded.
     pub unidentified: [u8; 22],
-    /// `+40`, the byte that distinguishes the two blocks.
+    /// `+40`; unidentified, see the constant. Tracks the selection.
     pub flags: u8,
 }
 
 /// A whole `GET_MANUAL_BAND_MODE` response.
+///
+/// The two blocks are **supported** and **selected**, settled by a controlled
+/// experiment rather than inferred: locking the modem to LTE B20 externally
+/// left `supported` byte-identical, turned `manual_mode` on, and reduced
+/// `selected` to exactly `LTE=[20]`. That same experiment is what confirms the
+/// bitmap's bit numbering independently of the published-band-list match.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ManualBandMode {
-    pub blocks: [BandBlock; BLOCKS],
+    /// The CP is restricted to [`selected`](Self::selected) rather than free to
+    /// use everything in [`supported`](Self::supported). When this is false
+    /// `selected` mirrors `supported` and means nothing on its own.
+    pub manual_mode: bool,
+    /// What the part can do. Does not move when a band lock is applied, so this
+    /// is the source for a "supported bands" property.
+    pub supported: BandBlock,
+    /// What it is currently restricted to, when `manual_mode` is set.
+    pub selected: BandBlock,
     /// The payload exactly as it arrived, for echoing back with
     /// [`build_set_manual_band_mode_raw`].
     pub payload: Vec<u8>,
+}
+
+impl ManualBandMode {
+    /// The bands actually in use: the selection when one is in force, otherwise
+    /// everything the part supports.
+    pub fn current(&self) -> &BandBlock {
+        if self.manual_mode {
+            &self.selected
+        } else {
+            &self.supported
+        }
+    }
 }
 
 /// Decode a little-endian bitmap where bit `N-1` means band `N`.
@@ -114,7 +143,9 @@ pub fn parse_manual_band_mode(frame: &[u8]) -> Result<ManualBandMode, SitError> 
         parse_block(&payload[start..start + BLOCK_LEN])
     };
     Ok(ManualBandMode {
-        blocks: [block(0), block(1)],
+        manual_mode: payload[0] != 0,
+        supported: block(0),
+        selected: block(1),
         payload: payload.to_vec(),
     })
 }
@@ -168,38 +199,69 @@ mod tests {
         assert_eq!(PAYLOAD_LEN, 87);
     }
 
+    /// The live reply with the modem externally locked to LTE B20.
+    fn captured_locked() -> Vec<u8> {
+        let mut f = captured();
+        f[12] = 1; // manual mode on
+        let sel = 12 + PREAMBLE_LEN + BLOCK_LEN;
+        f[sel..sel + BLOCK_LEN].fill(0);
+        f[sel + 2] = 0x08; // bit 19 -> band 20
+        f
+    }
+
+    /// The controlled experiment: an externally applied B20 lock moves the
+    /// second block only, and to exactly band 20. This is what names the blocks
+    /// and what confirms the bit numbering without appealing to a spec sheet.
+    #[test]
+    fn a_band_lock_moves_only_the_selection() {
+        let free = parse_manual_band_mode(&captured()).unwrap();
+        let locked = parse_manual_band_mode(&captured_locked()).unwrap();
+
+        assert!(!free.manual_mode);
+        assert!(locked.manual_mode);
+        // Capability does not move when a lock is applied.
+        assert_eq!(free.supported, locked.supported);
+        // The selection becomes exactly the locked band.
+        assert_eq!(locked.selected.lte, vec![20]);
+        assert!(locked.selected.wcdma.is_empty());
+        // Unrestricted, "current" is everything supported; locked, it is B20.
+        assert_eq!(free.current(), &free.supported);
+        assert_eq!(locked.current().lte, vec![20]);
+    }
+
     /// The decode has to reproduce this device's real band support; that match
-    /// is the whole evidence for the bit numbering.
+    /// is the corroborating evidence for the bit numbering.
     #[test]
     fn lte_and_wcdma_match_the_device() {
         let m = parse_manual_band_mode(&captured()).unwrap();
         assert_eq!(
-            m.blocks[0].lte,
+            m.supported.lte,
             vec![
                 1, 2, 3, 4, 5, 7, 8, 12, 13, 14, 17, 18, 19, 20, 21, 25, 26, 28, 29, 30, 32, 38,
                 39, 40, 41, 42, 48, 66, 71, 75
             ]
         );
-        assert_eq!(m.blocks[0].wcdma, vec![1, 2, 4, 5, 6, 8, 19]);
+        assert_eq!(m.supported.wcdma, vec![1, 2, 4, 5, 6, 8, 19]);
         // Every published LTE band of the part is present.
         for want in [1, 3, 7, 8, 20, 28, 38, 40, 41, 66, 71] {
-            assert!(m.blocks[0].lte.contains(&want), "missing LTE B{want}");
+            assert!(m.supported.lte.contains(&want), "missing LTE B{want}");
         }
         // And the gaps are right: these are not on this device.
         for absent in [6, 9, 10, 11, 15, 16, 27, 31] {
-            assert!(!m.blocks[0].lte.contains(&absent), "unexpected LTE B{absent}");
+            assert!(!m.supported.lte.contains(&absent), "unexpected LTE B{absent}");
         }
     }
 
     #[test]
-    fn the_two_blocks_differ_only_in_their_flag_byte() {
+    fn unrestricted_the_selection_mirrors_what_is_supported() {
         let m = parse_manual_band_mode(&captured()).unwrap();
-        assert_eq!(m.blocks[0].lte, m.blocks[1].lte);
-        assert_eq!(m.blocks[0].wcdma, m.blocks[1].wcdma);
-        assert_eq!(m.blocks[0].flags, 0x1f);
-        assert_eq!(m.blocks[1].flags, 0x0f);
+        assert!(!m.manual_mode);
+        assert_eq!(m.supported.lte, m.selected.lte);
+        assert_eq!(m.supported.wcdma, m.selected.wcdma);
+        assert_eq!(m.supported.flags, 0x1f);
+        assert_eq!(m.selected.flags, 0x0f);
         // The unidentified middle is zero here, which is why it is not decoded.
-        assert_eq!(m.blocks[0].unidentified, [0u8; 22]);
+        assert_eq!(m.supported.unidentified, [0u8; 22]);
     }
 
     /// The echo request has to be the response's payload at @12, and the same
