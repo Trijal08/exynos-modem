@@ -14,6 +14,7 @@
 
 use binrw::{BinRead, BinWrite};
 
+mod bands;
 mod builders;
 mod call;
 mod cell_info;
@@ -30,6 +31,10 @@ mod time;
 mod uicc;
 mod versions;
 
+pub use bands::{
+    build_set_manual_band_mode_raw, parse_manual_band_mode, BandBlock, ManualBandMode, BLOCKS,
+    BLOCK_LEN, PAYLOAD_LEN as MANUAL_BAND_PAYLOAD_LEN,
+};
 pub use builders::{
     build_carrier_manifest, build_deactivate_data_call, build_device_info,
     build_get_base_band_version, build_get_data_call_list, build_oem_config, build_query,
@@ -152,6 +157,8 @@ pub mod msg_id {
     pub const GET_CELL_INFO_LIST: u16 = 0x070c;
     pub const SERVING_NETWORK: u16 = 0x070e;
     pub const GET_PS_SERVICE: u16 = 0x0711;
+    pub const GET_MANUAL_BAND_MODE: u16 = 0x0730;
+    pub const SET_MANUAL_BAND_MODE: u16 = 0x0731;
     pub const NETWORK_SCAN: u16 = 0x0734;
     pub const NET_SCAN_RESULT: u16 = 0x0736;
     pub const REGISTRATION_FAILED: u16 = 0x074a;
