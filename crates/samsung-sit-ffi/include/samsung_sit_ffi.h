@@ -64,6 +64,18 @@
 #define SAMSUNG_SIT_MAX_IMEI_LEN 15
 
 /*
+ Band-list slots in a [`SamsungSitManualBandMode`]. The LTE bitmap is ten
+ bytes, so eighty is every band it can name.
+ */
+#define SAMSUNG_SIT_MAX_BANDS 80
+
+/*
+ Payload slot in a [`SamsungSitManualBandMode`]: the 0x0730 response's own 87
+ bytes, which the setters build a request from.
+ */
+#define SAMSUNG_SIT_MAX_BAND_PAYLOAD 87
+
+/*
  Buffer a caller must provide to `samsung_sit_parse_software_version`, and
  the exact length `samsung_sit_build_oem_config` wants back.
  */
@@ -181,6 +193,28 @@ typedef struct {
     const char *user;
     const char *password;
 } SamsungSitApnAuth;
+
+/*
+ Per-RAT band lists from `GET_MANUAL_BAND_MODE`, plus the request payload the
+ setters need. Band numbers are 3GPP, not the codec's bit positions.
+
+ `payload` is the response's own 87 bytes, kept so a caller can hand it back
+ to `samsung_sit_band_payload_*` -- the request is built *from* a read, since
+ the supported block is the CP's report of the part and not ours to invent.
+ */
+typedef struct {
+    uint8_t manual_mode;
+    uint8_t supported_lte_len;
+    uint16_t supported_lte[SAMSUNG_SIT_MAX_BANDS];
+    uint8_t supported_wcdma_len;
+    uint16_t supported_wcdma[SAMSUNG_SIT_MAX_BANDS];
+    uint8_t current_lte_len;
+    uint16_t current_lte[SAMSUNG_SIT_MAX_BANDS];
+    uint8_t current_wcdma_len;
+    uint16_t current_wcdma[SAMSUNG_SIT_MAX_BANDS];
+    uint8_t payload[SAMSUNG_SIT_MAX_BAND_PAYLOAD];
+    size_t payload_len;
+} SamsungSitManualBandMode;
 
 /*
  Input mapping entry for `samsung_sit_build_set_logical_slot_mapping`.
@@ -659,6 +693,24 @@ SamsungSitStatus samsung_sit_build_oem_config(uint16_t token,
                                               uint8_t **out,
                                               size_t *out_len);
 
+/*
+ Build a `SET_MANUAL_BAND_MODE` (0x0731) restricting the modem to exactly
+ `lte` and `wcdma`, or -- when both are empty -- lifting any restriction.
+
+ Everything not named is cleared: this is a "use exactly these" setter, not
+ a per-RAT overlay. `mode` must come from
+ `samsung_sit_parse_manual_band_mode`, because the request is built *from* a
+ read. Band numbers are 3GPP; one the part does not support is refused.
+ */
+SamsungSitStatus samsung_sit_build_set_manual_band_mode(uint16_t token,
+                                                        const SamsungSitManualBandMode *mode,
+                                                        const uint16_t *lte,
+                                                        size_t lte_len,
+                                                        const uint16_t *wcdma,
+                                                        size_t wcdma_len,
+                                                        uint8_t **out,
+                                                        size_t *out_len);
+
 SamsungSitStatus samsung_sit_build_set_modem_config(uint16_t token, uint8_t **out, size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_device_info(uint16_t token,
@@ -842,6 +894,14 @@ SamsungSitStatus samsung_sit_parse_radio_capability(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_base_band_version(const uint8_t *data,
                                                      size_t len,
                                                      SamsungSitBaseBandVersion *out);
+
+/*
+ Parse a `GET_MANUAL_BAND_MODE` (0x0730) response into the per-RAT band lists
+ and the payload the setters build a request from.
+ */
+SamsungSitStatus samsung_sit_parse_manual_band_mode(const uint8_t *data,
+                                                    size_t len,
+                                                    SamsungSitManualBandMode *out);
 
 /*
  Parse a `SET_DEVICE_INFO` (0x0922) response: the struct versions the CP

@@ -38,7 +38,8 @@ Commands:
   raw ID [HEX]            request with HEX written from @8 (expert; see below)
   monitor [SECONDS]       print unsolicited indications
   bands                   decode the per-RAT band bitmaps (0x0730)
-  bands set BAND[,BAND]   restrict LTE to these bands (0x0731)
+  bands set BAND[,BAND]   use exactly these LTE bands; everything else,
+                          including other RATs, is cleared (0x0731)
   bands clear             lift any band restriction (0x0731)
 
 Frame offsets: a request is an 8-byte header, a 4-byte reserved word at @8,
@@ -290,7 +291,7 @@ fn main() {
                     .collect();
                 let m = read_bands(&mut c, timeout);
                 let p = m
-                    .payload_with_lte(&want)
+                    .payload_with_selection(&want, &[])
                     .unwrap_or_else(|e| die(format!("{e:?} (supported: {:?})", m.supported.lte)));
                 write_bands(&mut c, timeout, p, &format!("set LTE {want:?}"));
             }

@@ -135,38 +135,55 @@ impl ManualBandMode {
         p
     }
 
-    /// Request payload restricting LTE to `bands`, for
-    /// [`build_set_manual_band_mode_raw`].
+    /// Request payload restricting the modem to exactly `lte` and `wcdma`.
     ///
-    /// The flag set, then one selection block carrying the LTE bitmap; WCDMA
-    /// and GSM keep their supported values, since a restriction that also
-    /// silently dropped every other RAT is not what a caller asking about LTE
-    /// means. 44 bytes. HW-validated with LTE=[3]: the serving cell moved from
-    /// EARFCN 3350 (B7) to 1600 (B3).
+    /// Everything not named is cleared, including the GSM bitmap. That is the
+    /// contract a "current bands" setter has to honour -- asking for one band
+    /// means *use that band*, not "add a restriction on one RAT and leave the
+    /// others alone" -- and a caller reading the selection back has to get what
+    /// it asked for. An earlier version kept WCDMA at its supported value and
+    /// ModemManager rightly rejected the result as not matching the request.
+    ///
+    /// HW-validated for the LTE half: `lte=[3]` moved the serving cell from
+    /// EARFCN 3350 (B7) to 1600 (B3), `lte=[20]` to 6200 (B20).
     ///
     /// Bands the part does not support are refused -- asking for one is a
     /// caller bug, and a modem restricted to a band it has no radio for would
     /// simply lose service.
-    pub fn payload_with_lte(&self, bands: &[u16]) -> Result<Vec<u8>, SitError> {
-        if bands.is_empty() {
-            return Err(SitError::ArgOutOfRange("LTE band selection is empty"));
+    pub fn payload_with_selection(
+        &self,
+        lte: &[u16],
+        wcdma: &[u16],
+    ) -> Result<Vec<u8>, SitError> {
+        if lte.is_empty() && wcdma.is_empty() {
+            return Err(SitError::ArgOutOfRange("band selection is empty"));
         }
-        for b in bands {
-            if !self.supported.lte.contains(b) {
+        for (want, have, what) in [
+            (lte, &self.supported.lte, "LTE band"),
+            (wcdma, &self.supported.wcdma, "UTRAN band"),
+        ] {
+            if let Some(b) = want.iter().find(|b| !have.contains(b)) {
                 return Err(SitError::Unsupported {
-                    what: "LTE band",
+                    what,
                     value: *b as usize,
                 });
             }
         }
-        let mut p = Vec::with_capacity(REQUEST_PAYLOAD_LEN);
-        p.push(1);
-        p.extend_from_slice(&self.payload[PREAMBLE_LEN..PREAMBLE_LEN + BLOCK_LEN]);
+
+        let mut p = vec![0u8; REQUEST_PAYLOAD_LEN];
+        p[0] = 1;
         let sel = PREAMBLE_LEN;
-        p[sel + LTE.0..sel + LTE.0 + LTE.1].fill(0);
-        for b in bands {
-            let bit = (*b - 1) as usize;
-            p[sel + LTE.0 + bit / 8] |= 1 << (bit % 8);
+        for (bands, field) in [(lte, LTE), (wcdma, WCDMA)] {
+            for b in bands {
+                let bit = (*b - 1) as usize;
+                if bit / 8 >= field.1 {
+                    return Err(SitError::Unsupported {
+                        what: "band beyond the bitmap",
+                        value: *b as usize,
+                    });
+                }
+                p[sel + field.0 + bit / 8] |= 1 << (bit % 8);
+            }
         }
         p[sel + FLAGS] = UNRESTRICTED_SELECTION_FLAGS;
         Ok(p)
@@ -207,6 +224,18 @@ pub fn parse_manual_band_mode(frame: &[u8]) -> Result<ManualBandMode, SitError> 
         .get(PAYLOAD_OFFSET..PAYLOAD_OFFSET + PAYLOAD_LEN)
         .ok_or(SitError::Truncated)?;
 
+    manual_band_mode_from_payload(payload)
+}
+
+/// Rebuild a [`ManualBandMode`] from a response payload alone.
+///
+/// For a caller that kept the 87 bytes rather than the parsed form -- the C ABI
+/// does, because the request has to be built from a read. The flag is the
+/// payload's own first byte, so nothing else is needed.
+pub fn manual_band_mode_from_payload(payload: &[u8]) -> Result<ManualBandMode, SitError> {
+    if payload.len() != PAYLOAD_LEN {
+        return Err(SitError::Truncated);
+    }
     let block = |i: usize| {
         let start = PREAMBLE_LEN + i * BLOCK_LEN;
         parse_block(&payload[start..start + BLOCK_LEN])
@@ -356,25 +385,27 @@ mod tests {
         assert_eq!(REQUEST_PAYLOAD_LEN, 44);
         assert_eq!(PAYLOAD_LEN, 87);
         assert_eq!(m.payload_unrestricted().len(), REQUEST_PAYLOAD_LEN);
-        assert_eq!(m.payload_with_lte(&[3]).unwrap().len(), REQUEST_PAYLOAD_LEN);
+        assert_eq!(m.payload_with_selection(&[3], &[]).unwrap().len(), REQUEST_PAYLOAD_LEN);
         // The frame the CP actually accepted for B3, 12 + 44.
-        let req = build_set_manual_band_mode_raw(1, &m.payload_with_lte(&[3]).unwrap()).unwrap();
+        let req = build_set_manual_band_mode_raw(1, &m.payload_with_selection(&[3], &[]).unwrap()).unwrap();
         assert_eq!(req.len(), 56);
     }
 
-    /// The exact bytes hardware accepted for LTE=[3], which moved the serving
-    /// cell from EARFCN 3350 to 1600.
+    /// The exact request for LTE=[3]: the flag, that one bit, and everything
+    /// else cleared. Hardware took this shape and moved the serving cell from
+    /// EARFCN 3350 (B7) to 1600 (B3).
     #[test]
-    fn the_b3_request_is_the_one_hardware_took() {
+    fn the_b3_request_clears_what_was_not_asked_for() {
         let m = parse_manual_band_mode(&captured()).unwrap();
-        let want = "010400000000000000000000000000000000000000000000000000000000000000                    bb000400420000000f0000";
-        let got: String = m
-            .payload_with_lte(&[3])
-            .unwrap()
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect();
-        assert_eq!(got, want.replace(['\n', ' '], ""));
+        let got = m.payload_with_selection(&[3], &[]).unwrap();
+
+        let mut want = vec![0u8; REQUEST_PAYLOAD_LEN];
+        want[0] = 1; // manual mode on
+        want[PREAMBLE_LEN + LTE.0] = 0x04; // bit 2 -> band 3
+        want[PREAMBLE_LEN + FLAGS] = UNRESTRICTED_SELECTION_FLAGS;
+        assert_eq!(got, want);
+        // Nothing of the supported block survives into a selection.
+        assert_eq!(got.len(), 44);
     }
 
     #[test]
@@ -397,20 +428,23 @@ mod tests {
         let m = parse_manual_band_mode(&captured()).unwrap();
         // B11 is not in this part's supported list.
         assert!(matches!(
-            m.payload_with_lte(&[11]),
+            m.payload_with_selection(&[11], &[]),
             Err(SitError::Unsupported { .. })
         ));
-        assert!(m.payload_with_lte(&[]).is_err());
+        assert!(m.payload_with_selection(&[], &[]).is_err());
         // Two supported bands are fine, and both bits land.
-        let p = m.payload_with_lte(&[3, 20]).unwrap();
+        let p = m.payload_with_selection(&[3, 20], &[]).unwrap();
         assert_eq!(
             bands_from_bitmap(&p[PREAMBLE_LEN..PREAMBLE_LEN + LTE.1]),
             vec![3, 20]
         );
         assert_eq!(p[0], 1);
-        // WCDMA keeps its supported value rather than being dropped.
+        // Anything not asked for is cleared: the request is the whole set.
         let w = PREAMBLE_LEN + WCDMA.0;
-        assert_eq!(bands_from_bitmap(&p[w..w + WCDMA.1]), m.supported.wcdma);
+        assert!(bands_from_bitmap(&p[w..w + WCDMA.1]).is_empty());
+        // And a mixed selection sets both bitmaps.
+        let both = m.payload_with_selection(&[3], &[1, 8]).unwrap();
+        assert_eq!(bands_from_bitmap(&both[w..w + WCDMA.1]), vec![1, 8]);
     }
 
     #[test]

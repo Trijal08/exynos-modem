@@ -7,7 +7,8 @@ use core::ffi::c_char;
 use samsung_sit as sit;
 
 use crate::{
-    cstr, emit_bytes, emit_result, in_slice, SamsungSitApnAuth, SamsungSitDeactReason,
+    SamsungSitManualBandMode,
+    cstr, emit_bytes, emit_result, in_slice, status_from_err, SamsungSitApnAuth, SamsungSitDeactReason,
     SamsungSitLogicalSlotMapping, SamsungSitNetworkGenerations, SamsungSitPdpType,
     SamsungSitRadioState, SamsungSitStatus,
 };
@@ -301,6 +302,54 @@ pub unsafe extern "C" fn samsung_sit_build_oem_config(
         Err(s) => return s,
     };
     emit_result(sit::build_oem_config(token, software_version), out, out_len)
+}
+
+/// Build a `SET_MANUAL_BAND_MODE` (0x0731) restricting the modem to exactly
+/// `lte` and `wcdma`, or -- when both are empty -- lifting any restriction.
+///
+/// Everything not named is cleared: this is a "use exactly these" setter, not
+/// a per-RAT overlay. `mode` must come from
+/// `samsung_sit_parse_manual_band_mode`, because the request is built *from* a
+/// read. Band numbers are 3GPP; one the part does not support is refused.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_manual_band_mode(
+    token: u16,
+    mode: *const SamsungSitManualBandMode,
+    lte: *const u16,
+    lte_len: usize,
+    wcdma: *const u16,
+    wcdma_len: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    if mode.is_null()
+        || (lte.is_null() && lte_len != 0)
+        || (wcdma.is_null() && wcdma_len != 0)
+    {
+        return SamsungSitStatus::NullPointer;
+    }
+    let m = &*mode;
+    let parsed = match sit::manual_band_mode_from_payload(
+        &m.payload[..m.payload_len.min(m.payload.len())],
+    ) {
+        Ok(p) => p,
+        Err(e) => return status_from_err(&e),
+    };
+    let payload = if lte_len == 0 && wcdma_len == 0 {
+        parsed.payload_unrestricted()
+    } else {
+        let l = if lte_len == 0 { &[][..] } else { core::slice::from_raw_parts(lte, lte_len) };
+        let w = if wcdma_len == 0 { &[][..] } else { core::slice::from_raw_parts(wcdma, wcdma_len) };
+        match parsed.payload_with_selection(l, w) {
+            Ok(p) => p,
+            Err(e) => return status_from_err(&e),
+        }
+    };
+    emit_result(
+        sit::build_set_manual_band_mode_raw(token, &payload),
+        out,
+        out_len,
+    )
 }
 
 #[no_mangle]

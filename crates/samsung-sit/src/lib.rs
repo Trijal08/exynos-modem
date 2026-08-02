@@ -32,7 +32,8 @@ mod uicc;
 mod versions;
 
 pub use bands::{
-    build_set_manual_band_mode_raw, parse_manual_band_mode, BandBlock, ManualBandMode, BLOCKS,
+    build_set_manual_band_mode_raw, manual_band_mode_from_payload, parse_manual_band_mode,
+    BandBlock, ManualBandMode, BLOCKS,
     BLOCK_LEN, PAYLOAD_LEN as MANUAL_BAND_PAYLOAD_LEN,
 };
 pub use builders::{

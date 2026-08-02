@@ -63,6 +63,14 @@ const _: () = assert!(MAX_DEVICE_INFO_FIELD == samsung_sit::DEVICE_INFO_FIELD);
 pub const MAX_IMEI_LEN: usize = 15;
 const _: () = assert!(MAX_IMEI_LEN == samsung_sit::MAX_IMEI_LEN);
 
+/// Band-list slots in a [`SamsungSitManualBandMode`]. The LTE bitmap is ten
+/// bytes, so eighty is every band it can name.
+pub const MAX_BANDS: usize = 80;
+/// Payload slot in a [`SamsungSitManualBandMode`]: the 0x0730 response's own 87
+/// bytes, which the setters build a request from.
+pub const MAX_BAND_PAYLOAD: usize = 87;
+const _: () = assert!(MAX_BAND_PAYLOAD == samsung_sit::MANUAL_BAND_PAYLOAD_LEN);
+
 /// Buffer a caller must provide to `samsung_sit_parse_software_version`, and
 /// the exact length `samsung_sit_build_oem_config` wants back.
 pub const SOFTWARE_VERSION_LEN: usize = 2;

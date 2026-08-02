@@ -9,12 +9,13 @@ use samsung_sit::{
     BaseBandVersion, IpPair, NetworkGenerations, NetworkSelectionMode, NitzTime, Operator,
     RadioState,
     Registration, RegistrationFailure,
+    ManualBandMode,
     ScannedNetwork, Signal, SimIoResponse, SimSlotStatus, SimStatus, SmsDeliver, StructVersions,
 };
 
 use crate::{
     SamsungSitNetworkSelectionMode, SamsungSitRadioState, MAX_APPS, MAX_PORTS,
-    MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU, MAX_VERSION_FIELD,
+    MAX_BANDS, MAX_BAND_PAYLOAD, MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU, MAX_VERSION_FIELD,
 };
 
 /// Copy `s` into a fixed NUL-terminated C buffer, truncating to fit.
@@ -88,6 +89,49 @@ impl From<StructVersions> for SamsungSitStructVersions {
             cell_identity_supported: v.cell_identity_supported() as u8,
             signal_strength_supported: v.signal_strength_supported() as u8,
         }
+    }
+}
+
+/// Per-RAT band lists from `GET_MANUAL_BAND_MODE`, plus the request payload the
+/// setters need. Band numbers are 3GPP, not the codec's bit positions.
+///
+/// `payload` is the response's own 87 bytes, kept so a caller can hand it back
+/// to `samsung_sit_band_payload_*` -- the request is built *from* a read, since
+/// the supported block is the CP's report of the part and not ours to invent.
+#[repr(C)]
+pub struct SamsungSitManualBandMode {
+    pub manual_mode: u8,
+    pub supported_lte_len: u8,
+    pub supported_lte: [u16; MAX_BANDS],
+    pub supported_wcdma_len: u8,
+    pub supported_wcdma: [u16; MAX_BANDS],
+    pub current_lte_len: u8,
+    pub current_lte: [u16; MAX_BANDS],
+    pub current_wcdma_len: u8,
+    pub current_wcdma: [u16; MAX_BANDS],
+    pub payload: [u8; MAX_BAND_PAYLOAD],
+    pub payload_len: usize,
+}
+
+fn copy_bands(dst: &mut [u16; MAX_BANDS], src: &[u16]) -> u8 {
+    let n = src.len().min(MAX_BANDS);
+    dst[..n].copy_from_slice(&src[..n]);
+    n as u8
+}
+
+impl From<ManualBandMode> for SamsungSitManualBandMode {
+    fn from(m: ManualBandMode) -> Self {
+        let mut o: Self = unsafe { core::mem::zeroed() };
+        o.manual_mode = m.manual_mode as u8;
+        o.supported_lte_len = copy_bands(&mut o.supported_lte, &m.supported.lte);
+        o.supported_wcdma_len = copy_bands(&mut o.supported_wcdma, &m.supported.wcdma);
+        let cur = m.current();
+        o.current_lte_len = copy_bands(&mut o.current_lte, &cur.lte);
+        o.current_wcdma_len = copy_bands(&mut o.current_wcdma, &cur.wcdma);
+        let n = m.payload.len().min(MAX_BAND_PAYLOAD);
+        o.payload[..n].copy_from_slice(&m.payload[..n]);
+        o.payload_len = n;
+        o
     }
 }
 

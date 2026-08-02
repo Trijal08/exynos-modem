@@ -11,6 +11,7 @@ use crate::{
     SamsungSitOperator, SamsungSitRadioState,
     SamsungSitRegistration, SamsungSitRegistrationFailure, SamsungSitScannedNetwork,
     SamsungSitSignal, SamsungSitSimIoResponse, SamsungSitSimSlotStatus, SamsungSitSimStatus,
+    SamsungSitManualBandMode,
     SamsungSitSmsDeliver, SamsungSitStatus, SamsungSitStructVersions,
 };
 
@@ -57,6 +58,17 @@ pub unsafe extern "C" fn samsung_sit_parse_base_band_version(
     out: *mut SamsungSitBaseBandVersion,
 ) -> SamsungSitStatus {
     fill(data, len, out, sit::parse_base_band_version)
+}
+
+/// Parse a `GET_MANUAL_BAND_MODE` (0x0730) response into the per-RAT band lists
+/// and the payload the setters build a request from.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_parse_manual_band_mode(
+    data: *const u8,
+    len: usize,
+    out: *mut SamsungSitManualBandMode,
+) -> SamsungSitStatus {
+    fill(data, len, out, sit::parse_manual_band_mode)
 }
 
 /// Parse a `SET_DEVICE_INFO` (0x0922) response: the struct versions the CP
