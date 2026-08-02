@@ -18,13 +18,21 @@
 //! published bands with the gaps right in detail (no 6, 9-11, 15-16, 27, 31),
 //! plus B21 and B75 that the baseband has and the RF front end need not wire up.
 //!
-//! **`0x0731` writes the same payload back**, HW-validated 2026-08-02: sending
-//! the unrestricted payload while the modem was locked to B20 was accepted
-//! (status 0, cause 0), `0x0730` read back unrestricted, and the radio left B20
-//! for B7 within ten seconds. So the vendor builder's opaque `memcpy` carries
-//! exactly this structure, and a band setter over SIT is real -- see
-//! [`ManualBandMode::payload_unrestricted`] and
-//! [`ManualBandMode::payload_with_lte`].
+//! **`0x0731` clears a restriction but does not apply one** [2026-08-02, HW].
+//! The two directions do not behave alike, and only one of them works:
+//!
+//! - **Clearing works.** Sending the unrestricted payload while the modem was
+//!   locked to B20 was accepted (status 0, cause 0), `0x0730` read back
+//!   unrestricted, and the radio left B20 for B7 within ten seconds.
+//! - **Setting does not.** Sending an LTE=[3] selection -- byte-identical in
+//!   shape to the lock an external tool produced -- was *also* accepted with
+//!   status 0 and cause 0, and `manual_mode` did flip on, but `0x0730` read the
+//!   selection back as the full supported set and the radio stayed on B7 for
+//!   40 s. The CP takes the write, reports success, and ignores the selection.
+//!
+//! So [`ManualBandMode::payload_unrestricted`] is usable and
+//! [`ManualBandMode::payload_with_lte`] is **not yet** -- see its own docs. A
+//! `set_current_bands` implementation is still blocked.
 
 use crate::{expect_ok_response, frame_header, msg_id, SitError};
 
@@ -123,13 +131,20 @@ impl ManualBandMode {
         p
     }
 
-    /// Payload restricting LTE to `bands`, for
-    /// [`build_set_manual_band_mode_raw`].
+    /// Payload restricting LTE to `bands`.
     ///
-    /// Follows the shape an externally applied lock produced: the manual-mode
-    /// flag set, the selection block zeroed apart from the LTE bitmap, and its
-    /// `+40` byte cleared. The supported block is left byte-exact, since it is
-    /// the CP's own report of the part and not ours to restate.
+    /// **Sending this does not currently work**, and the failure is silent: the
+    /// CP answers status 0 / cause 0 and sets `manual_mode`, but reads the
+    /// selection back as the full supported set and does not move the radio.
+    /// Kept because the *encoding* is right -- it reproduces an externally
+    /// applied lock byte for byte, which the tests assert -- so whatever is
+    /// missing is in the operation, not the layout.
+    ///
+    /// Leading hypothesis, untested: this zeroes the WCDMA and GSM bitmaps and
+    /// the `+40` byte, following what the CP *reports* under a lock. What the CP
+    /// reports is not necessarily what it accepts, and "LTE B3 only, and no
+    /// WCDMA or GSM at all" may simply be refused as nonsensical and fall back
+    /// to unrestricted. Worth trying with the other RATs left as supported.
     ///
     /// Bands the part does not support are refused -- asking for one is a
     /// caller bug, and a modem restricted to a band it has no radio for would

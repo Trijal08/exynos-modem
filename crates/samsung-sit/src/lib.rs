@@ -348,7 +348,12 @@ pub(crate) fn valid_slice<const N: usize>(
 
 /// Wrap a request body in the 8-byte SIT header. Serializing a fixed header of
 /// `u8`/`u16` fields cannot fail.
-pub(crate) fn frame_header(id: u16, token: u16, body: &[u8]) -> Vec<u8> {
+///
+/// Note the body starts at `@8`, i.e. it *includes* the four reserved bytes
+/// every documented layout shows before the payload at `@12`. A caller building
+/// a probe by hand almost always wants four zero bytes first; see
+/// [`build_query`], which is that frame with an empty payload.
+pub fn frame_header(id: u16, token: u16, body: &[u8]) -> Vec<u8> {
     let total = HEADER_SIZE + body.len();
     let hdr = SitHeader {
         msg_type: msg_type::REQUEST,
@@ -425,6 +430,81 @@ pub(crate) fn expect_message(frame: &[u8], allowed: &[(u16, u8)]) -> Result<SitH
         }
     }
     Ok(hdr)
+}
+
+/// Name of a message id this crate knows, for diagnostics.
+///
+/// Only covers ids in [`msg_id`] -- the ones this codec builds or parses. The
+/// full downstream inventory is in `research/sit-protocol.md`; an id missing
+/// here is not necessarily unknown, just not implemented.
+pub fn message_name(id: u16) -> Option<&'static str> {
+    match id {
+        msg_id::GET_CALL_LIST => Some("GET_CALL_LIST"),
+        msg_id::DIAL => Some("DIAL"),
+        msg_id::LAST_CALL_FAIL_CAUSE => Some("LAST_CALL_FAIL_CAUSE"),
+        msg_id::ANSWER => Some("ANSWER"),
+        msg_id::HANGUP => Some("HANGUP"),
+        msg_id::CALL_STATE_CHANGED => Some("CALL_STATE_CHANGED"),
+        msg_id::SEND_SMS => Some("SEND_SMS"),
+        msg_id::SEND_SMS_EXPECT_MORE => Some("SEND_SMS_EXPECT_MORE"),
+        msg_id::SMS_ACK => Some("SMS_ACK"),
+        msg_id::GET_SMSC_ADDRESS => Some("GET_SMSC_ADDRESS"),
+        msg_id::NEW_SMS => Some("NEW_SMS"),
+        msg_id::NEW_SMS_STATUS_REPORT => Some("NEW_SMS_STATUS_REPORT"),
+        msg_id::GET_SIM_STATUS => Some("GET_SIM_STATUS"),
+        msg_id::SIM_IO => Some("SIM_IO"),
+        msg_id::GET_FACILITY_LOCK => Some("GET_FACILITY_LOCK"),
+        msg_id::GET_SIM_SLOT_STATUS => Some("GET_SIM_SLOT_STATUS"),
+        msg_id::SIM_SLOT_STATUS_CHANGED => Some("SIM_SLOT_STATUS_CHANGED"),
+        msg_id::SET_LOGICAL_SLOT_MAPPING => Some("SET_LOGICAL_SLOT_MAPPING"),
+        msg_id::GET_IMEI => Some("GET_IMEI"),
+        msg_id::GET_IMEISV => Some("GET_IMEISV"),
+        msg_id::GET_BASE_BAND_VERSION => Some("GET_BASE_BAND_VERSION"),
+        msg_id::SETUP_DATA_CALL => Some("SETUP_DATA_CALL"),
+        msg_id::DEACTIVATE_DATA_CALL => Some("DEACTIVATE_DATA_CALL"),
+        msg_id::GET_DATA_CALL_LIST => Some("GET_DATA_CALL_LIST"),
+        msg_id::SET_INITIAL_ATTACH_APN => Some("SET_INITIAL_ATTACH_APN"),
+        msg_id::DATA_CALL_LIST_CHANGED => Some("DATA_CALL_LIST_CHANGED"),
+        msg_id::SET_FAST_DORMANCY_INFO => Some("SET_FAST_DORMANCY_INFO"),
+        msg_id::SET_DATA_PROFILE => Some("SET_DATA_PROFILE"),
+        msg_id::GET_VOICE_REGISTRATION => Some("GET_VOICE_REGISTRATION"),
+        msg_id::GET_DATA_REGISTRATION => Some("GET_DATA_REGISTRATION"),
+        msg_id::GET_OPERATOR => Some("GET_OPERATOR"),
+        msg_id::QUERY_NETWORK_SELECTION_MODE => Some("QUERY_NETWORK_SELECTION_MODE"),
+        msg_id::SET_NETWORK_SELECTION_AUTO => Some("SET_NETWORK_SELECTION_AUTO"),
+        msg_id::SET_NETWORK_SELECTION_MANUAL => Some("SET_NETWORK_SELECTION_MANUAL"),
+        msg_id::GET_RADIO_CAPABILITY => Some("GET_RADIO_CAPABILITY"),
+        msg_id::GET_CELL_INFO_LIST => Some("GET_CELL_INFO_LIST"),
+        msg_id::SERVING_NETWORK => Some("SERVING_NETWORK"),
+        msg_id::GET_PS_SERVICE => Some("GET_PS_SERVICE"),
+        msg_id::GET_MANUAL_BAND_MODE => Some("GET_MANUAL_BAND_MODE"),
+        msg_id::SET_MANUAL_BAND_MODE => Some("SET_MANUAL_BAND_MODE"),
+        msg_id::NETWORK_SCAN => Some("NETWORK_SCAN"),
+        msg_id::NET_SCAN_RESULT => Some("NET_SCAN_RESULT"),
+        msg_id::REGISTRATION_FAILED => Some("REGISTRATION_FAILED"),
+        msg_id::SET_ALLOWED_NETWORK_TYPE_BITMAP => Some("SET_ALLOWED_NETWORK_TYPE_BITMAP"),
+        msg_id::GET_ALLOWED_NETWORK_TYPE_BITMAP => Some("GET_ALLOWED_NETWORK_TYPE_BITMAP"),
+        msg_id::SET_PREFERRED_DATA_MODEM => Some("SET_PREFERRED_DATA_MODEM"),
+        msg_id::SET_RADIO_POWER => Some("SET_RADIO_POWER"),
+        msg_id::GET_RADIO_POWER => Some("GET_RADIO_POWER"),
+        msg_id::RADIO_STATE_CHANGED => Some("RADIO_STATE_CHANGED"),
+        msg_id::GET_SIGNAL_STRENGTH => Some("GET_SIGNAL_STRENGTH"),
+        msg_id::SET_SCREEN_STATE => Some("SET_SCREEN_STATE"),
+        msg_id::SIGNAL_STRENGTH_CHANGED => Some("SIGNAL_STRENGTH_CHANGED"),
+        msg_id::DEVICE_INFO => Some("DEVICE_INFO"),
+        msg_id::SET_INDICATION_FILTER => Some("SET_INDICATION_FILTER"),
+        msg_id::SET_MODEM_CONFIG => Some("SET_MODEM_CONFIG"),
+        msg_id::SET_AP_SYSTEM_TIME => Some("SET_AP_SYSTEM_TIME"),
+        msg_id::GET_NITZ_TIME => Some("GET_NITZ_TIME"),
+        msg_id::NITZ_TIME_RECEIVED => Some("NITZ_TIME_RECEIVED"),
+        msg_id::IMS_SEND_SMS => Some("IMS_SEND_SMS"),
+        msg_id::IMS_SMS_ACK => Some("IMS_SMS_ACK"),
+        msg_id::IMS_NEW_SMS => Some("IMS_NEW_SMS"),
+        msg_id::CARRIER_CONFIG_MANIFEST => Some("CARRIER_CONFIG_MANIFEST"),
+        msg_id::CARRIER_CONFIG_SIM_INFO => Some("CARRIER_CONFIG_SIM_INFO"),
+        msg_id::OEM_CONFIG => Some("OEM_CONFIG"),
+        _ => None,
+    }
 }
 
 /// Convenience wrapper over [`expect_message`] for the common single-id response.

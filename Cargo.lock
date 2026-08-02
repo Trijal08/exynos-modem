@@ -715,12 +715,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "sit-client"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "samsung-sit",
+]
+
+[[package]]
 name = "sit-proxy"
 version = "0.1.0"
 dependencies = [
  "lexopt",
  "libc",
  "samsung-sit",
+]
+
+[[package]]
+name = "sit-tool"
+version = "0.1.0"
+dependencies = [
+ "lexopt",
+ "samsung-sit",
+ "sit-client",
 ]
 
 [[package]]

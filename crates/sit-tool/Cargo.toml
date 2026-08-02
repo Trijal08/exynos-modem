@@ -1,0 +1,17 @@
+[package]
+name = "sit-tool"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "Probe and decode the Exynos SIT control protocol"
+
+[[bin]]
+name = "sit-tool"
+path = "src/main.rs"
+
+[dependencies]
+samsung-sit = { path = "../samsung-sit" }
+sit-client = { path = "../sit-client" }
+# Tiny zero-dependency argument parser, as in sit-proxy and exynos-modem.
+lexopt = "0.3"

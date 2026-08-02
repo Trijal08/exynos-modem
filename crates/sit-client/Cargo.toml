@@ -1,0 +1,14 @@
+[package]
+name = "sit-client"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "Blocking client for the Exynos SIT control port, via sit-proxy or the device node"
+
+[dependencies]
+# Header framing and the frame_length() reassembly entry point.
+samsung-sit = { path = "../samsung-sit" }
+# poll(2) for read timeouts on the device node, which is a File and so has no
+# set_read_timeout of its own.
+libc = "0.2"
