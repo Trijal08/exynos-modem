@@ -18,21 +18,25 @@
 //! published bands with the gaps right in detail (no 6, 9-11, 15-16, 27, 31),
 //! plus B21 and B75 that the baseband has and the RF front end need not wire up.
 //!
-//! **`0x0731` clears a restriction but does not apply one** [2026-08-02, HW].
-//! The two directions do not behave alike, and only one of them works:
+//! **The request is not shaped like the response** [2026-08-02, HW]. `0x0731`
+//! takes the flag plus **one** block -- the selection -- so 44 payload bytes,
+//! where the response carries 87:
 //!
-//! - **Clearing works.** Sending the unrestricted payload while the modem was
-//!   locked to B20 was accepted (status 0, cause 0), `0x0730` read back
-//!   unrestricted, and the radio left B20 for B7 within ten seconds.
-//! - **Setting does not.** Sending an LTE=[3] selection -- byte-identical in
-//!   shape to the lock an external tool produced -- was *also* accepted with
-//!   status 0 and cause 0, and `manual_mode` did flip on, but `0x0730` read the
-//!   selection back as the full supported set and the radio stayed on B7 for
-//!   40 s. The CP takes the write, reports success, and ignores the selection.
+//! ```text
+//! 0x0730 response: u8 manual_mode | supported block | selected block   87 B
+//! 0x0731 request : u8 manual_mode | selection block                    44 B
+//! ```
 //!
-//! So [`ManualBandMode::payload_unrestricted`] is usable and
-//! [`ManualBandMode::payload_with_lte`] is **not yet** -- see its own docs. A
-//! `set_current_bands` implementation is still blocked.
+//! Getting that wrong fails *silently*: an 87-byte write is accepted with
+//! status 0 and cause 0, and the CP takes the first block -- the supported one
+//! -- as the selection, so the restriction reads back as "all bands" and the
+//! radio never moves. That cost two experiments here. It also explains why
+//! clearing appeared to work while setting did not: `manual_mode = 0` turns the
+//! restriction off whatever block follows it.
+//!
+//! With the right shape both directions are HW-validated: LTE=[3] moved the
+//! serving cell from EARFCN 3350 (B7) to 1600 (B3), and clearing moved it
+//! back.
 
 use crate::{expect_ok_response, frame_header, msg_id, SitError};
 
@@ -44,8 +48,11 @@ pub const BLOCK_LEN: usize = 43;
 pub const BLOCKS: usize = 2;
 /// Leading byte before the first block; unidentified, zero on this device.
 const PREAMBLE_LEN: usize = 1;
-/// Whole payload: preamble plus both blocks.
+/// Whole *response* payload: the flag plus both blocks.
 pub const PAYLOAD_LEN: usize = PREAMBLE_LEN + BLOCKS * BLOCK_LEN;
+/// Whole *request* payload: the flag plus the selection block only. The two are
+/// deliberately different; see the module docs.
+pub const REQUEST_PAYLOAD_LEN: usize = PREAMBLE_LEN + BLOCK_LEN;
 
 /// Field offsets and widths inside one block.
 const LTE: (usize, usize) = (0, 10);
@@ -114,37 +121,28 @@ impl ManualBandMode {
         }
     }
 
-    /// Payload that lifts any band restriction, for
+    /// Request payload that lifts any band restriction, for
     /// [`build_set_manual_band_mode_raw`].
     ///
-    /// Clears the manual-mode flag and mirrors the supported block into the
-    /// selection, which is exactly the shape the CP itself reports when
-    /// unrestricted -- so this reproduces a known-good state rather than
-    /// inventing one. HW-validated: the CP accepted it (status 0, cause 0) and
-    /// the radio left the locked band within ten seconds.
+    /// The flag clear, then the supported block as the (now inert) selection.
+    /// 44 bytes -- the request shape, not the response's. HW-validated: the CP
+    /// accepted it and the radio left the locked band within ten seconds.
     pub fn payload_unrestricted(&self) -> Vec<u8> {
-        let mut p = self.payload.clone();
-        p[0] = 0;
-        let (sup, sel) = (PREAMBLE_LEN, PREAMBLE_LEN + BLOCK_LEN);
-        p.copy_within(sup..sup + BLOCK_LEN, sel);
-        p[sel + FLAGS] = UNRESTRICTED_SELECTION_FLAGS;
+        let mut p = Vec::with_capacity(REQUEST_PAYLOAD_LEN);
+        p.push(0);
+        p.extend_from_slice(&self.payload[PREAMBLE_LEN..PREAMBLE_LEN + BLOCK_LEN]);
+        p[PREAMBLE_LEN + FLAGS] = UNRESTRICTED_SELECTION_FLAGS;
         p
     }
 
-    /// Payload restricting LTE to `bands`.
+    /// Request payload restricting LTE to `bands`, for
+    /// [`build_set_manual_band_mode_raw`].
     ///
-    /// **Sending this does not currently work**, and the failure is silent: the
-    /// CP answers status 0 / cause 0 and sets `manual_mode`, but reads the
-    /// selection back as the full supported set and does not move the radio.
-    /// Kept because the *encoding* is right -- it reproduces an externally
-    /// applied lock byte for byte, which the tests assert -- so whatever is
-    /// missing is in the operation, not the layout.
-    ///
-    /// Leading hypothesis, untested: this zeroes the WCDMA and GSM bitmaps and
-    /// the `+40` byte, following what the CP *reports* under a lock. What the CP
-    /// reports is not necessarily what it accepts, and "LTE B3 only, and no
-    /// WCDMA or GSM at all" may simply be refused as nonsensical and fall back
-    /// to unrestricted. Worth trying with the other RATs left as supported.
+    /// The flag set, then one selection block carrying the LTE bitmap; WCDMA
+    /// and GSM keep their supported values, since a restriction that also
+    /// silently dropped every other RAT is not what a caller asking about LTE
+    /// means. 44 bytes. HW-validated with LTE=[3]: the serving cell moved from
+    /// EARFCN 3350 (B7) to 1600 (B3).
     ///
     /// Bands the part does not support are refused -- asking for one is a
     /// caller bug, and a modem restricted to a band it has no radio for would
@@ -161,14 +159,16 @@ impl ManualBandMode {
                 });
             }
         }
-        let mut p = self.payload.clone();
-        p[0] = 1;
-        let sel = PREAMBLE_LEN + BLOCK_LEN;
-        p[sel..sel + BLOCK_LEN].fill(0);
+        let mut p = Vec::with_capacity(REQUEST_PAYLOAD_LEN);
+        p.push(1);
+        p.extend_from_slice(&self.payload[PREAMBLE_LEN..PREAMBLE_LEN + BLOCK_LEN]);
+        let sel = PREAMBLE_LEN;
+        p[sel + LTE.0..sel + LTE.0 + LTE.1].fill(0);
         for b in bands {
             let bit = (*b - 1) as usize;
             p[sel + LTE.0 + bit / 8] |= 1 << (bit % 8);
         }
+        p[sel + FLAGS] = UNRESTRICTED_SELECTION_FLAGS;
         Ok(p)
     }
 }
@@ -347,30 +347,49 @@ mod tests {
         assert_eq!(&req[12..], &captured()[12..]);
     }
 
-    /// The unrestricted payload has to come out byte-identical to the one the
-    /// CP itself reports when unrestricted -- that identity is why sending it
-    /// is safe, and it is what was accepted on hardware.
+    /// A request is the flag plus *one* block, not the response's two. Sending
+    /// the response's shape is accepted and silently wrong -- the CP reads the
+    /// supported block as the selection -- so the length is the guard.
     #[test]
-    fn the_unrestricted_payload_is_the_cps_own() {
-        let locked = parse_manual_band_mode(&captured_locked()).unwrap();
-        let free = parse_manual_band_mode(&captured()).unwrap();
-        assert_eq!(locked.payload_unrestricted(), free.payload);
-
-        // And it round-trips back through the parser as unrestricted.
-        let mut frame = captured_locked();
-        frame[12..].copy_from_slice(&locked.payload_unrestricted());
-        let reparsed = parse_manual_band_mode(&frame).unwrap();
-        assert!(!reparsed.manual_mode);
-        assert_eq!(reparsed.selected.lte, reparsed.supported.lte);
+    fn requests_carry_one_block_not_two() {
+        let m = parse_manual_band_mode(&captured()).unwrap();
+        assert_eq!(REQUEST_PAYLOAD_LEN, 44);
+        assert_eq!(PAYLOAD_LEN, 87);
+        assert_eq!(m.payload_unrestricted().len(), REQUEST_PAYLOAD_LEN);
+        assert_eq!(m.payload_with_lte(&[3]).unwrap().len(), REQUEST_PAYLOAD_LEN);
+        // The frame the CP actually accepted for B3, 12 + 44.
+        let req = build_set_manual_band_mode_raw(1, &m.payload_with_lte(&[3]).unwrap()).unwrap();
+        assert_eq!(req.len(), 56);
     }
 
-    /// And a B20 selection has to reproduce the lock the CP produced when one
-    /// was applied externally.
+    /// The exact bytes hardware accepted for LTE=[3], which moved the serving
+    /// cell from EARFCN 3350 to 1600.
     #[test]
-    fn an_lte_selection_reproduces_an_external_lock() {
-        let free = parse_manual_band_mode(&captured()).unwrap();
-        let want = parse_manual_band_mode(&captured_locked()).unwrap();
-        assert_eq!(free.payload_with_lte(&[20]).unwrap(), want.payload);
+    fn the_b3_request_is_the_one_hardware_took() {
+        let m = parse_manual_band_mode(&captured()).unwrap();
+        let want = "010400000000000000000000000000000000000000000000000000000000000000                    bb000400420000000f0000";
+        let got: String = m
+            .payload_with_lte(&[3])
+            .unwrap()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(got, want.replace(['\n', ' '], ""));
+    }
+
+    #[test]
+    fn clearing_sets_the_flag_and_keeps_the_supported_bitmaps() {
+        let locked = parse_manual_band_mode(&captured_locked()).unwrap();
+        let p = locked.payload_unrestricted();
+        assert_eq!(p[0], 0);
+        // The bitmaps come across verbatim...
+        let sup = &locked.payload[PREAMBLE_LEN..PREAMBLE_LEN + BLOCK_LEN];
+        assert_eq!(&p[PREAMBLE_LEN..PREAMBLE_LEN + FLAGS], &sup[..FLAGS]);
+        // ...but +40 carries the value an unrestricted selection reads, not the
+        // supported block's. Which of the two the CP wants is untested; the
+        // flag at @12 is what actually lifts the restriction.
+        assert_eq!(p[PREAMBLE_LEN + FLAGS], UNRESTRICTED_SELECTION_FLAGS);
+        assert_eq!(sup[FLAGS], 0x1f);
     }
 
     #[test]
@@ -384,9 +403,14 @@ mod tests {
         assert!(m.payload_with_lte(&[]).is_err());
         // Two supported bands are fine, and both bits land.
         let p = m.payload_with_lte(&[3, 20]).unwrap();
-        let sel = PREAMBLE_LEN + BLOCK_LEN;
-        assert_eq!(bands_from_bitmap(&p[sel..sel + LTE.1]), vec![3, 20]);
+        assert_eq!(
+            bands_from_bitmap(&p[PREAMBLE_LEN..PREAMBLE_LEN + LTE.1]),
+            vec![3, 20]
+        );
         assert_eq!(p[0], 1);
+        // WCDMA keeps its supported value rather than being dropped.
+        let w = PREAMBLE_LEN + WCDMA.0;
+        assert_eq!(bands_from_bitmap(&p[w..w + WCDMA.1]), m.supported.wcdma);
     }
 
     #[test]
