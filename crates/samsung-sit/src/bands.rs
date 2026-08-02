@@ -18,12 +18,13 @@
 //! published bands with the gaps right in detail (no 6, 9-11, 15-16, 27, 31),
 //! plus B21 and B75 that the baseband has and the RF front end need not wire up.
 //!
-//! **Nothing here is a setter yet.** `0x0731`'s builder memcpys a caller-supplied
-//! buffer straight in, so the request format is inferred from the response's
-//! rather than attested; [`build_set_manual_band_mode_raw`] exists to echo a
-//! response's own payload back unchanged, which tests that inference without
-//! risking a wrong write. A real setter would write the selection block and the
-//! `manual_mode` flag, which is now known to be what an external lock changes.
+//! **`0x0731` writes the same payload back**, HW-validated 2026-08-02: sending
+//! the unrestricted payload while the modem was locked to B20 was accepted
+//! (status 0, cause 0), `0x0730` read back unrestricted, and the radio left B20
+//! for B7 within ten seconds. So the vendor builder's opaque `memcpy` carries
+//! exactly this structure, and a band setter over SIT is real -- see
+//! [`ManualBandMode::payload_unrestricted`] and
+//! [`ManualBandMode::payload_with_lte`].
 
 use crate::{expect_ok_response, frame_header, msg_id, SitError};
 
@@ -53,6 +54,8 @@ const GSM: (usize, usize) = (36, 4);
 /// when unrestricted, dropping to `0x00` when a lock is applied -- so it tracks
 /// the selection rather than distinguishing the blocks. Not decoded.
 const FLAGS: usize = 40;
+/// What `+40` reads in an unrestricted selection block.
+const UNRESTRICTED_SELECTION_FLAGS: u8 = 0x0f;
 
 /// One block of the message: the bands it names, per RAT.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -101,6 +104,57 @@ impl ManualBandMode {
         } else {
             &self.supported
         }
+    }
+
+    /// Payload that lifts any band restriction, for
+    /// [`build_set_manual_band_mode_raw`].
+    ///
+    /// Clears the manual-mode flag and mirrors the supported block into the
+    /// selection, which is exactly the shape the CP itself reports when
+    /// unrestricted -- so this reproduces a known-good state rather than
+    /// inventing one. HW-validated: the CP accepted it (status 0, cause 0) and
+    /// the radio left the locked band within ten seconds.
+    pub fn payload_unrestricted(&self) -> Vec<u8> {
+        let mut p = self.payload.clone();
+        p[0] = 0;
+        let (sup, sel) = (PREAMBLE_LEN, PREAMBLE_LEN + BLOCK_LEN);
+        p.copy_within(sup..sup + BLOCK_LEN, sel);
+        p[sel + FLAGS] = UNRESTRICTED_SELECTION_FLAGS;
+        p
+    }
+
+    /// Payload restricting LTE to `bands`, for
+    /// [`build_set_manual_band_mode_raw`].
+    ///
+    /// Follows the shape an externally applied lock produced: the manual-mode
+    /// flag set, the selection block zeroed apart from the LTE bitmap, and its
+    /// `+40` byte cleared. The supported block is left byte-exact, since it is
+    /// the CP's own report of the part and not ours to restate.
+    ///
+    /// Bands the part does not support are refused -- asking for one is a
+    /// caller bug, and a modem restricted to a band it has no radio for would
+    /// simply lose service.
+    pub fn payload_with_lte(&self, bands: &[u16]) -> Result<Vec<u8>, SitError> {
+        if bands.is_empty() {
+            return Err(SitError::ArgOutOfRange("LTE band selection is empty"));
+        }
+        for b in bands {
+            if !self.supported.lte.contains(b) {
+                return Err(SitError::Unsupported {
+                    what: "LTE band",
+                    value: *b as usize,
+                });
+            }
+        }
+        let mut p = self.payload.clone();
+        p[0] = 1;
+        let sel = PREAMBLE_LEN + BLOCK_LEN;
+        p[sel..sel + BLOCK_LEN].fill(0);
+        for b in bands {
+            let bit = (*b - 1) as usize;
+            p[sel + LTE.0 + bit / 8] |= 1 << (bit % 8);
+        }
+        Ok(p)
     }
 }
 
@@ -155,9 +209,10 @@ pub fn parse_manual_band_mode(frame: &[u8]) -> Result<ManualBandMode, SitError> 
 /// The downstream builder (`ProtocolMiscBuilder::SetManualBandMode`) memcpys its
 /// caller's buffer to `@12` and sends `len + 0xc` bytes, so the request is the
 /// response's shape without the status word. Nothing attests that the *content*
-/// is the same structure, which is why this takes raw bytes: echoing a
-/// response's own payload back is a no-op that tests the format with nothing to
-/// get wrong. Build a modified one only once that round-trip is known to work.
+/// is the same structure *a priori*, which is why this takes raw bytes -- but
+/// hardware since says it is: see the module docs. Build the payload with
+/// [`ManualBandMode::payload_unrestricted`] or
+/// [`ManualBandMode::payload_with_lte`] rather than by hand.
 pub fn build_set_manual_band_mode_raw(token: u16, payload: &[u8]) -> Result<Vec<u8>, SitError> {
     // The vendor builder clamps at 0x7f4; refuse rather than send a truncation.
     if payload.is_empty() || payload.len() > 0x7f4 {
@@ -275,6 +330,48 @@ mod tests {
         assert_eq!(&req[..4], &[0x00, 0x00, 0x31, 0x07]);
         assert_eq!(u16::from_le_bytes([req[4], req[5]]), 99);
         assert_eq!(&req[12..], &captured()[12..]);
+    }
+
+    /// The unrestricted payload has to come out byte-identical to the one the
+    /// CP itself reports when unrestricted -- that identity is why sending it
+    /// is safe, and it is what was accepted on hardware.
+    #[test]
+    fn the_unrestricted_payload_is_the_cps_own() {
+        let locked = parse_manual_band_mode(&captured_locked()).unwrap();
+        let free = parse_manual_band_mode(&captured()).unwrap();
+        assert_eq!(locked.payload_unrestricted(), free.payload);
+
+        // And it round-trips back through the parser as unrestricted.
+        let mut frame = captured_locked();
+        frame[12..].copy_from_slice(&locked.payload_unrestricted());
+        let reparsed = parse_manual_band_mode(&frame).unwrap();
+        assert!(!reparsed.manual_mode);
+        assert_eq!(reparsed.selected.lte, reparsed.supported.lte);
+    }
+
+    /// And a B20 selection has to reproduce the lock the CP produced when one
+    /// was applied externally.
+    #[test]
+    fn an_lte_selection_reproduces_an_external_lock() {
+        let free = parse_manual_band_mode(&captured()).unwrap();
+        let want = parse_manual_band_mode(&captured_locked()).unwrap();
+        assert_eq!(free.payload_with_lte(&[20]).unwrap(), want.payload);
+    }
+
+    #[test]
+    fn a_selection_the_part_cannot_do_is_refused() {
+        let m = parse_manual_band_mode(&captured()).unwrap();
+        // B11 is not in this part's supported list.
+        assert!(matches!(
+            m.payload_with_lte(&[11]),
+            Err(SitError::Unsupported { .. })
+        ));
+        assert!(m.payload_with_lte(&[]).is_err());
+        // Two supported bands are fine, and both bits land.
+        let p = m.payload_with_lte(&[3, 20]).unwrap();
+        let sel = PREAMBLE_LEN + BLOCK_LEN;
+        assert_eq!(bands_from_bitmap(&p[sel..sel + LTE.1]), vec![3, 20]);
+        assert_eq!(p[0], 1);
     }
 
     #[test]
