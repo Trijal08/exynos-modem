@@ -509,10 +509,12 @@ pub extern "C" fn samsung_aims_message_name(id: u16) -> *const c_char {
 }
 
 /// Whether a message id belongs to the AIMS group at all, so a caller can route
-/// an indication without a table of its own.
+/// an indication without a table of its own. A C boolean, matching the rest of
+/// this ABI -- the header carries no <stdbool.h> and its consumers build as
+/// gnu89, where `bool` is not a keyword.
 #[no_mangle]
-pub extern "C" fn samsung_aims_is_aims_message(id: u16) -> bool {
-    (0x0d00..=0x0dff).contains(&id)
+pub extern "C" fn samsung_aims_is_aims_message(id: u16) -> u8 {
+    u8::from((0x0d00..=0x0dff).contains(&id))
 }
 
 fn aims_name_cstr(id: u16) -> *const c_char {
@@ -703,7 +705,7 @@ mod tests {
             assert_eq!(CStr::from_ptr(n).to_str().unwrap(), "AIMS_STACK_START_REQ");
         }
         assert!(samsung_aims_message_name(0x0600).is_null());
-        assert!(samsung_aims_is_aims_message(0x0d05));
-        assert!(!samsung_aims_is_aims_message(0x0009));
+        assert_eq!(samsung_aims_is_aims_message(0x0d05), 1);
+        assert_eq!(samsung_aims_is_aims_message(0x0009), 0);
     }
 }

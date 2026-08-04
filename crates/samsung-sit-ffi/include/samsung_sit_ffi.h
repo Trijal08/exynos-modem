@@ -850,9 +850,11 @@ const char *samsung_aims_message_name(uint16_t id);
 
 /*
  Whether a message id belongs to the AIMS group at all, so a caller can route
- an indication without a table of its own.
+ an indication without a table of its own. A C boolean, matching the rest of
+ this ABI -- the header carries no <stdbool.h> and its consumers build as
+ gnu89, where `bool` is not a keyword.
  */
-bool samsung_aims_is_aims_message(uint16_t id);
+uint8_t samsung_aims_is_aims_message(uint16_t id);
 
 /*
  Wrap an arbitrary body in the 8-byte SIT request header.
