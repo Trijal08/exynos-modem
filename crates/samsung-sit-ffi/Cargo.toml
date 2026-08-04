@@ -19,6 +19,8 @@ crate-type = ["lib", "cdylib", "staticlib"]
 # The pure codec. This crate adds only the C-ABI marshalling on top, so it stays
 # dependency-free (any GLib coupling lives in the C caller, not here).
 samsung-sit = { path = "../samsung-sit" }
+# The AIMS codec shares this shim rather than getting a second one; see src/aims.rs.
+samsung-aims = { path = "../samsung-aims" }
 
 [build-dependencies]
 # Generates include/samsung_sit_ffi.h from the #[repr(C)] types (see build.rs).

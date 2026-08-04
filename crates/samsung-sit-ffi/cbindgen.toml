@@ -12,8 +12,16 @@ header = """/* SPDX-License-Identifier: GPL-2.0-or-later */
 /* Copyright (C) 2026 The exynos-modem authors */
 
 /*
- * C ABI for the samsung-sit codec (Rust). GENERATED from the #[repr(C)] types
- * in ../src/ by build.rs (cbindgen) -- do not edit by hand. GLib-free: builders
+ * C ABI for the samsung-sit and samsung-aims codecs (Rust). GENERATED from the
+ * #[repr(C)] types in ../src/ by build.rs (cbindgen) -- do not edit by hand.
+ *
+ * Two protocols, one shim. SIT and AIMS are separate codec crates because they
+ * are separate protocols that merely share a pipe, but AIMS reports the same
+ * error type, so it reuses the status codes, the error message and the byte
+ * buffers here rather than duplicating them. Symbols are prefixed
+ * samsung_sit_ or samsung_aims_ accordingly.
+ *
+ * GLib-free: builders
  * return a heap byte buffer via out-params, parsers fill a caller-provided
  * struct, errors are a status code plus samsung_sit_last_error_message(). A
  * GLib-based caller re-wraps these into its own GByteArray/GError types behind a

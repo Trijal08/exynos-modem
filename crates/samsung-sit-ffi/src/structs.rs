@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// Copy `s` into a fixed NUL-terminated C buffer, truncating to fit.
-fn copy_cstr(dst: &mut [c_char], s: &str) {
+pub(crate) fn copy_cstr(dst: &mut [c_char], s: &str) {
     dst.fill(0);
     let bytes = s.as_bytes();
     let n = bytes.len().min(dst.len() - 1);

@@ -652,6 +652,7 @@ name = "samsung-sit-ffi"
 version = "0.1.0"
 dependencies = [
  "cbindgen",
+ "samsung-aims",
  "samsung-sit",
 ]
 

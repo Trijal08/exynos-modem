@@ -2,8 +2,16 @@
 /* Copyright (C) 2026 The exynos-modem authors */
 
 /*
- * C ABI for the samsung-sit codec (Rust). GENERATED from the #[repr(C)] types
- * in ../src/ by build.rs (cbindgen) -- do not edit by hand. GLib-free: builders
+ * C ABI for the samsung-sit and samsung-aims codecs (Rust). GENERATED from the
+ * #[repr(C)] types in ../src/ by build.rs (cbindgen) -- do not edit by hand.
+ *
+ * Two protocols, one shim. SIT and AIMS are separate codec crates because they
+ * are separate protocols that merely share a pipe, but AIMS reports the same
+ * error type, so it reuses the status codes, the error message and the byte
+ * buffers here rather than duplicating them. Symbols are prefixed
+ * samsung_sit_ or samsung_aims_ accordingly.
+ *
+ * GLib-free: builders
  * return a heap byte buffer via out-params, parsers fill a caller-provided
  * struct, errors are a status code plus samsung_sit_last_error_message(). A
  * GLib-based caller re-wraps these into its own GByteArray/GError types behind a
@@ -94,6 +102,26 @@
 #define SAMSUNG_SIT_MAX_SIM_IO_DATA 512
 
 /*
+ Number field of a ring or a dial; the vendor's own cap.
+ */
+#define AIMS_MAX_NUMBER 514
+
+/*
+ P-Associated-URI list of a registration indication.
+ */
+#define AIMS_MAX_URIS 1001
+
+/*
+ Release-reason text of a registration indication.
+ */
+#define AIMS_MAX_REASON 257
+
+/*
+ Caller display name of a ring.
+ */
+#define AIMS_MAX_DISPLAY_NAME 130
+
+/*
  Stands in for an absent cause; no 3GPP cause uses it, and it keeps the
  "absent" case out of the valid 0..=255 range.
  */
@@ -135,6 +163,17 @@ typedef enum {
      */
     SAMSUNG_SIT_STATUS_UTF8 = 15,
 } SamsungSitStatus;
+
+/*
+ Which of a [`SamsungAimsConfigEntry`]'s value fields carries the value. The
+ wire has no type byte -- a reader needs the tag table -- so the caller has to
+ say, exactly as the vendor's builder does.
+ */
+typedef enum {
+    SAMSUNG_AIMS_VALUE_TYPE_INT = 0,
+    SAMSUNG_AIMS_VALUE_TYPE_STR = 1,
+    SAMSUNG_AIMS_VALUE_TYPE_BYTES = 2,
+} SamsungAimsValueType;
 
 /*
  Radio power state exposed to C.
@@ -182,6 +221,118 @@ typedef enum {
     SAMSUNG_SIT_EF_STRUCTURE_LINEAR_FIXED = 1,
     SAMSUNG_SIT_EF_STRUCTURE_CYCLIC = 2,
 } SamsungSitEfStructure;
+
+/*
+ One hidden-menu configuration entry.
+
+ Only the field named by `value_type` is read. `str_value` must be a
+ NUL-terminated UTF-8 string; `bytes_value`/`bytes_len` describe a readable
+ buffer.
+ */
+typedef struct {
+    uint16_t tag;
+    SamsungAimsValueType value_type;
+    uint32_t int_value;
+    const char *str_value;
+    const uint8_t *bytes_value;
+    size_t bytes_len;
+} SamsungAimsConfigEntry;
+
+/*
+ A set of frames a single logical request became. Freed with
+ [`samsung_aims_frame_list_free`].
+ */
+typedef struct {
+    uint8_t **frames;
+    size_t *lens;
+    size_t count;
+} SamsungAimsFrameList;
+
+/*
+ The IMS PDN as `ADD_PDN_INFO` describes it.
+
+ Addresses are the CP's own text form, NUL-terminated: `address_v4`/`v6` are
+ what the data call was granted, and the P-CSCF lists come straight from its
+ response. An empty or unset address string means "none" and is sent as all
+ zeros. Only the cellular shape is modelled; Wi-Fi calling moves four blocks
+ around and needs a capture we do not have.
+ */
+typedef struct {
+    /*
+     `ApnNetType`'s category: 0 internet, 1 emergency, 2 IMS, 3 RCS.
+     */
+    uint8_t category;
+    /*
+     Address families granted -- the data-call response's `addr_type`, not
+     what was requested.
+     */
+    uint8_t ip_type;
+    char address_v4[16];
+    char address_v6[46];
+    uint8_t pcscf_v4_count;
+    char pcscf_v4[SAMSUNG_SIT_PCSCF_MAX][16];
+    uint8_t pcscf_v6_count;
+    char pcscf_v6[SAMSUNG_SIT_PCSCF_MAX][46];
+    char dns_v4[2][16];
+    char dns_v6[2][46];
+} SamsungAimsPdnInfo;
+
+/*
+ A decoded `REGISTRATION` (0x0d05) indication.
+ */
+typedef struct {
+    /*
+     1 not registered, 2 registered; anything else is the CP's own value.
+     */
+    uint8_t state;
+    uint8_t registered;
+    uint8_t feature;
+    uint32_t feature_bitmask;
+    /*
+     SIP status of the last attempt; 0 on success.
+     */
+    uint16_t status_code;
+    /*
+     P-Associated-URI list from the 200 OK, comma-separated as the CP sends
+     it. Empty unless registered.
+     */
+    char uris[AIMS_MAX_URIS];
+    char reason[AIMS_MAX_REASON];
+} SamsungAimsRegistration;
+
+/*
+ A decoded `CALL_RING` (0x0d01) indication.
+ */
+typedef struct {
+    uint16_t call_type;
+    uint8_t call_id;
+    /*
+     The caller's number as presented; empty when withheld.
+     */
+    char number[AIMS_MAX_NUMBER];
+    char display_name[AIMS_MAX_DISPLAY_NAME];
+} SamsungAimsCallRing;
+
+/*
+ A decoded `CALL_STATUS` (0x0d04) indication.
+ */
+typedef struct {
+    uint16_t call_type;
+    uint8_t call_id;
+    /*
+     0 active, 1 holding, 2 dialing, 3 alerting, 4 incoming, 5 waiting,
+     6 released, 7/8 held by MO/MT.
+     */
+    uint8_t state;
+    uint8_t state_reason;
+    /*
+     Q.850 cause once released; the CP leaves 31 here while a call is up, so
+     it only means anything on a release.
+     */
+    uint8_t end_cause;
+    uint16_t media_direction;
+    char connected_number[AIMS_MAX_NUMBER];
+} SamsungAimsCallStatus;
 
 /*
  Credentials for an APN, for the three requests that name one.
@@ -592,6 +743,116 @@ void samsung_sit_buf_free(uint8_t *ptr, size_t len);
 SamsungSitStatus samsung_sit_frame_peek_length(const uint8_t *data,
                                                size_t len,
                                                uint16_t *out_length);
+
+/*
+ `STACK_START_REQ` (0x0d39) -- bring the CP's IMS stack up.
+
+ `stack_type` is the SIT port's stack, numbered from one, and `sim_status` is
+ 1 once the SIM is usable.
+ */
+SamsungSitStatus samsung_aims_build_stack_start(uint16_t token,
+                                                uint8_t sim_status,
+                                                uint8_t stack_type,
+                                                uint8_t **out,
+                                                size_t *out_len);
+
+/*
+ `STACK_STOP_REQ` (0x0d3a).
+ */
+SamsungSitStatus samsung_aims_build_stack_stop(uint16_t token,
+                                               uint8_t sim_status,
+                                               uint8_t stack_type,
+                                               uint8_t **out,
+                                               size_t *out_len);
+
+/*
+ `DEREGISTRATION` (0x0d06) -- leave the network before the stack stops, so it
+ sees a REGISTER with `Expires: 0` rather than a silent disappearance.
+ */
+SamsungSitStatus samsung_aims_build_deregistration(uint16_t token, uint8_t **out, size_t *out_len);
+
+/*
+ `HIDDEN_MENU` (0x0d07) -- the CP's IMS configuration, including the SIP
+ User-Agent it cannot invent.
+
+ A set larger than one segment becomes several frames, all but the last
+ flagged `more_expected`; send them in order. Free the result with
+ [`samsung_aims_frame_list_free`]. Tokens run from `token` upwards, one per
+ frame.
+ */
+SamsungSitStatus samsung_aims_build_hidden_menu(uint16_t token,
+                                                const SamsungAimsConfigEntry *entries,
+                                                size_t n_entries,
+                                                SamsungAimsFrameList *out);
+
+/*
+ Free a [`SamsungAimsFrameList`] and every frame in it.
+ */
+void samsung_aims_frame_list_free(SamsungAimsFrameList *list);
+
+/*
+ `ADD_PDN_INFO` (0x0d08) -- hand the IMS stack the PDN it registers over.
+ */
+SamsungSitStatus samsung_aims_build_add_pdn_info(uint16_t token,
+                                                 const SamsungAimsPdnInfo *info,
+                                                 uint8_t **out,
+                                                 size_t *out_len);
+
+/*
+ `DIAL` (0x0d00). `clir` is 0 network default, 1 invocation, 2 suppression.
+ */
+SamsungSitStatus samsung_aims_build_dial(uint16_t token,
+                                         const char *number,
+                                         uint8_t clir,
+                                         uint8_t **out,
+                                         size_t *out_len);
+
+/*
+ `ANSWER` (0x0d02).
+ */
+SamsungSitStatus samsung_aims_build_answer(uint16_t token, uint8_t **out, size_t *out_len);
+
+/*
+ `HANGUP` (0x0d03). `reason` is the CP's release reason: 0 for an ordinary
+ local hang-up, 2 for declining a ringing call.
+ */
+SamsungSitStatus samsung_aims_build_hangup(uint16_t token,
+                                           uint8_t call_id,
+                                           uint8_t reason,
+                                           uint8_t **out,
+                                           size_t *out_len);
+
+/*
+ Parse a `REGISTRATION` (0x0d05) indication.
+ */
+SamsungSitStatus samsung_aims_parse_registration(const uint8_t *data,
+                                                 size_t len,
+                                                 SamsungAimsRegistration *out);
+
+/*
+ Parse a `CALL_RING` (0x0d01) indication.
+ */
+SamsungSitStatus samsung_aims_parse_call_ring(const uint8_t *data,
+                                              size_t len,
+                                              SamsungAimsCallRing *out);
+
+/*
+ Parse a `CALL_STATUS` (0x0d04) indication.
+ */
+SamsungSitStatus samsung_aims_parse_call_status(const uint8_t *data,
+                                                size_t len,
+                                                SamsungAimsCallStatus *out);
+
+/*
+ A static name for an AIMS message id, or null for one outside the group.
+ */
+const char *samsung_aims_message_name(uint16_t id);
+
+/*
+ Whether a message id belongs to the AIMS group at all, so a caller can route
+ an indication without a table of its own.
+ */
+bool samsung_aims_is_aims_message(uint16_t id);
 
 /*
  Wrap an arbitrary body in the 8-byte SIT request header.

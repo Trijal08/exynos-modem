@@ -27,10 +27,12 @@ use std::ffi::CString;
 
 use samsung_sit::SitError;
 
+mod aims;
 mod builders;
 mod parsers;
 mod structs;
 
+pub use aims::*;
 pub use structs::*;
 
 /// SIM-slot table dimensions, surfaced to C for the fixed-size arrays in
