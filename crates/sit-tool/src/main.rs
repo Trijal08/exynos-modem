@@ -19,6 +19,8 @@ use std::time::Duration;
 use samsung_sit as sit;
 use sit_client::SitClient;
 
+mod ims;
+
 const USAGE: &str = "\
 sit-tool -- probe and decode the Exynos SIT control protocol
 
@@ -41,6 +43,15 @@ Commands:
   bands set BAND[,BAND]   use exactly these LTE bands; everything else,
                           including other RATs, is cleared (0x0731)
   bands clear             lift any band restriction (0x0731)
+  ims status              is the CP's IMS stack configured, and is a PDN up?
+  ims up [CID] [SECS]     bring up the ims PDN, provision the CP's IMS stack
+                          and wait for it to report registration
+  ims down [CID]          deregister, stop the stack, drop the PDN
+  ims listen [SECS]       decode AIMS ring/call-state indications
+  ims answer-next [SECS]  answer the first incoming AIMS call, then follow it
+  ims answer              answer now
+  ims hangup [ID] [REASON]
+  ims dial NUMBER [SECS]  place a VoLTE call -- this rings a real phone
 
 Frame offsets: a request is an 8-byte header, a 4-byte reserved word at @8,
 then the payload at @12.  Every layout in research/sit-protocol.md is quoted as
@@ -269,7 +280,15 @@ fn main() {
             println!("monitoring indications; ^C to stop");
             while std::time::Instant::now() < until {
                 match c.read_frame(Duration::from_secs(1)) {
-                    Ok(f) => show(&f, payload),
+                    Ok(f) => match ims::describe(&f) {
+                        Some(d) => {
+                            println!("{d}");
+                            if payload && f.len() > sit::HEADER_SIZE {
+                                hexdump("payload", &f[sit::HEADER_SIZE..]);
+                            }
+                        }
+                        None => show(&f, payload),
+                    },
                     Err(sit_client::Error::Timeout) => continue,
                     Err(e) => die(e),
                 }
@@ -297,6 +316,7 @@ fn main() {
             }
             Some(other) => die(format!("unknown bands subcommand {other:?}")),
         },
+        "ims" => ims::run(&mut c, timeout, port, &args[1..], payload),
         other => die(format!("unknown command {other:?}; try --help")),
     }
 }

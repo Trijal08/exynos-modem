@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 samsung-sit = { path = "../samsung-sit" }
+samsung-aims = { path = "../samsung-aims" }
 sit-client = { path = "../sit-client" }
 # Tiny zero-dependency argument parser, as in sit-proxy and exynos-modem.
 lexopt = "0.3"
