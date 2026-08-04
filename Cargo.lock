@@ -634,6 +634,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "samsung-aims"
+version = "0.1.0"
+dependencies = [
+ "samsung-sit",
+]
+
+[[package]]
 name = "samsung-sit"
 version = "0.1.0"
 dependencies = [
@@ -737,6 +744,7 @@ name = "sit-tool"
 version = "0.1.0"
 dependencies = [
  "lexopt",
+ "samsung-aims",
  "samsung-sit",
  "sit-client",
 ]

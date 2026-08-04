@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[package]
+name = "samsung-aims"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "Codec for AIMS, the Samsung IMS protocol tunnelled through SIT"
+
+[dependencies]
+# Only for the SIT envelope and the shared error type: SIT is the transport, and
+# it never looks inside an AIMS payload.
+samsung-sit = { path = "../samsung-sit" }
