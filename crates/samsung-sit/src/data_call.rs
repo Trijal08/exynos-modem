@@ -11,10 +11,17 @@
 //! base offset differs: `0x0c` for the response (8-byte header + 4-byte status)
 //! and `0x09` for the indication (header + a 1-byte call count).
 //!
-//! All v4/v6/DNS/gateway offsets are confirmed against captured v4, v6-only and
-//! dual-stack responses (see research/sit-protocol.md); only the P-CSCF /
-//! LP-retry / AMBR / QoS extensions past byte 132 (sized by
-//! `DetermineDCTypeBySize`) remain unmodeled.
+//! All v4/v6/DNS offsets are confirmed against captured v4, v6-only and
+//! dual-stack responses (see research/sit-protocol.md); the LP-retry / AMBR /
+//! QoS extensions past byte 132 (sized by `DetermineDCTypeBySize`) remain
+//! unmodeled.
+//!
+//! The two regions at `+0x43` and `+0x4f` were long read as a gateway, because
+//! they are always zero on an ordinary APN and the CP reports no next hop. They
+//! are the **P-CSCF list**: on an `ims` PDN they carry the three SIP proxy
+//! addresses the network sent in the PCO, which is exactly the set Android turns
+//! around and hands back to the CP in AIMS `ADD_PDN_INFO`. Three slots per
+//! family, and this is where IMS registration gets its proxies from.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -33,6 +40,14 @@ pub struct IpPair {
     pub v6: Option<Ipv6Addr>,
 }
 
+/// The SIP proxies a PDN was granted, as many as the CP filled in. Empty on an
+/// ordinary APN; an `ims` PDN comes back with the network's P-CSCF set.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Pcscf {
+    pub v4: Vec<Ipv4Addr>,
+    pub v6: Vec<Ipv6Addr>,
+}
+
 /// A decoded data call. Idiomatic Rust; the FFI crate reshapes it for C callers
 /// at the boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,7 +57,7 @@ pub struct DataCall {
     pub active: bool,
     pub address: IpPair,
     pub dns: [IpPair; 2],
-    pub gateway: IpPair,
+    pub pcscf: Pcscf,
     pub mtu: u32,
 }
 
@@ -61,12 +76,12 @@ struct DataCallItem {
     dns1_v4: [u8; 4],  // +0x1a
     dns1_v6: [u8; 16], // +0x1e
     dns2_v4: [u8; 4],  // +0x2e
-    dns2_v6: [u8; 16], // +0x32
-    _gw_type: u8,      // +0x42
-    gw_v4: [u8; 12],   // +0x43  IPv4 gateway in the first 4 bytes
-    gw_v6: [u8; 48],   // +0x4f  room for up to 3 IPv6 gateways
-    mtu: u32,          // +0x7f
-    _flag: u8,         // +0x83  end of the 132-byte base
+    dns2_v6: [u8; 16],  // +0x32
+    _pcscf_type: u8,    // +0x42
+    pcscf_v4: [u8; 12], // +0x43  three IPv4 P-CSCF slots
+    pcscf_v6: [u8; 48], // +0x4f  three IPv6 P-CSCF slots
+    mtu: u32,           // +0x7f
+    _flag: u8,          // +0x83  end of the 132-byte base
 }
 
 /// Build an [`IpPair`], treating an all-zero slot as absent: presence is gated
@@ -78,14 +93,14 @@ fn pair(v4: [u8; 4], v6: [u8; 16]) -> IpPair {
     }
 }
 
-fn first4(b: &[u8]) -> [u8; 4] {
-    [b[0], b[1], b[2], b[3]]
-}
-
-fn first16(b: &[u8]) -> [u8; 16] {
-    let mut o = [0u8; 16];
-    o.copy_from_slice(&b[..16]);
-    o
+/// Collect the filled slots of a fixed address region, in wire order. Unused
+/// slots are zero, and a slot the CP left empty is not an address of all zeros.
+fn slots<const N: usize, A: From<[u8; N]>>(region: &[u8]) -> Vec<A> {
+    region
+        .chunks_exact(N)
+        .filter(|s| s.iter().any(|&b| b != 0))
+        .map(|s| A::from(<[u8; N]>::try_from(s).unwrap()))
+        .collect()
 }
 
 fn item_to_call(it: DataCallItem) -> DataCall {
@@ -95,7 +110,10 @@ fn item_to_call(it: DataCallItem) -> DataCall {
         active: it.active != 0,
         address: pair(it.ipv4, it.ipv6),
         dns: [pair(it.dns1_v4, it.dns1_v6), pair(it.dns2_v4, it.dns2_v6)],
-        gateway: pair(first4(&it.gw_v4), first16(&it.gw_v6)),
+        pcscf: Pcscf {
+            v4: slots::<4, Ipv4Addr>(&it.pcscf_v4),
+            v6: slots::<16, Ipv6Addr>(&it.pcscf_v6),
+        },
         mtu: it.mtu,
     }
 }
@@ -108,7 +126,7 @@ fn empty_data_call() -> DataCall {
         active: false,
         address: IpPair::default(),
         dns: [IpPair::default(), IpPair::default()],
-        gateway: IpPair::default(),
+        pcscf: Pcscf::default(),
         mtu: 0,
     }
 }
@@ -194,8 +212,8 @@ mod tests {
         f[37] = 1; // dns_type = v4
         f[38..42].copy_from_slice(&[8, 8, 8, 8]); // dns1 v4
         f[58..62].copy_from_slice(&[1, 1, 1, 1]); // dns2 v4
-        f[78] = 1; // gw_type = v4
-        f[79..83].copy_from_slice(&[192, 168, 1, 1]); // gateway v4
+        f[78] = 1; // pcscf_type = v4
+        f[79..83].copy_from_slice(&[192, 168, 1, 1]); // P-CSCF v4 slot 0
         f[139..143].copy_from_slice(&1500u32.to_le_bytes()); // mtu
 
         let dc = parse_data_call(&f).unwrap();
@@ -206,7 +224,7 @@ mod tests {
         assert_eq!(dc.dns[0].v4, Some(Ipv4Addr::new(8, 8, 8, 8)));
         assert_eq!(dc.dns[1].v4, Some(Ipv4Addr::new(1, 1, 1, 1)));
         assert_eq!(dc.dns[0].v6, None);
-        assert_eq!(dc.gateway.v4, Some(Ipv4Addr::new(192, 168, 1, 1)));
+        assert_eq!(dc.pcscf.v4, [Ipv4Addr::new(192, 168, 1, 1)]);
         assert_eq!(dc.mtu, 1500);
     }
 
@@ -223,7 +241,7 @@ mod tests {
         f[38..42].copy_from_slice(&[8, 8, 8, 8]);
         f[42..58].copy_from_slice(&v6dns.octets());
         f[58..62].copy_from_slice(&[1, 1, 1, 1]);
-        f[78] = 2; // gw_type = v6 only
+        f[78] = 2; // pcscf_type = v6 only
         f[91..107].copy_from_slice(&v6a.octets());
         f[139..143].copy_from_slice(&1428u32.to_le_bytes());
 
@@ -233,16 +251,17 @@ mod tests {
         assert_eq!(dc.dns[0].v4, Some(Ipv4Addr::new(8, 8, 8, 8)));
         assert_eq!(dc.dns[0].v6, Some(v6dns));
         assert_eq!(dc.dns[1].v4, Some(Ipv4Addr::new(1, 1, 1, 1)));
-        assert_eq!(dc.gateway.v4, None);
-        assert_eq!(dc.gateway.v6, Some(v6a));
+        assert!(dc.pcscf.v4.is_empty());
+        assert_eq!(dc.pcscf.v6, [v6a]);
         assert_eq!(dc.mtu, 1428);
     }
 
-    // Mirrors a real dual-stack response: dns2 carries a v6 slot at frame 0x3e,
-    // and gw_type=3 accompanies an all-zero gateway -- so presence is byte-gated,
-    // not type-gated. (Synthetic documentation addresses.)
+    // Mirrors a real dual-stack `internet` response: dns2 carries a v6 slot at
+    // frame 0x3e, and pcscf_type=3 accompanies an all-zero P-CSCF region -- so
+    // presence is byte-gated, not type-gated. (Synthetic documentation
+    // addresses.)
     #[test]
-    fn gateway_absent_when_zero_despite_type() {
+    fn pcscf_absent_when_zero_despite_type() {
         let dns2_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0x3018, 0x40ff, 0, 0, 0, 0xbbbb);
         let mut f = base_frame();
         f[16] = 3; // addr_type = v4v6
@@ -251,13 +270,35 @@ mod tests {
         f[37] = 3; // dns_type = v4v6
         f[58..62].copy_from_slice(&[9, 9, 9, 9]); // dns2 v4
         f[62..78].copy_from_slice(&dns2_v6.octets()); // dns2 v6 @ 0x3e
-        f[78] = 3; // gw_type = 3, but the gateway region is left all-zero
+        f[78] = 3; // pcscf_type = 3, but the region is left all-zero
         f[139..143].copy_from_slice(&1500u32.to_le_bytes());
 
         let dc = parse_data_call(&f).unwrap();
         assert_eq!(dc.dns[1].v4, Some(Ipv4Addr::new(9, 9, 9, 9)));
         assert_eq!(dc.dns[1].v6, Some(dns2_v6));
-        assert_eq!(dc.gateway, IpPair::default()); // absent despite gw_type=3
+        assert_eq!(dc.pcscf, Pcscf::default()); // absent despite pcscf_type=3
+    }
+
+    // The `ims` PDN case this field exists for: three IPv6 proxies, in slots,
+    // exactly as captured from o2_de (documentation prefix substituted).
+    #[test]
+    fn ims_pdn_carries_three_ipv6_proxies() {
+        let proxies = [
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0x25fc, 0, 0, 0, 3),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0x22fe, 0, 0, 0, 3),
+            Ipv6Addr::new(0x2001, 0xdb8, 0, 0x203, 0, 0, 0, 3),
+        ];
+        let mut f = base_frame();
+        f[16] = 2; // addr_type = v6
+        f[21..37].copy_from_slice(&Ipv6Addr::new(0x2001, 0xdb8, 0x5b69, 0, 0, 0, 0, 1).octets());
+        f[78] = 2; // pcscf_type = v6
+        for (i, p) in proxies.iter().enumerate() {
+            f[91 + i * 16..107 + i * 16].copy_from_slice(&p.octets());
+        }
+
+        let dc = parse_data_call(&f).unwrap();
+        assert!(dc.pcscf.v4.is_empty());
+        assert_eq!(dc.pcscf.v6, proxies);
     }
 
     #[test]

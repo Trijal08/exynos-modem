@@ -53,7 +53,7 @@ pub use cell_info::{
     parse_cell_info, parse_cell_info_list, parse_cell_info_nr_list, CellInfoGsm, CellInfoList,
     CellInfoLte, CellInfoNr, CellInfoWcdma,
 };
-pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair};
+pub use data_call::{parse_data_call, parse_data_call_list, DataCall, IpPair, Pcscf};
 pub use identity::{
     parse_base_band_version, parse_imei, parse_software_version, BaseBandVersion, MAX_IMEI_LEN,
     MAX_IMEISV_LEN, SOFTWARE_VERSION_LEN, VERSION_ALL_FIELDS,

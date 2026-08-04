@@ -100,6 +100,11 @@
 #define SAMSUNG_SIT_CAUSE_NONE 65535
 
 /*
+ The wire has three P-CSCF slots per family, so a C caller never needs more.
+ */
+#define SAMSUNG_SIT_PCSCF_MAX 3
+
+/*
  Result code returned by every FFI entry point. `Ok` is 0; the rest mirror
  [`SitError`], with three extra codes for FFI-boundary faults.
  */
@@ -450,7 +455,10 @@ typedef struct {
     uint8_t active;
     SamsungSitIpPair address;
     SamsungSitIpPair dns[2];
-    SamsungSitIpPair gateway;
+    uint8_t pcscf_v4_count;
+    uint8_t pcscf_v4[SAMSUNG_SIT_PCSCF_MAX][4];
+    uint8_t pcscf_v6_count;
+    uint8_t pcscf_v6[SAMSUNG_SIT_PCSCF_MAX][16];
     uint32_t mtu;
 } SamsungSitDataCall;
 
@@ -635,6 +643,7 @@ SamsungSitStatus samsung_sit_build_set_initial_attach_apn(uint16_t token,
                                                           size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_setup_data_call(uint16_t token,
+                                                   uint8_t cid,
                                                    const char *apn,
                                                    SamsungSitPdpType pdp,
                                                    uint32_t apn_types,

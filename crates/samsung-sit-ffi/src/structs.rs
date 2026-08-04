@@ -566,6 +566,9 @@ impl From<IpPair> for SamsungSitIpPair {
     }
 }
 
+/// The wire has three P-CSCF slots per family, so a C caller never needs more.
+pub const SAMSUNG_SIT_PCSCF_MAX: usize = 3;
+
 #[repr(C)]
 pub struct SamsungSitDataCall {
     pub cause: u16,
@@ -573,7 +576,10 @@ pub struct SamsungSitDataCall {
     pub active: u8,
     pub address: SamsungSitIpPair,
     pub dns: [SamsungSitIpPair; 2],
-    pub gateway: SamsungSitIpPair,
+    pub pcscf_v4_count: u8,
+    pub pcscf_v4: [[u8; 4]; SAMSUNG_SIT_PCSCF_MAX],
+    pub pcscf_v6_count: u8,
+    pub pcscf_v6: [[u8; 16]; SAMSUNG_SIT_PCSCF_MAX],
     pub mtu: u32,
 }
 
@@ -585,19 +591,31 @@ impl From<DataCall> for SamsungSitDataCall {
             active,
             address,
             dns,
-            gateway,
+            pcscf,
             mtu,
         } = d;
         let [dns0, dns1] = dns;
-        Self {
+        let mut o = Self {
             cause,
             cid,
             active: active as u8,
             address: address.into(),
             dns: [dns0.into(), dns1.into()],
-            gateway: gateway.into(),
+            pcscf_v4_count: 0,
+            pcscf_v4: [[0u8; 4]; SAMSUNG_SIT_PCSCF_MAX],
+            pcscf_v6_count: 0,
+            pcscf_v6: [[0u8; 16]; SAMSUNG_SIT_PCSCF_MAX],
             mtu,
+        };
+        for (slot, addr) in o.pcscf_v4.iter_mut().zip(&pcscf.v4) {
+            *slot = addr.octets();
+            o.pcscf_v4_count += 1;
         }
+        for (slot, addr) in o.pcscf_v6.iter_mut().zip(&pcscf.v6) {
+            *slot = addr.octets();
+            o.pcscf_v6_count += 1;
+        }
+        o
     }
 }
 
