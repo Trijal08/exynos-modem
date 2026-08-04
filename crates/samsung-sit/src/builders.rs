@@ -36,9 +36,9 @@ pub enum PdpType {
 const RAT_LTE: u8 = 0x0e;
 /// Size of each string field in `SET_DEVICE_INFO`, NUL included.
 pub const DEVICE_INFO_FIELD: usize = 32;
-/// The context id we ask for. `TRACE NEEDED`: this is also the attach
-/// context's, so a second concurrent PDN -- IMS, when VoLTE lands -- will need
-/// a distinct one.
+/// The context id the attach APN occupies. A data call picks its own -- see
+/// [`build_setup_data_call`] -- because the second concurrent PDN, which is what
+/// IMS is, must not land on top of this one.
 const ATTACH_CID: u8 = 1;
 /// Android's `ApnTypes` bitmask, describing what a context is for. The bit
 /// values are pinned: every one of the 13 distinct masks in the corpus
@@ -75,10 +75,27 @@ const SETUP_DATA_CALL_V3: u8 = 2;
 /// The CP's own apn-type byte at `@0x0f`, which the RIL derives separately from
 /// the bitmask: 0 for an ordinary context, 1 for IMS, 2 for emergency.
 const SIT_APN_TYPE_NORMAL: u8 = 0;
+const SIT_APN_TYPE_IMS: u8 = 1;
+const SIT_APN_TYPE_EMERGENCY: u8 = 2;
 /// `@0xdb` asks the network for P-CSCF addresses: 0 none, 1 v4, 2 v6, 3 both.
 /// The vendor sends 0 unless the APN is IMS or emergency capable, which is why
 /// an ordinary internet context asks for none.
 const PCSCF_REQUEST_NONE: u8 = 0;
+const PCSCF_REQUEST_BOTH: u8 = 3;
+
+/// Both the CP's apn-type byte and the P-CSCF request follow from what the
+/// context is *for*, so the RIL derives them from the same bitmask rather than
+/// taking them separately (`GetProtocolApnType`, `GetPcscfReqType`). Emergency
+/// wins over IMS where an APN claims both, matching the RIL's test order.
+fn apn_purpose(apn_types: u32) -> (u8, u8) {
+    if apn_types & apn_type::EMERGENCY != 0 {
+        (SIT_APN_TYPE_EMERGENCY, PCSCF_REQUEST_BOTH)
+    } else if apn_types & apn_type::IMS != 0 {
+        (SIT_APN_TYPE_IMS, PCSCF_REQUEST_BOTH)
+    } else {
+        (SIT_APN_TYPE_NORMAL, PCSCF_REQUEST_NONE)
+    }
+}
 /// `td_mask` bit for "a DNN follows".
 const TD_MASK_DNN: u32 = 2;
 
@@ -392,25 +409,33 @@ struct SetupDataCallRequest<'a> {
     always_on_pdu: u8,  // @0x3d6  last byte of the request
 }
 
+/// Activate a PDP context. `cid` is the caller's to pick and the CP echoes it
+/// back at item+`0x02`: it is how a second concurrent context -- IMS alongside
+/// the default APN -- stays distinct from the attach context on
+/// [`ATTACH_CID`]. What the context is *for* comes from `apn_types`, which
+/// decides both the CP's apn-type byte and whether we ask the network for
+/// P-CSCF addresses.
 pub fn build_setup_data_call(
     token: u16,
+    cid: u8,
     apn: &str,
     pdp: PdpType,
     apn_types: u32,
     auth: &ApnAuth,
 ) -> Result<Vec<u8>, SitError> {
     let apn = check_apn(apn)?;
+    let (sit_apn_type, pcscf_request) = apn_purpose(apn_types);
     let request = SetupDataCallRequest {
-        cid: ATTACH_CID,
+        cid,
         rat: RAT_LTE,
         tethered_profile: 0,
-        sit_apn_type: SIT_APN_TYPE_NORMAL,
+        sit_apn_type,
         apn,
         user: check_credential(auth.user, "APN username")?,
         password: check_credential(auth.password, "APN password")?,
         auth: auth.auth as u8,
         pdp_type: pdp as u8,
-        pcscf_request: PCSCF_REQUEST_NONE,
+        pcscf_request,
         handover_ipv4: [0u8; 4],
         handover_ipv6: [0u8; 16],
         _unmapped: 0,
@@ -632,7 +657,7 @@ mod tests {
         assert_eq!(attach[0xda], 1);
         assert_eq!(attach[0xf8], 1);
 
-        let setup = build_setup_data_call(3, "internet", PdpType::Ipv4, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
+        let setup = build_setup_data_call(3, 2, "internet", PdpType::Ipv4, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
         assert_eq!(setup.len(), 983);
         // @0xf1 is a u32, not two bytes, and it is the caller's to choose:
         // it describes the APN, so only whoever knows what the context is for
@@ -757,7 +782,7 @@ mod tests {
 
         for frame in [
             build_set_initial_attach_apn(2, "internet", PdpType::Ipv4v6, &auth).unwrap(),
-            build_setup_data_call(3, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &auth).unwrap(),
+            build_setup_data_call(3, 2, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &auth).unwrap(),
         ] {
             assert_eq!(&frame[0x75..0x7a], b"alice");
             assert_eq!(&frame[0xa7..0xad], b"s3cret");
@@ -774,7 +799,7 @@ mod tests {
     /// rather than erroring the way an empty APN does.
     #[test]
     fn absent_credentials_are_not_an_error() {
-        let frame = build_setup_data_call(1, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
+        let frame = build_setup_data_call(1, 2, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
         assert_eq!(frame[0xd9], 0);
         assert!(frame[0x75..0xd9].iter().all(|&b| b == 0));
 
@@ -782,6 +807,7 @@ mod tests {
         assert!(matches!(
             build_setup_data_call(
                 1,
+                2,
                 "internet",
                 PdpType::Ipv4v6,
                 apn_type::DEFAULT,
@@ -789,6 +815,32 @@ mod tests {
             ),
             Err(SitError::ArgTooLong("APN username"))
         ));
+    }
+
+    /// An IMS context differs from an ordinary one in three bytes, and two of
+    /// them follow from the apn-type mask rather than being asked for. Pinned
+    /// against the captured `ims` request, which carries cid 3 next to the
+    /// `internet` context's 2.
+    #[test]
+    fn an_ims_context_asks_for_proxies_and_its_own_cid() {
+        // Downstream asks for both families even though this network grants a
+        // v6-only IMS PDN, so the request says 3 and the response says 2.
+        let ims = build_setup_data_call(1, 3, "ims", PdpType::Ipv4v6, apn_type::IMS, &ApnAuth::default()).unwrap();
+        assert_eq!(ims[0x0c], 3); // cid, the caller's to pick
+        assert_eq!(ims[0xda], 3);
+        assert_eq!(ims[0x0f], SIT_APN_TYPE_IMS);
+        assert_eq!(ims[0xdb], PCSCF_REQUEST_BOTH);
+        assert_eq!(u32::from_le_bytes(ims[0xf1..0xf5].try_into().unwrap()), apn_type::IMS);
+
+        let internet = build_setup_data_call(1, 2, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
+        assert_eq!(internet[0x0c], 2);
+        assert_eq!(internet[0x0f], SIT_APN_TYPE_NORMAL);
+        assert_eq!(internet[0xdb], PCSCF_REQUEST_NONE);
+
+        // An emergency APN outranks IMS where one claims both.
+        let sos = build_setup_data_call(1, 4, "sos", PdpType::Ipv4v6, apn_type::IMS | apn_type::EMERGENCY, &ApnAuth::default()).unwrap();
+        assert_eq!(sos[0x0f], SIT_APN_TYPE_EMERGENCY);
+        assert_eq!(sos[0xdb], PCSCF_REQUEST_BOTH);
     }
 
     /// The PDP type reaches all three data requests, at the offset each uses.
@@ -802,7 +854,7 @@ mod tests {
             let attach = build_set_initial_attach_apn(2, "internet", pdp, &ApnAuth::default()).unwrap();
             assert_eq!((attach[0xda], attach[0xf8]), (want, want));
 
-            let setup = build_setup_data_call(3, "internet", pdp, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
+            let setup = build_setup_data_call(3, 2, "internet", pdp, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
             assert_eq!(setup[0xda], want);
         }
     }

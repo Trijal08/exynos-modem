@@ -181,6 +181,7 @@ pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn(
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
     token: u16,
+    cid: u8,
     apn: *const c_char,
     pdp: SamsungSitPdpType,
     apn_types: u32,
@@ -197,7 +198,7 @@ pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
         Err(s) => return s,
     };
     emit_result(
-        sit::build_setup_data_call(token, apn, pdp.into(), apn_types, &auth),
+        sit::build_setup_data_call(token, cid, apn, pdp.into(), apn_types, &auth),
         out,
         out_len,
     )
