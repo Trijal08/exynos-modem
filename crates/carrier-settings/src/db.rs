@@ -24,12 +24,14 @@ use crate::{flatten, mapping, transform, Carrier, CarrierIndex, Value};
 pub fn parse_defaults(text: &str) -> BTreeMap<String, Value> {
     let mut out = BTreeMap::new();
     for line in text.lines() {
-        let line = line.trim();
-        if line.starts_with('#') || line.is_empty() {
+        if line.trim_start().starts_with('#') || line.trim().is_empty() {
             continue;
         }
+        // Split before trimming: an empty string default prints as `key = `,
+        // and trimming the line first turns the separator into ` =` so the
+        // whole entry is dropped -- silently, and only for the empty ones.
         let Some((key, raw)) = line.split_once(" = ") else { continue };
-        let raw = raw.trim();
+        let (key, raw) = (key.trim(), raw.trim());
         let value = if raw == "true" || raw == "false" {
             Value::Bool(raw == "true")
         } else if let Some(inner) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {

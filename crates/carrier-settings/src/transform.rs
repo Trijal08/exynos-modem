@@ -43,7 +43,18 @@ pub mod tag {
     pub const GEOLOCATION_VOLTE_EMERGENCY: u16 = 1045;
     pub const REG_SUBSCRIBE_EXPIRY_TIMER_SEC: u16 = 1048;
     pub const AUDIO_INACTIVITY_HANDLING: u16 = 1056;
+    pub const XCAP_AS_TRANSPORT_TYPE: u16 = 1040;
+    pub const XCAP_BSF_TRANSPORT_TYPE: u16 = 1043;
+    pub const EPSFB_SILENT_RETRY_ERROR: u16 = 1080;
+    pub const VOLTE_VOWIFI_SILENT_RETRY: u16 = 1081;
+    pub const VOLTE_VOWIFI_RETRY_ERROR_CODE: u16 = 1082;
 }
+
+/// The CP's "not set", and the reason a transform may return it rather than
+/// suppressing a tag itself: `HiddenMenuBuilder.setHiddenMenu(int, int)` drops
+/// any value of -1 on the floor, so -1 and "tag absent" are the same thing on
+/// the wire. [`apply`] applies that rule once at the end.
+pub const UNSET_INT: i64 = -1;
 
 /// One entry destined for a `HIDDEN_MENU` frame.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -109,21 +120,23 @@ fn session_refresh_method(cfg: &BTreeMap<String, Value>) -> Emitted {
     Emitted { tag: tag::SESSION_REFRESH_METHOD, value }
 }
 
-/// `SessionExpireTimerUpdater`: the timer is disabled by reporting -1 rather
-/// than by a separate flag, so the supported bool folds into the value.
+/// `SessionExpireTimerUpdater`: there is no "session timer off" value, so the
+/// supported bool folds into the timer as [`UNSET_INT`] -- the tag is then not
+/// sent at all and the CP keeps its own default.
 fn session_expiry(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
     let supported = get_bool(cfg, "imsvoice.session_timer_supported_bool", true);
     let expires = if supported {
-        get_int(cfg, "imsvoice.session_expires_timer_sec_int", -1)
+        get_int(cfg, "imsvoice.session_expires_timer_sec_int", UNSET_INT)
     } else {
-        -1
+        UNSET_INT
     };
-    let mut out = vec![Emitted { tag: tag::SESSION_EXPIRES_TIMER_SEC, value: expires }];
-    let min = get_int(cfg, "imsvoice.minimum_session_expires_timer_sec_int", -1);
-    if min != -1 {
-        out.push(Emitted { tag: tag::MINIMUM_SESSION_EXPIRES_TIMER_SEC, value: min });
-    }
-    out
+    vec![
+        Emitted { tag: tag::SESSION_EXPIRES_TIMER_SEC, value: expires },
+        Emitted {
+            tag: tag::MINIMUM_SESSION_EXPIRES_TIMER_SEC,
+            value: get_int(cfg, "imsvoice.minimum_session_expires_timer_sec_int", UNSET_INT),
+        },
+    ]
 }
 
 /// `IpsecAuthAlgorithmUpdater` / `IpsecEncAlgorithmUpdater`: AOSP lists the
@@ -151,6 +164,113 @@ fn srvcc_support(cfg: &BTreeMap<String, Value>) -> Emitted {
         .map(|l| l.iter().fold(0i64, |m, v| m | (1i64 << v)))
         .unwrap_or(0);
     Emitted { tag: tag::SRVCC_SUPPORT_ENABLED, value }
+}
+
+/// `TransportTypeUpdater`: AOSP names four transports, the CP knows two. Only
+/// TLS survives as itself; UDP, TCP and dynamic all arrive as TCP.
+fn transport_type(cfg: &BTreeMap<String, Value>, key: &str, tag: u16) -> Option<Emitted> {
+    if !cfg.contains_key(key) {
+        return None;
+    }
+    let tls = get_int(cfg, key, 1) == 3; // Ims.PREFERRED_TRANSPORT_TLS
+    Some(Emitted { tag, value: tls as i64 })
+}
+
+/// The SIP response codes a silent retry may be triggered by, and the bit each
+/// one occupies. Not a shift of the code: the vendor assigns the bits in
+/// ascending code order, so the table has to be carried verbatim.
+const SILENT_RETRY_CODES: &[(u16, i64)] = &[
+    (0, 0),
+    (400, 1),
+    (403, 2),
+    (408, 4),
+    (412, 8),
+    (436, 16),
+    (480, 32),
+    (481, 64),
+    (482, 128),
+    (483, 256),
+    (485, 512),
+    (487, 1024),
+    (488, 2048),
+    (489, 4096),
+    (491, 8192),
+    (499, 16384),
+    (500, 32768),
+    (501, 65536),
+    (502, 131072),
+    (503, 262144),
+    (504, 524288),
+    (505, 1048576),
+    (513, 2097152),
+    (580, 4194304),
+    (606, 8388608),
+    (607, 16777216),
+    // 600 is in the EPSFB updater's map only, not in the shared enum.
+    (600, 33554432),
+];
+
+/// `EpsfbSilentRetryUpdater`, via `StringUtil.parseErrorCodeString`: a list of
+/// three-character patterns, where `x` stands for any digit and a leading `!`
+/// removes matches instead of adding them. Order matters -- `4xx` then `!403`
+/// is every 4xx except 403 -- so this is a fold over the list, not a filter.
+fn epsfb_silent_retry(cfg: &BTreeMap<String, Value>) -> Emitted {
+    let patterns: &[String] = match cfg.get("epsfb_silent_retry_error_code_string_array") {
+        Some(Value::TextArray(v)) => v,
+        _ => &[],
+    };
+    let mut set: Vec<u16> = Vec::new();
+    for pattern in patterns {
+        let (remove, pattern) = match pattern.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, pattern.as_str()),
+        };
+        if pattern.len() != 3 {
+            continue;
+        }
+        let matched: Vec<u16> = SILENT_RETRY_CODES
+            .iter()
+            .map(|(code, _)| *code)
+            .filter(|code| {
+                // Only three-digit codes can match a three-character pattern,
+                // which is what keeps the map's 0 entry out of every wildcard.
+                *code >= 100
+                    && format!("{code}")
+                        .chars()
+                        .zip(pattern.chars())
+                        .all(|(c, p)| p == 'x' || p == c)
+            })
+            .collect();
+        for code in matched {
+            set.retain(|c| *c != code);
+            if !remove {
+                set.push(code);
+            }
+        }
+    }
+    let value = set
+        .iter()
+        .filter_map(|code| SILENT_RETRY_CODES.iter().find(|(c, _)| c == code))
+        .fold(0i64, |mask, (_, bit)| mask | bit);
+    Emitted { tag: tag::EPSFB_SILENT_RETRY_ERROR, value }
+}
+
+/// `VoLTEVoWifiRetryErrorCodeUpdater`: the same bit table, but only three codes
+/// are flagged as usable here and the match is exact -- no wildcards, no
+/// negation, and an unlisted code is warned about and skipped.
+fn volte_vowifi_retry_error_code(cfg: &BTreeMap<String, Value>) -> Emitted {
+    const ALLOWED: &[u16] = &[481, 500, 503];
+    let codes: &[String] = match cfg.get("volte_vowifi_silent_retry_error_code_string_array") {
+        Some(Value::TextArray(v)) => v,
+        _ => &[],
+    };
+    let value = codes
+        .iter()
+        .filter_map(|s| s.parse::<u16>().ok())
+        .filter(|c| ALLOWED.contains(c))
+        .filter_map(|c| SILENT_RETRY_CODES.iter().find(|(code, _)| *code == c))
+        .fold(0i64, |mask, (_, bit)| mask | bit);
+    Emitted { tag: tag::VOLTE_VOWIFI_RETRY_ERROR_CODE, value }
 }
 
 /// Fold a set of per-media booleans into one bitmask. Used twice with different
@@ -265,8 +385,9 @@ pub fn apply(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
         },
     ];
     out.extend(session_expiry(cfg));
-    // RegistrationExpiryTimerUpdater: two independent passthroughs, each
-    // suppressed rather than sent when unset.
+    // RegistrationExpiryTimerUpdater: two independent passthroughs. An unset
+    // one reads back as -1 and is dropped by the rule at the foot of this
+    // function, which is exactly what the vendor's builder does with it.
     for (key, t) in [
         ("ims.registration_expiry_timer_sec_int", tag::REGISTRATION_EXPIRY_TIMER_SEC),
         (
@@ -274,11 +395,30 @@ pub fn apply(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
             tag::REG_SUBSCRIBE_EXPIRY_TIMER_SEC,
         ),
     ] {
-        let v = get_int(cfg, key, -1);
-        if v != -1 {
-            out.push(Emitted { tag: t, value: v });
-        }
+        out.push(Emitted { tag: t, value: get_int(cfg, key, UNSET_INT) });
     }
+    // The silent-retry trio reads vendor keys that no AOSP layer defines, so
+    // most carriers configure none of it -- but RegistrationAdaptor sends all
+    // three unconditionally, defaulting to 0, and the capture confirms the CP
+    // is handed them. An out-of-range retry policy falls back to that 0 rather
+    // than being clamped.
+    let retry = get_int(cfg, "volte_vowifi_silent_retry_int", 0);
+    out.push(Emitted {
+        tag: tag::VOLTE_VOWIFI_SILENT_RETRY,
+        value: if (0..4).contains(&retry) { retry } else { 0 },
+    });
+    out.push(epsfb_silent_retry(cfg));
+    out.push(volte_vowifi_retry_error_code(cfg));
+    out.extend(transport_type(
+        cfg,
+        "imsss.ut_transport_type_int",
+        tag::XCAP_AS_TRANSPORT_TYPE,
+    ));
+    out.extend(transport_type(
+        cfg,
+        "bsf.bsf_transport_type_int",
+        tag::XCAP_BSF_TRANSPORT_TYPE,
+    ));
     // GeolocationPidfInRegisterUpdater: one AOSP list of where a PIDF location
     // may be attached, split into the CP's two per-access-type flags.
     if let Some(list) = get_int_array(cfg, "ims.geolocation_pidf_in_sip_register_support_int_array")
@@ -295,6 +435,9 @@ pub fn apply(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
     if let Some(e) = sip_preferred_transport(cfg) {
         out.push(e);
     }
+    // The vendor's builder never puts a -1 on the wire, so a transform is free
+    // to compute one and mean "leave this tag alone" -- see [`UNSET_INT`].
+    out.retain(|e| e.value != UNSET_INT);
     out.sort_by_key(|e| e.tag);
     out
 }
@@ -424,12 +567,29 @@ fn evs_descriptor(cfg: &BTreeMap<String, Value>) -> Option<EmittedBytes> {
     Some(EmittedBytes { tag: bytes_tag::EVS_PAYLOAD_DESCRIPTION, value: out })
 }
 
-/// `TextPayloadDescriptionUpdater` / `DtmfPayloadDescriptionUpdater`: two bytes
-/// each, and the pair is the whole record.
-fn pair_descriptor(cfg: &BTreeMap<String, Value>, a: &str, b: &str, tag: u16) -> Option<EmittedBytes> {
-    let first = get_int_array(cfg, a).and_then(|v| v.first().copied())?;
-    let second = get_int_array(cfg, b).and_then(|v| v.first().copied())?;
-    Some(EmittedBytes { tag, value: vec![first as u8, second as u8] })
+/// `TextPayloadDescriptionUpdater`: T.140 then redundancy, and unlike every
+/// other payload type these two are plain ints inside the capability bundle
+/// rather than one-element arrays.
+fn text_descriptor(cfg: &BTreeMap<String, Value>) -> EmittedBytes {
+    let bundle = "imsrtt.text_codec_capability_payload_types_bundle.imsrtt";
+    let pt = |leaf: &str| get_int(cfg, &format!("{bundle}.{leaf}"), UNSET as i64) as u8;
+    EmittedBytes {
+        tag: bytes_tag::TEXT_CODEC_CAPABILITY,
+        value: vec![pt("t140_payload_type_int"), pt("red_payload_type_int")],
+    }
+}
+
+/// `DtmfPayloadDescriptionUpdater`: wideband first, then narrowband -- the
+/// opposite of the order AOSP lists them in, and the two are indistinguishable
+/// on the wire, so getting it backwards is silent.
+fn dtmf_descriptor(cfg: &BTreeMap<String, Value>) -> EmittedBytes {
+    let pt = |which: &str| {
+        payload_types(cfg, which).first().map(|v| *v as u8).unwrap_or(UNSET)
+    };
+    EmittedBytes {
+        tag: bytes_tag::DTMF_PAYLOAD_DESCRIPTION,
+        value: vec![pt("dtmfwb"), pt("dtmfnb")],
+    }
 }
 
 /// The packed descriptors, for a fully merged configuration.
@@ -438,18 +598,10 @@ pub fn apply_bytes(cfg: &BTreeMap<String, Value>) -> Vec<EmittedBytes> {
     out.extend(amr_descriptor(cfg, "amrwb", bytes_tag::AMR_WB_PAYLOAD_DESCRIPTION));
     out.extend(amr_descriptor(cfg, "amrnb", bytes_tag::AMR_NB_PAYLOAD_DESCRIPTION));
     out.extend(evs_descriptor(cfg));
-    out.extend(pair_descriptor(
-        cfg,
-        "imsrtt.t140_payload_type_int_array",
-        "imsrtt.red_payload_type_int_array",
-        bytes_tag::TEXT_CODEC_CAPABILITY,
-    ));
-    out.extend(pair_descriptor(
-        cfg,
-        "imsvoice.audio_codec_capability_payload_types_bundle.imsvoice.dtmfnb_payload_type_int_array",
-        "imsvoice.audio_codec_capability_payload_types_bundle.imsvoice.dtmfwb_payload_type_int_array",
-        bytes_tag::DTMF_PAYLOAD_DESCRIPTION,
-    ));
+    // Both of these are a fixed two bytes that the vendor always sends, filling
+    // an unconfigured payload type with UNSET rather than dropping the tag.
+    out.push(text_descriptor(cfg));
+    out.push(dtmf_descriptor(cfg));
     out.sort_by_key(|e| e.tag);
     out
 }
@@ -577,13 +729,63 @@ mod tests {
         );
     }
 
+    /// -1 is the CP's "not set", and the vendor's builder refuses to put one on
+    /// the wire -- so an absent list has to leave the tag out entirely rather
+    /// than send 0xffffffff, which the CP would take as a real bitmask.
     #[test]
     fn an_absent_algorithm_list_is_left_alone() {
         let mut cfg = aosp_defaults();
         cfg.remove("ims.ipsec_authentication_algorithms_int_array");
+        assert_eq!(value_of(&apply(&cfg), tag::IPSEC_AUTHENTICATION_ALGORITHM), None);
+    }
+
+    #[test]
+    fn a_disabled_session_timer_is_omitted_not_zeroed() {
+        let mut cfg = aosp_defaults();
+        cfg.insert("imsvoice.session_timer_supported_bool".into(), Value::Bool(false));
+        assert_eq!(value_of(&apply(&cfg), tag::SESSION_EXPIRES_TIMER_SEC), None);
+    }
+
+    /// Only TLS is a transport of its own to the CP; the rest are TCP.
+    #[test]
+    fn transport_types_collapse_to_two() {
+        let mut cfg = aosp_defaults();
+        cfg.insert("imsss.ut_transport_type_int".into(), Value::Int(1));
+        cfg.insert("bsf.bsf_transport_type_int".into(), Value::Int(3));
+        let out = apply(&cfg);
+        assert_eq!(value_of(&out, tag::XCAP_AS_TRANSPORT_TYPE), Some(0));
+        assert_eq!(value_of(&out, tag::XCAP_BSF_TRANSPORT_TYPE), Some(1));
+    }
+
+    /// A wildcard adds a whole class and a later `!` takes one back out, so the
+    /// list has to be folded in order rather than filtered.
+    #[test]
+    fn silent_retry_patterns_are_applied_in_order() {
+        let mut cfg = aosp_defaults();
+        cfg.insert(
+            "epsfb_silent_retry_error_code_string_array".into(),
+            Value::TextArray(vec!["48x".into(), "!483".into(), "503".into()]),
+        );
+        // 48x covers the seven the table knows besides 483 -- 484 and 486 are
+        // not in it and so cannot be matched by a wildcard either.
         assert_eq!(
-            value_of(&apply(&cfg), tag::IPSEC_AUTHENTICATION_ALGORITHM),
-            Some(-1)
+            value_of(&apply(&cfg), tag::EPSFB_SILENT_RETRY_ERROR),
+            Some(32 + 64 + 128 + 512 + 1024 + 2048 + 4096 + 262144)
+        );
+    }
+
+    /// The VoLTE/VoWiFi list shares the bit table but accepts only three codes,
+    /// and silently drops anything else rather than failing the whole key.
+    #[test]
+    fn the_volte_retry_list_takes_only_its_three_codes() {
+        let mut cfg = aosp_defaults();
+        cfg.insert(
+            "volte_vowifi_silent_retry_error_code_string_array".into(),
+            Value::TextArray(vec!["481".into(), "503".into(), "403".into()]),
+        );
+        assert_eq!(
+            value_of(&apply(&cfg), tag::VOLTE_VOWIFI_RETRY_ERROR_CODE),
+            Some(64 + 262144)
         );
     }
 }
