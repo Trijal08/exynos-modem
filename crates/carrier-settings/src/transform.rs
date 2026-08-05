@@ -37,6 +37,12 @@ pub mod tag {
     pub const SRVCC_SUPPORT_ENABLED: u16 = 1055;
     pub const SESSION_REFRESH_METHOD: u16 = 1063;
     pub const SIPMSG_MTU_CHECK: u16 = 1083;
+    pub const REGISTRATION_EXPIRY_TIMER_SEC: u16 = 11;
+    pub const AUDIO_CODEC_CAPABILITY: u16 = 258;
+    pub const GEOLOCATION_VOWIFI_EMERGENCY: u16 = 1044;
+    pub const GEOLOCATION_VOLTE_EMERGENCY: u16 = 1045;
+    pub const REG_SUBSCRIBE_EXPIRY_TIMER_SEC: u16 = 1048;
+    pub const AUDIO_INACTIVITY_HANDLING: u16 = 1056;
 }
 
 /// One entry destined for a `HIDDEN_MENU` frame.
@@ -207,12 +213,85 @@ pub fn apply(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
                 ],
             ),
         },
+        // SessionPrivacyTypeUpdater: a remap, not a passthrough -- AOSP's
+        // header/none/id order is not the CP's, and the two happen to agree only
+        // on 0, which is why a passthrough looks right until a carrier sets it.
         Emitted {
             tag: tag::SESSION_PRIVACY_TYPE,
-            value: get_int(cfg, "imsvoice.session_privacy_type_int", 0),
+            value: match get_int(cfg, "imsvoice.session_privacy_type_int", 0) {
+                1 => 3, // CP_CONSTANT_NONE
+                2 => 5, // CP_CONSTANT_ID
+                _ => 0, // CP_CONSTANT_HEADER
+            },
+        },
+        // EvsCodecSupportUpdater: which codecs are configured at all, as one
+        // enum. Derived from *which* payload-type lists are non-empty rather
+        // than from any value in them.
+        Emitted {
+            tag: tag::AUDIO_CODEC_CAPABILITY,
+            value: {
+                let has = |w: &str| {
+                    !get_int_array(
+                        cfg,
+                        &format!("imsvoice.audio_codec_capability_payload_types_bundle.imsvoice.{w}_payload_type_int_array"),
+                    )
+                    .unwrap_or(&[])
+                    .is_empty()
+                };
+                match (has("evs"), has("amrwb"), has("amrnb")) {
+                    (true, true, true) => 5,
+                    (true, true, false) => 6,
+                    (true, false, true) => 8,
+                    (true, false, false) => 6,
+                    (false, true, true) => 1,
+                    (false, true, false) => 2,
+                    (false, false, true) => 4,
+                    (false, false, false) => 1,
+                }
+            },
+        },
+        // InactivityCallEndReasonsUpdater: which inactivity conditions end a
+        // call, as a bitmask over the listed reasons.
+        Emitted {
+            tag: tag::AUDIO_INACTIVITY_HANDLING,
+            value: get_int_array(cfg, "imsvoice.audio_inactivity_call_end_reasons_int_array")
+                .map(|l| {
+                    l.iter().fold(0i64, |m, v| match v {
+                        0..=4 => m | (1 << v),
+                        _ => m,
+                    })
+                })
+                .unwrap_or(0),
         },
     ];
     out.extend(session_expiry(cfg));
+    // RegistrationExpiryTimerUpdater: two independent passthroughs, each
+    // suppressed rather than sent when unset.
+    for (key, t) in [
+        ("ims.registration_expiry_timer_sec_int", tag::REGISTRATION_EXPIRY_TIMER_SEC),
+        (
+            "ims.registration_subscribe_expiry_timer_sec_int",
+            tag::REG_SUBSCRIBE_EXPIRY_TIMER_SEC,
+        ),
+    ] {
+        let v = get_int(cfg, key, -1);
+        if v != -1 {
+            out.push(Emitted { tag: t, value: v });
+        }
+    }
+    // GeolocationPidfInRegisterUpdater: one AOSP list of where a PIDF location
+    // may be attached, split into the CP's two per-access-type flags.
+    if let Some(list) = get_int_array(cfg, "ims.geolocation_pidf_in_sip_register_support_int_array")
+    {
+        out.push(Emitted {
+            tag: tag::GEOLOCATION_VOWIFI_EMERGENCY,
+            value: list.contains(&2) as i64, // GEOLOCATION_PIDF_FOR_EMERGENCY_ON_WIFI
+        });
+        out.push(Emitted {
+            tag: tag::GEOLOCATION_VOLTE_EMERGENCY,
+            value: list.contains(&4) as i64, // ..._ON_CELLULAR
+        });
+    }
     if let Some(e) = sip_preferred_transport(cfg) {
         out.push(e);
     }
