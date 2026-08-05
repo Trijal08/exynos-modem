@@ -20,6 +20,7 @@
 use std::collections::BTreeMap;
 
 pub mod mapping;
+pub mod transform;
 
 include!(concat!(env!("OUT_DIR"), "/carrier_settings.rs"));
 
