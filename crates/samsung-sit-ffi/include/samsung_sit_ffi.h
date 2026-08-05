@@ -849,6 +849,17 @@ SamsungSitStatus samsung_aims_parse_call_status(const uint8_t *data,
 const char *samsung_aims_message_name(uint16_t id);
 
 /*
+ A static name for any message id either codec knows, or null.
+
+ The single lookup every C consumer should use. SIT ids and AIMS ids share
+ one number space, and the two tables live in different crates only because
+ `samsung-aims` is built on `samsung-sit` and cannot be consulted from it --
+ an accident of layering that callers should not have to know about. This is
+ the one place that sees both, so it is the one place that joins them.
+ */
+const char *samsung_sit_message_name(uint16_t id);
+
+/*
  Whether a message id belongs to the AIMS group at all, so a caller can route
  an indication without a table of its own. A C boolean, matching the rest of
  this ABI -- the header carries no <stdbool.h> and its consumers build as

@@ -20,6 +20,7 @@ mod call;
 mod cell_info;
 mod data_call;
 mod identity;
+mod message_names;
 mod network;
 mod radio;
 mod registration;
@@ -433,82 +434,48 @@ pub(crate) fn expect_message(frame: &[u8], allowed: &[(u16, u8)]) -> Result<SitH
     Ok(hdr)
 }
 
-/// Name of a message id this crate knows, for diagnostics.
+/// Name of a message id, for diagnostics.
 ///
-/// Only covers ids in [`msg_id`] -- the ones this codec builds or parses. The
-/// full downstream inventory is in `research/sit-protocol.md`; an id missing
-/// here is not necessarily unknown, just not implemented.
+/// Backed by the generated table in `message_names`, which is the whole
+/// downstream inventory rather than only the ids this codec builds or parses --
+/// so a frame the codec does not implement still logs as something readable
+/// instead of UNKNOWN.
+///
+/// AIMS ids share this number space but are named by `samsung-aims`, which
+/// depends on this crate and so cannot be consulted from here. A caller wanting
+/// both should try that one second; the C ABI does exactly that.
 pub fn message_name(id: u16) -> Option<&'static str> {
-    match id {
-        msg_id::GET_CALL_LIST => Some("GET_CALL_LIST"),
-        msg_id::DIAL => Some("DIAL"),
-        msg_id::LAST_CALL_FAIL_CAUSE => Some("LAST_CALL_FAIL_CAUSE"),
-        msg_id::ANSWER => Some("ANSWER"),
-        msg_id::HANGUP => Some("HANGUP"),
-        msg_id::CALL_STATE_CHANGED => Some("CALL_STATE_CHANGED"),
-        msg_id::SEND_SMS => Some("SEND_SMS"),
-        msg_id::SEND_SMS_EXPECT_MORE => Some("SEND_SMS_EXPECT_MORE"),
-        msg_id::SMS_ACK => Some("SMS_ACK"),
-        msg_id::GET_SMSC_ADDRESS => Some("GET_SMSC_ADDRESS"),
-        msg_id::NEW_SMS => Some("NEW_SMS"),
-        msg_id::NEW_SMS_STATUS_REPORT => Some("NEW_SMS_STATUS_REPORT"),
-        msg_id::GET_SIM_STATUS => Some("GET_SIM_STATUS"),
-        msg_id::SIM_IO => Some("SIM_IO"),
-        msg_id::GET_FACILITY_LOCK => Some("GET_FACILITY_LOCK"),
-        msg_id::GET_SIM_SLOT_STATUS => Some("GET_SIM_SLOT_STATUS"),
-        msg_id::SIM_SLOT_STATUS_CHANGED => Some("SIM_SLOT_STATUS_CHANGED"),
-        msg_id::SET_LOGICAL_SLOT_MAPPING => Some("SET_LOGICAL_SLOT_MAPPING"),
-        msg_id::GET_IMEI => Some("GET_IMEI"),
-        msg_id::GET_IMEISV => Some("GET_IMEISV"),
-        msg_id::GET_BASE_BAND_VERSION => Some("GET_BASE_BAND_VERSION"),
-        msg_id::SETUP_DATA_CALL => Some("SETUP_DATA_CALL"),
-        msg_id::DEACTIVATE_DATA_CALL => Some("DEACTIVATE_DATA_CALL"),
-        msg_id::GET_DATA_CALL_LIST => Some("GET_DATA_CALL_LIST"),
-        msg_id::SET_INITIAL_ATTACH_APN => Some("SET_INITIAL_ATTACH_APN"),
-        msg_id::DATA_CALL_LIST_CHANGED => Some("DATA_CALL_LIST_CHANGED"),
-        msg_id::SET_FAST_DORMANCY_INFO => Some("SET_FAST_DORMANCY_INFO"),
-        msg_id::SET_DATA_PROFILE => Some("SET_DATA_PROFILE"),
-        msg_id::GET_VOICE_REGISTRATION => Some("GET_VOICE_REGISTRATION"),
-        msg_id::GET_DATA_REGISTRATION => Some("GET_DATA_REGISTRATION"),
-        msg_id::GET_OPERATOR => Some("GET_OPERATOR"),
-        msg_id::QUERY_NETWORK_SELECTION_MODE => Some("QUERY_NETWORK_SELECTION_MODE"),
-        msg_id::SET_NETWORK_SELECTION_AUTO => Some("SET_NETWORK_SELECTION_AUTO"),
-        msg_id::SET_NETWORK_SELECTION_MANUAL => Some("SET_NETWORK_SELECTION_MANUAL"),
-        msg_id::GET_RADIO_CAPABILITY => Some("GET_RADIO_CAPABILITY"),
-        msg_id::GET_CELL_INFO_LIST => Some("GET_CELL_INFO_LIST"),
-        msg_id::SERVING_NETWORK => Some("SERVING_NETWORK"),
-        msg_id::GET_PS_SERVICE => Some("GET_PS_SERVICE"),
-        msg_id::GET_MANUAL_BAND_MODE => Some("GET_MANUAL_BAND_MODE"),
-        msg_id::SET_MANUAL_BAND_MODE => Some("SET_MANUAL_BAND_MODE"),
-        msg_id::NETWORK_SCAN => Some("NETWORK_SCAN"),
-        msg_id::NET_SCAN_RESULT => Some("NET_SCAN_RESULT"),
-        msg_id::REGISTRATION_FAILED => Some("REGISTRATION_FAILED"),
-        msg_id::SET_ALLOWED_NETWORK_TYPE_BITMAP => Some("SET_ALLOWED_NETWORK_TYPE_BITMAP"),
-        msg_id::GET_ALLOWED_NETWORK_TYPE_BITMAP => Some("GET_ALLOWED_NETWORK_TYPE_BITMAP"),
-        msg_id::SET_PREFERRED_DATA_MODEM => Some("SET_PREFERRED_DATA_MODEM"),
-        msg_id::SET_RADIO_POWER => Some("SET_RADIO_POWER"),
-        msg_id::GET_RADIO_POWER => Some("GET_RADIO_POWER"),
-        msg_id::RADIO_STATE_CHANGED => Some("RADIO_STATE_CHANGED"),
-        msg_id::GET_SIGNAL_STRENGTH => Some("GET_SIGNAL_STRENGTH"),
-        msg_id::SET_SCREEN_STATE => Some("SET_SCREEN_STATE"),
-        msg_id::SIGNAL_STRENGTH_CHANGED => Some("SIGNAL_STRENGTH_CHANGED"),
-        msg_id::DEVICE_INFO => Some("DEVICE_INFO"),
-        msg_id::SET_INDICATION_FILTER => Some("SET_INDICATION_FILTER"),
-        msg_id::SET_MODEM_CONFIG => Some("SET_MODEM_CONFIG"),
-        msg_id::SET_AP_SYSTEM_TIME => Some("SET_AP_SYSTEM_TIME"),
-        msg_id::GET_NITZ_TIME => Some("GET_NITZ_TIME"),
-        msg_id::NITZ_TIME_RECEIVED => Some("NITZ_TIME_RECEIVED"),
-        msg_id::IMS_SEND_SMS => Some("IMS_SEND_SMS"),
-        msg_id::IMS_SMS_ACK => Some("IMS_SMS_ACK"),
-        msg_id::IMS_NEW_SMS => Some("IMS_NEW_SMS"),
-        msg_id::CARRIER_CONFIG_MANIFEST => Some("CARRIER_CONFIG_MANIFEST"),
-        msg_id::CARRIER_CONFIG_SIM_INFO => Some("CARRIER_CONFIG_SIM_INFO"),
-        msg_id::OEM_CONFIG => Some("OEM_CONFIG"),
-        _ => None,
-    }
+    message_names::MESSAGE_NAMES
+        .binary_search_by_key(&id, |(i, _)| *i)
+        .ok()
+        .map(|i| message_names::MESSAGE_NAMES[i].1)
 }
 
 /// Convenience wrapper over [`expect_message`] for the common single-id response.
 pub(crate) fn expect_ok_response(frame: &[u8], want: u16) -> Result<SitHeader, SitError> {
     expect_message(frame, &[(want, msg_type::RESPONSE)])
+}
+
+#[cfg(test)]
+mod message_name_tests {
+    /// The table is generated and sorted; the lookup bisects it, so an
+    /// out-of-order entry would silently stop resolving rather than fail to
+    /// build. Cheap to assert, and it cannot be true by accident.
+    #[test]
+    fn the_table_is_sorted_and_reachable() {
+        let names = super::message_names::MESSAGE_NAMES;
+        assert!(names.windows(2).all(|w| w[0].0 < w[1].0), "ids must be sorted and unique");
+        for (id, name) in names {
+            assert_eq!(super::message_name(*id), Some(*name));
+        }
+    }
+
+    /// Ids that used to log as UNKNOWN because the table that knew them was
+    /// not the table the caller asked.
+    #[test]
+    fn names_the_separate_tables_used_to_miss() {
+        assert_eq!(super::message_name(0x0742), Some("SIT_IND_PHYSICAL_CHANNEL_CONFIG"));
+        assert_eq!(super::message_name(0x0720), Some("SIT_IND_AC_BARRING_INFO"));
+        assert_eq!(super::message_name(0xffff), None);
+    }
 }

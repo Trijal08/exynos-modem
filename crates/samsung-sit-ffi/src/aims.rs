@@ -14,6 +14,7 @@ use core::ffi::{c_char, CStr};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 use samsung_aims as aims;
+use samsung_sit as sit;
 use samsung_sit::SitError;
 
 use crate::{
@@ -506,6 +507,38 @@ pub extern "C" fn samsung_aims_message_name(id: u16) -> *const c_char {
         Some(_) => aims_name_cstr(id),
         None => core::ptr::null(),
     }
+}
+
+/// A static name for any message id either codec knows, or null.
+///
+/// The single lookup every C consumer should use. SIT ids and AIMS ids share
+/// one number space, and the two tables live in different crates only because
+/// `samsung-aims` is built on `samsung-sit` and cannot be consulted from it --
+/// an accident of layering that callers should not have to know about. This is
+/// the one place that sees both, so it is the one place that joins them.
+#[no_mangle]
+pub extern "C" fn samsung_sit_message_name(id: u16) -> *const c_char {
+    match sit::message_name(id) {
+        Some(_) => sit_name_cstr(id),
+        None => samsung_aims_message_name(id),
+    }
+}
+
+fn sit_name_cstr(id: u16) -> *const c_char {
+    use std::sync::OnceLock;
+    static NAMES: OnceLock<std::collections::HashMap<u16, std::ffi::CString>> = OnceLock::new();
+    let map = NAMES.get_or_init(|| {
+        (0u16..=u16::MAX)
+            .filter_map(|i| {
+                sit::message_name(i)
+                    .and_then(|n| std::ffi::CString::new(n).ok())
+                    .map(|c| (i, c))
+            })
+            .collect()
+    });
+    map.get(&id)
+        .map(|c| c.as_ptr())
+        .unwrap_or(core::ptr::null())
 }
 
 /// Whether a message id belongs to the AIMS group at all, so a caller can route

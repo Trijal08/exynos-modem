@@ -103,6 +103,12 @@ impl Trace {
         line.push_str(",\"msg\":");
         line.push_str(&id.to_string());
         line.push_str(&format!(",\"msg_hex\":\"0x{id:04x}\""));
+        // The name, so a trace reads without a lookup table on the other side.
+        // AIMS ids are absent -- that table is in a crate built on this one --
+        // and a reader that needs them can map the hex itself.
+        if let Some(name) = samsung_sit::message_name(id) {
+            line.push_str(&format!(",\"name\":\"{}\"", sanitize(name)));
+        }
         line.push_str(",\"len\":");
         line.push_str(&declared.to_string());
         line.push_str(",\"data_len\":");
