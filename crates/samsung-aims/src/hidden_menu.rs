@@ -102,6 +102,10 @@ pub mod tag {
     pub const XCAP_BSF_SERVER_PORT: u16 = 1042;
     pub const XCAP_BSF_TRANSPORT_TYPE: u16 = 1043;
     pub const GRUU_ENABLED: u16 = 1046;
+    /// Recovered from HiddenMenuBuilder's own tag enum while joining the
+    /// carrier-config mapping; not seen in the capture corpus, so it is named
+    /// here but never sent from a compiled-in set.
+    pub const REGISTRATION_EVENT_PACKAGE_SUPPORTED: u16 = 1047;
     pub const REGISTRATION_SUBSCRIBE_EXPIRY_TIMER_SEC: u16 = 1048;
     pub const SIP_PREFERRED_TRANSPORT: u16 = 1049;
     pub const SESSION_PRIVACY_TYPE: u16 = 1050;

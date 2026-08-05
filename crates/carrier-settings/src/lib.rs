@@ -19,6 +19,8 @@
 
 use std::collections::BTreeMap;
 
+pub mod mapping;
+
 include!(concat!(env!("OUT_DIR"), "/carrier_settings.rs"));
 
 /// A configuration value, in the AOSP `PersistableBundle` type it was stored as.
