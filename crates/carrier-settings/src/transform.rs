@@ -78,6 +78,16 @@ fn get_bool(cfg: &BTreeMap<String, Value>, key: &str, default: bool) -> bool {
     }
 }
 
+/// The vendor's dispatch rule, as one expression: a `CustomCarrierConfigUpdater`
+/// runs only when at least one of its keys is in the merged config
+/// (`CustomCarrierConfigUpdater.update`). An absent key therefore means "leave
+/// the tag alone", *not* "use the default argument" -- the defaults below apply
+/// to a key that is present but empty. Getting this backwards is how the
+/// converter came to send two tags the vendor never sets.
+fn fires<'a>(cfg: &BTreeMap<String, Value>, key: &'a str) -> Option<&'a str> {
+    cfg.contains_key(key).then_some(key)
+}
+
 fn get_int_array<'a>(cfg: &'a BTreeMap<String, Value>, key: &str) -> Option<&'a [i32]> {
     match cfg.get(key) {
         Some(Value::IntArray(v)) => Some(v),
@@ -104,20 +114,28 @@ fn sip_preferred_transport(cfg: &BTreeMap<String, Value>) -> Option<Emitted> {
 }
 
 /// `SessionRefresherTypeUpdater`: 0 is "unspecified", not UAS.
-fn session_refresher_type(cfg: &BTreeMap<String, Value>) -> Emitted {
-    let value = match get_int(cfg, "imsvoice.session_refresher_type_int", 0) {
+fn session_refresher_type(cfg: &BTreeMap<String, Value>) -> Option<Emitted> {
+    let value = match get_int(cfg, fires(cfg, "imsvoice.session_refresher_type_int")?, 0) {
         0 => 255, // CP_UNKNOWN
         2 => 0,   // CP_UAS
         _ => 1,   // CP_UAC
     };
-    Emitted { tag: tag::SESSION_REFRESHER_TYPE, value }
+    Some(Emitted { tag: tag::SESSION_REFRESHER_TYPE, value })
 }
 
 /// `SessionRefreshMethodUpdater`: only INVITE and UPDATE are reachable; the CP's
 /// third value (INVITE_UPDATE = 3) has no carrier-config spelling.
-fn session_refresh_method(cfg: &BTreeMap<String, Value>) -> Emitted {
-    let value = if get_int(cfg, "imsvoice.session_refresh_method_int", 1) == 0 { 1 } else { 2 };
-    Emitted { tag: tag::SESSION_REFRESH_METHOD, value }
+///
+/// Its key is on the vendor's ignore list, so in practice this never fires --
+/// which is exactly why the presence check matters. Kept as a faithful port so
+/// that a carrier which does re-enable the key gets the right answer.
+fn session_refresh_method(cfg: &BTreeMap<String, Value>) -> Option<Emitted> {
+    let value = if get_int(cfg, fires(cfg, "imsvoice.session_refresh_method_int")?, 1) == 0 {
+        1
+    } else {
+        2
+    };
+    Some(Emitted { tag: tag::SESSION_REFRESH_METHOD, value })
 }
 
 /// `SessionExpireTimerUpdater`: there is no "session timer off" value, so the
@@ -293,8 +311,6 @@ fn media_bitmask(cfg: &BTreeMap<String, Value>, media: &[(&str, bool, i64)]) -> 
 pub fn apply(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
     let mut out = vec![
         sip_uri_type(cfg),
-        session_refresher_type(cfg),
-        session_refresh_method(cfg),
         srvcc_support(cfg),
         Emitted {
             tag: tag::IPSEC_AUTHENTICATION_ALGORITHM,
@@ -384,6 +400,8 @@ pub fn apply(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
                 .unwrap_or(0),
         },
     ];
+    out.extend(session_refresher_type(cfg));
+    out.extend(session_refresh_method(cfg));
     out.extend(session_expiry(cfg));
     // RegistrationExpiryTimerUpdater: two independent passthroughs. An unset
     // one reads back as -1 and is dropped by the rule at the foot of this
@@ -421,6 +439,11 @@ pub fn apply(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
     ));
     // GeolocationPidfInRegisterUpdater: one AOSP list of where a PIDF location
     // may be attached, split into the CP's two per-access-type flags.
+    //
+    // Its key is on the vendor's ignore list too, so the tags it would feed are
+    // instead sent from ShannonIms' own defaults -- 1044 = 1 and 1045 = 0, the
+    // same on both of the device's SIMs. Like the five hardcoded SIP timers
+    // they are the plugin's to send, not the database's to carry.
     if let Some(list) = get_int_array(cfg, "ims.geolocation_pidf_in_sip_register_support_int_array")
     {
         out.push(Emitted {
@@ -627,6 +650,7 @@ mod tests {
         );
         m.insert("imsvoice.session_expires_timer_sec_int".into(), Value::Int(1800));
         m.insert("imsvoice.minimum_session_expires_timer_sec_int".into(), Value::Int(90));
+        m.insert("imsvoice.session_refresher_type_int".into(), Value::Int(1));
         m.insert("imsvoice.srvcc_type_int_array".into(), Value::IntArray(vec![0, 1, 2, 3]));
         m
     }
@@ -650,7 +674,11 @@ mod tests {
         assert_eq!(value_of(&out, tag::VOICE_QOS_PRECONDITION_ENABLED), Some(15));
         assert_eq!(value_of(&out, tag::SRVCC_SUPPORT_ENABLED), Some(15));
         assert_eq!(value_of(&out, tag::MEDIA_ALLOWED_ON_DEFAULT_BEARER), Some(0));
-        assert_eq!(value_of(&out, tag::SESSION_REFRESHER_TYPE), Some(255));
+        // AOSP's own default is 1, which is CP_UAC and not the 255 that
+        // mm-sit-ims-config.c's "default" set carries -- that frame was
+        // captured with o2's config live, and o2 pins the key to 0. The
+        // device's policy store settles it: o2 reads 255, the other SIM 1.
+        assert_eq!(value_of(&out, tag::SESSION_REFRESHER_TYPE), Some(1));
         // A pinned transport goes to the other tag entirely.
         assert!(value_of(&out, tag::SIP_PREFERRED_TRANSPORT).is_none());
     }

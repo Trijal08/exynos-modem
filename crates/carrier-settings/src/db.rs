@@ -56,7 +56,29 @@ pub fn parse_defaults(text: &str) -> BTreeMap<String, Value> {
     out
 }
 
-/// The three layers, innermost last.
+/// AOSP keys ShannonIms throws away before it looks at anything else.
+///
+/// `CarrierConfigManagerReceiver.removeIgnoredCarrierConfigKeys` deletes these
+/// from both bundles first, so no filter entry and no `*Updater` ever sees them
+/// — the CP keeps its own value for the tags they would have fed. The list is a
+/// built-in default (`ImsSimConfigDefaults`, `IGNORED_AOSP_IMS_CARRIERCONFIG_KEY_LIST`),
+/// overridable per carrier in principle but overridden by none of the 506
+/// shipped protobufs, so it is applied here as the constant it is in practice.
+///
+/// Without this the converter over-sends: it emitted REGISTRATION_EVENT_PACKAGE
+/// _SUPPORTED and SESSION_REFRESH_METHOD, which the device's own policy store
+/// has as "not set" for both of its SIMs.
+const IGNORED_AOSP_KEYS: &[&str] = &[
+    "ims.registration_event_package_supported_bool",
+    "ims.geolocation_pidf_in_sip_register_support_int_array",
+    "ims.geolocation_pidf_in_sip_invite_support_int_array",
+    "imsemergency.emergency_callback_mode_supported_bool",
+    "imsvt.video_codec_capability_payload_types_bundle",
+    "imsvt.h264_payload_description_bundle",
+    "imsvoice.session_refresh_method_int",
+];
+
+/// The three layers, innermost last, minus what the vendor discards.
 pub fn merge(
     aosp: &BTreeMap<String, Value>,
     defaults: &Carrier,
@@ -67,6 +89,14 @@ pub fn merge(
         for (k, v) in flatten(layer) {
             out.insert(k, v);
         }
+    }
+    // After the merge, not before: a carrier may well set a key the vendor then
+    // discards, and the removal has to win over that too.
+    for key in IGNORED_AOSP_KEYS {
+        out.remove(*key);
+        // Bundle keys are removed by prefix -- flatten() has already turned
+        // `imsvt.h264_payload_description_bundle` into one entry per leaf.
+        out.retain(|k, _| !k.starts_with(&format!("{key}.")));
     }
     out
 }
