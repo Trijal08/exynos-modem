@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[package]
+name = "carrier-settings"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "Reader for Google's CarrierSettings protobufs, and the ims.db converter built on it"
+
+# This never runs on the device -- it is an offline build-host tool that turns a
+# factory image's carrier data into the database ModemManager reads -- so
+# dependencies are cheap here in a way they are not elsewhere in this workspace.
+
+[[bin]]
+name = "carrier-settings-tool"
+path = "src/main.rs"
+
+[dependencies]
+prost = "0.14"
+lexopt = "0.3"
+
+[build-dependencies]
+prost-build = "0.14"
+protox = "0.9"

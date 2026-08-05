@@ -1,0 +1,97 @@
+// Google's CarrierSettings wire schema, as shipped in
+// /product/etc/CarrierSettings/*.pb on a Pixel product partition.
+//
+// Reconstructed from the wire format across all 506 protobufs in the tegu
+// factory image rather than from a published .proto -- Google does not ship
+// one.  Field numbers and types are what the data actually uses; names are
+// ours.  The value-type numbering in Config was pinned by correlating each
+// key's AOSP name suffix (_bool, _int, _string, _int_array, ...) against the
+// field number carrying its value, over every key in every file:
+//
+//     field 2 string   1467 keys      field 6 string array  1345
+//     field 3 int32    4932           field 7 int array     4014
+//     field 4 int64      52           field 8 bundle         637
+//     field 5 bool     6369
+//
+// so the mapping is a measurement, not a guess.  Unknown fields are skipped by
+// prost, which is what lets this stay a trimmed subset.
+
+syntax = "proto2";
+
+package carrier_settings;
+
+// carrier_list.pb: which canonical carrier a SIM resolves to.
+message CarrierList {
+  repeated CarrierMap entry = 1;
+}
+
+message CarrierMap {
+  // Names the per-carrier file: "o2_de" -> o2_de.pb.
+  optional string canonical_name = 1;
+  repeated CarrierId carrier_id = 2;
+}
+
+// The identity a SIM is matched on.  This is exactly the set ModemManager's
+// samsung-sit carrier resolver already extracts (MMSitCarrierIdentity), which
+// is what lets ims.db reuse the lookup cfg.db is already doing.
+message CarrierId {
+  optional string mccmnc = 1;        // 2173 of 2173 entries
+  optional string spn = 2;           // 220
+  optional string imsi_prefix = 3;   // 91
+  optional string gid1 = 4;          // 570, hex
+  // Field 5 is unused across this image; gid2 is where it belongs by analogy
+  // with gid1 and with the resolver's identity set.  UNVERIFIED.
+  optional string gid2 = 5;
+  optional string iccid_prefix = 6;  // 1
+}
+
+// <carrier>.pb, default.pb and others.pb all carry this.
+message CarrierSettings {
+  optional string canonical_name = 1;
+  optional int64 version = 2;
+  optional ApnList apns = 3;
+  optional CarrierConfig configs = 4;
+}
+
+// Kept because the vendor's own APN list -- including the initial-attach type --
+// is the evidence the attach-APN work needs (research/apn-config.md).  Not used
+// by the ims.db path.
+message ApnList {
+  repeated ApnItem apn = 2;
+}
+
+message ApnItem {
+  optional string name = 1;
+  optional string apn = 2;
+  // AOSP ApnSetting type bits; 7 is the ims APN in every file seen.
+  repeated int32 type = 3;
+  optional string bearer_bitmask = 4;
+  optional string mmsc = 11;
+  optional string mmsproxy = 12;
+  optional string mmsport = 13;
+  optional int32 protocol = 14;
+  optional int32 roaming_protocol = 15;
+}
+
+message CarrierConfig {
+  repeated Config config = 2;
+}
+
+message Config {
+  optional string key = 1;
+  optional string text_value = 2;
+  optional int32 int_value = 3;
+  optional int64 long_value = 4;
+  optional bool bool_value = 5;
+  optional TextArray text_array = 6;
+  optional IntArray int_array = 7;
+  optional CarrierConfig bundle = 8;
+}
+
+message TextArray {
+  repeated string item = 1;
+}
+
+message IntArray {
+  repeated int32 item = 1;
+}

@@ -1,0 +1,121 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Offline tool over a CarrierSettings directory.
+//!
+//! Today it reads and merges; emitting `ims.db` is the next step and wants the
+//! AOSP-key -> hidden-menu-tag table, which is the vendor's own
+//! (`CpImsCarrierConfigConstant.java` in the ShannonIms decompile) rather than
+//! anything to be inferred here.
+//!
+//!     carrier-settings-tool dump      DIR CARRIER   merged effective config
+//!     carrier-settings-tool overrides DIR CARRIER   only what the carrier changes
+//!     carrier-settings-tool index     DIR           SIM identity -> carrier
+//!     carrier-settings-tool apns      DIR CARRIER   the vendor's APN list
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use carrier_settings::{flatten, Carrier, CarrierIndex, Merged, Value};
+
+const USAGE: &str = "\
+usage: carrier-settings-tool COMMAND DIR [CARRIER]
+
+  dump      DIR CARRIER   merged effective config (default.pb underneath)
+  overrides DIR CARRIER   only the keys the carrier changes
+  index     DIR           SIM identity -> canonical carrier name
+  apns      DIR CARRIER   the vendor's APN list, including the attach type
+
+DIR is an extracted /product/etc/CarrierSettings.
+";
+
+fn read(dir: &Path, name: &str) -> Result<Carrier, String> {
+    let path: PathBuf = dir.join(format!("{name}.pb"));
+    let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+    Carrier::parse(&bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+fn print_settings(settings: &BTreeMap<String, Value>, only_ims: bool) {
+    for (k, v) in flatten(settings) {
+        if only_ims && !k.starts_with("ims") {
+            continue;
+        }
+        println!("{k} = {}", v.to_display());
+    }
+}
+
+fn run() -> Result<(), String> {
+    let mut args = std::env::args().skip(1);
+    let cmd = args.next().ok_or_else(|| USAGE.to_string())?;
+    let dir = PathBuf::from(args.next().ok_or_else(|| USAGE.to_string())?);
+    let carrier = args.next();
+
+    match cmd.as_str() {
+        "dump" | "overrides" | "apns" => {
+            let name = carrier.ok_or_else(|| USAGE.to_string())?;
+            let defaults = read(&dir, "default")?;
+            let c = read(&dir, &name)?;
+            match cmd.as_str() {
+                "dump" => {
+                    let m = Merged::new(&defaults, &c);
+                    eprintln!(
+                        "# {} version {} -- {} keys merged ({} from the carrier)",
+                        m.canonical_name,
+                        m.version,
+                        m.settings.len(),
+                        c.settings.len()
+                    );
+                    print_settings(&m.settings, false);
+                }
+                "overrides" => {
+                    let o = Merged::overrides(&defaults, &c);
+                    eprintln!("# {} -- {} overrides", c.canonical_name, o.len());
+                    print_settings(&o, false);
+                }
+                _ => {
+                    for a in &c.apns {
+                        println!(
+                            "{:<28} apn={:<24} type={:?} bearer={}",
+                            a.name.clone().unwrap_or_default(),
+                            a.apn.clone().unwrap_or_default(),
+                            a.r#type,
+                            a.bearer_bitmask.clone().unwrap_or_default()
+                        );
+                    }
+                }
+            }
+        }
+        "index" => {
+            let bytes = std::fs::read(dir.join("carrier_list.pb"))
+                .map_err(|e| format!("carrier_list.pb: {e}"))?;
+            let index = CarrierIndex::parse(&bytes).map_err(|e| e.to_string())?;
+            eprintln!("# {} identities", index.entries.len());
+            for (name, id) in &index.entries {
+                let mut parts = vec![format!("mccmnc={}", id.mccmnc.clone().unwrap_or_default())];
+                for (label, v) in [
+                    ("spn", &id.spn),
+                    ("imsi", &id.imsi_prefix),
+                    ("gid1", &id.gid1),
+                    ("gid2", &id.gid2),
+                    ("iccid", &id.iccid_prefix),
+                ] {
+                    if let Some(v) = v {
+                        parts.push(format!("{label}={v}"));
+                    }
+                }
+                println!("{name}\t{}", parts.join(" "));
+            }
+        }
+        _ => return Err(USAGE.to_string()),
+    }
+    Ok(())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
