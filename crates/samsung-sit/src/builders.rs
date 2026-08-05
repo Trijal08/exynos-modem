@@ -104,6 +104,17 @@ fn le32(buf: &mut [u8], off: usize, v: u32) {
 }
 
 /// Check an APN against the CP's length rules, returning it for a struct field.
+/// The attach APN, where empty is meaningful rather than missing: an ATTACH
+/// REQUEST that names no APN asks the network to use the subscribed default
+/// from the HSS, which is how a UE attaches with nothing configured. Confirmed
+/// on hardware -- the CP answers `status=0` and attaches within seconds.
+fn check_attach_apn(apn: &str) -> Result<&str, SitError> {
+    if apn.len() > MAX_APN_LEN {
+        return Err(SitError::ArgTooLong("APN"));
+    }
+    Ok(apn)
+}
+
 fn check_apn(apn: &str) -> Result<&str, SitError> {
     if apn.is_empty() {
         return Err(SitError::ApnRequired);
@@ -324,7 +335,7 @@ pub fn build_set_initial_attach_apn(
         rat: RAT_LTE,
         tethered_profile: 0,
         sit_apn_type: SIT_APN_TYPE_NORMAL,
-        apn: check_apn(apn)?,
+        apn: check_attach_apn(apn)?,
         user: check_credential(auth.user, "APN username")?,
         password: check_credential(auth.password, "APN password")?,
         auth: auth.auth as u8,
@@ -650,6 +661,13 @@ mod tests {
         assert_eq!(profile[12], 0xff);
         assert_eq!(profile[0x75], 1);
         assert_eq!(profile[0xe9], 1);
+
+        // Empty is legal here and nowhere else: it asks the network for the
+        // subscribed default. HW-confirmed -- status=0, attached in seconds.
+        let empty = build_set_initial_attach_apn(1, "", PdpType::Ipv4v6, &ApnAuth::default()).unwrap();
+        assert_eq!(empty.len(), 251);
+        assert_eq!(&empty[16..117], &[0u8; 101]);
+        assert!(build_setup_data_call(3, 2, "", PdpType::Ipv4, apn_type::DEFAULT, &ApnAuth::default()).is_err());
 
         let attach = build_set_initial_attach_apn(2, "internet", PdpType::Ipv4, &ApnAuth::default()).unwrap();
         assert_eq!(attach.len(), 251);
