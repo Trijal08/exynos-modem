@@ -15,7 +15,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use carrier_settings::{flatten, Carrier, CarrierIndex, Merged, Value};
+use carrier_settings::{db, flatten, Carrier, CarrierIndex, Merged, Value};
 
 const USAGE: &str = "\
 usage: carrier-settings-tool COMMAND DIR [CARRIER]
@@ -24,8 +24,11 @@ usage: carrier-settings-tool COMMAND DIR [CARRIER]
   overrides DIR CARRIER   only the keys the carrier changes
   index     DIR           SIM identity -> canonical carrier name
   apns      DIR CARRIER   the vendor's APN list, including the attach type
+  build-db  DIR AOSP_DEFAULTS OUT.db   convert every carrier
 
-DIR is an extracted /product/etc/CarrierSettings.
+DIR is an extracted /product/etc/CarrierSettings. AOSP_DEFAULTS is the output of
+scripts/extract-aosp-carrier-defaults.py -- the framework layer that no protobuf
+carries and most transforms read.
 ";
 
 fn read(dir: &Path, name: &str) -> Result<Carrier, String> {
@@ -104,6 +107,44 @@ fn run() -> Result<(), String> {
                 }
                 println!("{name}\t{}", parts.join(" "));
             }
+        }
+        "build-db" => {
+            let aosp_path = carrier.ok_or_else(|| USAGE.to_string())?;
+            let out = std::env::args().nth(4).ok_or_else(|| USAGE.to_string())?;
+            let aosp = db::parse_defaults(
+                &std::fs::read_to_string(&aosp_path).map_err(|e| format!("{aosp_path}: {e}"))?,
+            );
+            let defaults = read(&dir, "default")?;
+            let index = {
+                let bytes = std::fs::read(dir.join("carrier_list.pb"))
+                    .map_err(|e| format!("carrier_list.pb: {e}"))?;
+                CarrierIndex::parse(&bytes).map_err(|e| e.to_string())?
+            };
+            let mut carriers = Vec::new();
+            let mut entries = std::fs::read_dir(&dir)
+                .map_err(|e| format!("{}: {e}", dir.display()))?
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let n = e.file_name().to_string_lossy().to_string();
+                    n.strip_suffix(".pb").map(str::to_string)
+                })
+                .filter(|n| !matches!(n.as_str(), "carrier_list" | "default" | "others"))
+                .collect::<Vec<_>>();
+            entries.sort();
+            for name in entries {
+                let c = read(&dir, &name)?;
+                let merged = db::merge(&aosp, &defaults, &c);
+                carriers.push((c.canonical_name.clone(), c.version, db::rows_for(&merged)));
+            }
+            let total: usize = carriers.iter().map(|(_, _, r)| r.len()).sum();
+            eprintln!(
+                "# {} carriers, {} settings, {} identities -> {out}",
+                carriers.len(),
+                total,
+                index.entries.len()
+            );
+            db::write(std::path::Path::new(&out), &carriers, &index)
+                .map_err(|e| format!("{out}: {e}"))?;
         }
         _ => return Err(USAGE.to_string()),
     }

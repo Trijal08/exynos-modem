@@ -18,6 +18,9 @@ path = "src/main.rs"
 [dependencies]
 prost = "0.14"
 lexopt = "0.3"
+# Bundled so the build host needs no system SQLite. This crate never ships to
+# the device, so the extra compile is free where it would not be elsewhere.
+rusqlite = { version = "0.32", features = ["bundled"] }
 
 [build-dependencies]
 prost-build = "0.14"

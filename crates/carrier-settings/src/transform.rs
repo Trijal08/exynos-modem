@@ -220,6 +220,161 @@ pub fn apply(cfg: &BTreeMap<String, Value>) -> Vec<Emitted> {
     out
 }
 
+// ---------------------------------------------------------------- descriptors
+//
+// The codec tags are not scalars: the vendor packs AOSP's payload-type list and
+// per-payload attribute bundles into a flat byte string, one fixed-width record
+// per payload type, and Android carries the result base64-encoded (hence the
+// `_BASE64` suffix on those SimPolicyDataType names).  Layouts are
+// PayloadData.{AmrPayload,EvsPayload,TextPayload,DtmfPayload}.buildByteArray().
+//
+// Not optional: 375 of 503 carriers override at least one of these.
+
+/// The tags carrying a packed descriptor rather than a number.
+pub mod bytes_tag {
+    pub const AMR_WB_PAYLOAD_DESCRIPTION: u16 = 1060;
+    pub const AMR_NB_PAYLOAD_DESCRIPTION: u16 = 1061;
+    pub const EVS_PAYLOAD_DESCRIPTION: u16 = 1062;
+    pub const TEXT_CODEC_CAPABILITY: u16 = 1064;
+    pub const DTMF_PAYLOAD_DESCRIPTION: u16 = 1074;
+}
+
+/// What the vendor writes when a field has no configured value. Not zero --
+/// zero is a legal value for most of these, so the CP needs a distinct "not
+/// set" and 0xff is it (`OemRILConstants.RILC_TRANSACTION_MAX`).
+const UNSET: u8 = 0xff;
+
+/// One entry of a packed descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EmittedBytes {
+    pub tag: u16,
+    pub value: Vec<u8>,
+}
+
+fn payload_types(cfg: &BTreeMap<String, Value>, which: &str) -> Vec<i32> {
+    let key = format!(
+        "imsvoice.audio_codec_capability_payload_types_bundle.imsvoice.{which}_payload_type_int_array"
+    );
+    get_int_array(cfg, &key).map(|v| v.to_vec()).unwrap_or_default()
+}
+
+fn attr_int(cfg: &BTreeMap<String, Value>, bundle: &str, pt: i32, leaf: &str, default: i64) -> i64 {
+    get_int(cfg, &format!("{bundle}.{pt}.imsvoice.{leaf}"), default)
+}
+
+/// `AmrPayloadDescriptionUpdater`: 4 bytes per payload type.
+fn amr_descriptor(cfg: &BTreeMap<String, Value>, which: &str, tag: u16) -> Option<EmittedBytes> {
+    let types = payload_types(cfg, which);
+    if types.is_empty() {
+        return None;
+    }
+    let bundle = format!("imsvoice.{which}_payload_description_bundle");
+    let mut out = Vec::new();
+    for pt in types {
+        // parseCodecMode: only octet-aligned(1) maps to 2; everything else is
+        // bandwidth-efficient, including the absent case.
+        let format = attr_int(cfg, &bundle, pt, "amr_codec_attribute_payload_format_int", 0);
+        let codec_mode: u8 = if format == 1 { 2 } else { 1 };
+        // parseModeset: a set of modes 0..7 folded to a bitmask, and an empty
+        // or absent set means "unset" rather than "no modes".
+        let modeset = match get_int_array(
+            cfg,
+            &format!("{bundle}.{pt}.imsvoice.amr_codec_attribute_modeset_int_array"),
+        ) {
+            Some(list) => {
+                let m = list.iter().filter(|v| (0..=7).contains(*v)).fold(0u16, |m, v| m | (1 << v));
+                if m == 0 { UNSET as u16 } else { m }
+            }
+            None => UNSET as u16,
+        };
+        out.push(pt as u8);
+        out.push(codec_mode);
+        out.extend_from_slice(&modeset.to_le_bytes());
+    }
+    Some(EmittedBytes { tag, value: out })
+}
+
+/// `EvsPayloadDescriptionUpdater`: 16 bytes per payload type.
+fn evs_descriptor(cfg: &BTreeMap<String, Value>) -> Option<EmittedBytes> {
+    let types = payload_types(cfg, "evs");
+    if types.is_empty() {
+        return None;
+    }
+    let bundle = "imsvoice.evs_payload_description_bundle";
+    let mut out = Vec::new();
+    for pt in types {
+        let a = |leaf: &str, d: i64| attr_int(cfg, bundle, pt, leaf, d);
+        // setBandwidth is a switch, but over the range carrier configs use it is
+        // the AOSP enum plus one; the default 5 becomes the 6 seen on the wire.
+        let bandwidth = a("evs_codec_attribute_bandwidth_int", 5) + 1;
+        // setBitrate: also enum-plus-one, low and high from the first two
+        // entries (or one entry used for both).
+        let (lo, hi) = match get_int_array(
+            cfg,
+            &format!("{bundle}.{pt}.imsvoice.evs_codec_attribute_bitrate_int_array"),
+        ) {
+            Some([only]) => (*only as i64 + 1, *only as i64 + 1),
+            Some([l, h, ..]) => (*l as i64 + 1, *h as i64 + 1),
+            _ => (7, 7),
+        };
+        // dtx distinguishes absent (15) from false (0); dtx_recv does not.
+        let dtx = match cfg.get(&format!("{bundle}.{pt}.imsvoice.evs_codec_attribute_dtx_bool")) {
+            Some(Value::Bool(v)) => *v as i64,
+            _ => 15,
+        };
+        let dtx_recv = get_bool(
+            cfg,
+            &format!("{bundle}.{pt}.imsvoice.evs_codec_attribute_dtx_recv_bool"),
+            true,
+        ) as i64;
+        out.push(pt as u8);
+        out.push(bandwidth as u8);
+        out.extend_from_slice(&(lo as u16).to_le_bytes());
+        out.extend_from_slice(&(hi as u16).to_le_bytes());
+        out.push(a("evs_codec_attribute_ch_aw_recv_int", 0) as u8);
+        out.push(a("evs_codec_attribute_cmr_int", 0) as u8);
+        out.push(a("evs_codec_attribute_mode_switch_int", 15) as u8);
+        out.push(a("evs_codec_attribute_hf_only_int", 15) as u8);
+        out.push(dtx as u8);
+        out.push(dtx_recv as u8);
+        out.push(a("evs_codec_attribute_channels_int", 1) as u8);
+        out.push(a("codec_attribute_mode_change_period_int", 255) as u8);
+        out.push(a("codec_attribute_mode_change_capability_int", 255) as u8);
+        out.push(a("codec_attribute_mode_change_neighbor_int", 255) as u8);
+    }
+    Some(EmittedBytes { tag: bytes_tag::EVS_PAYLOAD_DESCRIPTION, value: out })
+}
+
+/// `TextPayloadDescriptionUpdater` / `DtmfPayloadDescriptionUpdater`: two bytes
+/// each, and the pair is the whole record.
+fn pair_descriptor(cfg: &BTreeMap<String, Value>, a: &str, b: &str, tag: u16) -> Option<EmittedBytes> {
+    let first = get_int_array(cfg, a).and_then(|v| v.first().copied())?;
+    let second = get_int_array(cfg, b).and_then(|v| v.first().copied())?;
+    Some(EmittedBytes { tag, value: vec![first as u8, second as u8] })
+}
+
+/// The packed descriptors, for a fully merged configuration.
+pub fn apply_bytes(cfg: &BTreeMap<String, Value>) -> Vec<EmittedBytes> {
+    let mut out = Vec::new();
+    out.extend(amr_descriptor(cfg, "amrwb", bytes_tag::AMR_WB_PAYLOAD_DESCRIPTION));
+    out.extend(amr_descriptor(cfg, "amrnb", bytes_tag::AMR_NB_PAYLOAD_DESCRIPTION));
+    out.extend(evs_descriptor(cfg));
+    out.extend(pair_descriptor(
+        cfg,
+        "imsrtt.t140_payload_type_int_array",
+        "imsrtt.red_payload_type_int_array",
+        bytes_tag::TEXT_CODEC_CAPABILITY,
+    ));
+    out.extend(pair_descriptor(
+        cfg,
+        "imsvoice.audio_codec_capability_payload_types_bundle.imsvoice.dtmfnb_payload_type_int_array",
+        "imsvoice.audio_codec_capability_payload_types_bundle.imsvoice.dtmfwb_payload_type_int_array",
+        bytes_tag::DTMF_PAYLOAD_DESCRIPTION,
+    ));
+    out.sort_by_key(|e| e.tag);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -287,6 +442,60 @@ mod tests {
         let out = apply(&cfg);
         assert_eq!(value_of(&out, tag::SIP_PREFERRED_TRANSPORT), Some(1));
         assert!(value_of(&out, tag::SIPMSG_MTU_CHECK).is_none());
+    }
+
+    /// The AMR-WB and EVS descriptors o2 is known to receive, byte for byte, as
+    /// held in mm-sit-ims-config.c from a decoded frame.
+    #[test]
+    fn packs_the_o2_descriptors() {
+        let mut cfg = aosp_defaults();
+        let types = "imsvoice.audio_codec_capability_payload_types_bundle.imsvoice";
+        cfg.insert(format!("{types}.amrwb_payload_type_int_array"), Value::IntArray(vec![104]));
+        cfg.insert(format!("{types}.evs_payload_type_int_array"), Value::IntArray(vec![126]));
+        let evs = "imsvoice.evs_payload_description_bundle.126.imsvoice";
+        cfg.insert(format!("{evs}.evs_codec_attribute_bitrate_int_array"), Value::IntArray(vec![0, 6]));
+        cfg.insert(format!("{evs}.evs_codec_attribute_ch_aw_recv_int"), Value::Int(2));
+        cfg.insert(format!("{evs}.evs_codec_attribute_hf_only_int"), Value::Int(1));
+        cfg.insert(format!("{evs}.evs_codec_attribute_dtx_bool"), Value::Bool(false));
+        cfg.insert(format!("{evs}.evs_codec_attribute_dtx_recv_bool"), Value::Bool(false));
+
+        let out = apply_bytes(&cfg);
+        let by = |t: u16| out.iter().find(|e| e.tag == t).map(|e| e.value.clone());
+        assert_eq!(by(bytes_tag::AMR_WB_PAYLOAD_DESCRIPTION), Some(vec![0x68, 0x01, 0xff, 0x00]));
+        assert_eq!(
+            by(bytes_tag::EVS_PAYLOAD_DESCRIPTION),
+            Some(vec![0x7e, 0x06, 0x01, 0x00, 0x07, 0x00, 0x02, 0x00,
+                      0x0f, 0x01, 0x00, 0x00, 0x01, 0xff, 0xff, 0xff])
+        );
+    }
+
+    /// AOSP's own defaults, which produce the two-entry AMR-WB descriptor and
+    /// the 16-byte EVS one in mm-sit-ims-config.c's default set.
+    #[test]
+    fn packs_the_aosp_default_descriptors() {
+        let mut cfg = aosp_defaults();
+        let types = "imsvoice.audio_codec_capability_payload_types_bundle.imsvoice";
+        cfg.insert(format!("{types}.amrwb_payload_type_int_array"), Value::IntArray(vec![100, 105]));
+        cfg.insert(format!("{types}.evs_payload_type_int_array"), Value::IntArray(vec![127]));
+        let amr = "imsvoice.amrwb_payload_description_bundle";
+        cfg.insert(
+            format!("{amr}.105.imsvoice.amr_codec_attribute_payload_format_int"),
+            Value::Int(1),
+        );
+        let evs = "imsvoice.evs_payload_description_bundle.127.imsvoice";
+        cfg.insert(format!("{evs}.evs_codec_attribute_bitrate_int_array"), Value::IntArray(vec![3, 6]));
+
+        let out = apply_bytes(&cfg);
+        let by = |t: u16| out.iter().find(|e| e.tag == t).map(|e| e.value.clone());
+        assert_eq!(
+            by(bytes_tag::AMR_WB_PAYLOAD_DESCRIPTION),
+            Some(vec![0x64, 0x01, 0xff, 0x00, 0x69, 0x02, 0xff, 0x00])
+        );
+        assert_eq!(
+            by(bytes_tag::EVS_PAYLOAD_DESCRIPTION),
+            Some(vec![0x7f, 0x06, 0x04, 0x00, 0x07, 0x00, 0x00, 0x00,
+                      0x0f, 0x0f, 0x0f, 0x01, 0x01, 0xff, 0xff, 0xff])
+        );
     }
 
     #[test]

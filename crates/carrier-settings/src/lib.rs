@@ -19,6 +19,7 @@
 
 use std::collections::BTreeMap;
 
+pub mod db;
 pub mod mapping;
 pub mod transform;
 
