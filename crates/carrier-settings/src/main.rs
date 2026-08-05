@@ -120,7 +120,20 @@ fn run() -> Result<(), String> {
                     .map_err(|e| format!("carrier_list.pb: {e}"))?;
                 CarrierIndex::parse(&bytes).map_err(|e| e.to_string())?
             };
-            let mut carriers = Vec::new();
+            // A carrier of its own, so an unrecognised SIM still resolves to a
+            // usable set rather than to nothing. Every per-carrier row already
+            // has this layer merged underneath it; this is the same layer with
+            // no carrier on top, and it is what the consumer falls back to.
+            let mut carriers = vec![(
+                "default".to_string(),
+                defaults.version,
+                db::rows_for(&db::merge(&aosp, &defaults, &Carrier {
+                    canonical_name: "default".into(),
+                    version: defaults.version,
+                    settings: Default::default(),
+                    apns: Vec::new(),
+                })),
+            )];
             let mut entries = std::fs::read_dir(&dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?
                 .filter_map(|e| e.ok())
