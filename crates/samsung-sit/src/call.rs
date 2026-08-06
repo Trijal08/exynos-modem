@@ -4,7 +4,7 @@
 //!
 //! Wire layouts reverse-engineered from `ProtocolCallBuilder::Build*` in
 //! `vendor.radio.protocol.sit.stream.so` and byte-validated against a live
-//! forced-2G capture (research/ims.md): `InitRequestHeader(..., id)` writes the
+//! forced-2G capture (docs/subsystems/modem/reference/ims.md): `InitRequestHeader(..., id)` writes the
 //! id as the SIT message number, so unlike the AIMS/IMS group these are native
 //! SIT messages with typed builders. The request `id` byte is the SIT id
 //! directly; `ConvertRilDefineToSitDefine` maps the RIL call-type and CLIR

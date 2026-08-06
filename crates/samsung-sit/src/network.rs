@@ -8,7 +8,7 @@
 //! The query responses are single values following the standard envelope
 //! (8-byte header + 4-byte transport status, payload at `@12`). Layouts are
 //! confirmed against captured frames and the downstream RIL notes in
-//! `research/sit-protocol.md`.
+//! `docs/subsystems/modem/reference/sit-protocol.md`.
 
 use crate::{expect_message, expect_ok_response, frame_header, le32, msg_id, msg_type, SitError};
 

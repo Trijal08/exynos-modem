@@ -635,7 +635,7 @@ mod tests {
 
     /// The AOSP defaults these transforms read, from
     /// CarrierConfigManager.getDefaults(). Values verified against a live
-    /// `dumpsys carrier_config` (research/voice.md).
+    /// `dumpsys carrier_config` (docs/subsystems/modem/voice.md).
     fn aosp_defaults() -> BTreeMap<String, Value> {
         let mut m = BTreeMap::new();
         m.insert("ims.request_uri_type_int".into(), Value::Int(0));

@@ -55,7 +55,7 @@ const PAYLOAD_LEN: usize = 25;
 /// short or non-zero-status frame is.
 ///
 /// Field offsets relative to the start of the payload, all HW-derived from a
-/// live o2 attach (see `research/sit-protocol.md`): the calendar/clock run
+/// live o2 attach (see `docs/subsystems/modem/reference/sit-protocol.md`): the calendar/clock run
 /// `+1..+6`, timezone `+7`, DST `+8`, day-of-week `+9`, a six-byte PLMN `+11`,
 /// and the age as a `u64le` at `+17`. `+0` and `+10` read 1 whenever a NITZ is
 /// cached and are not decoded. The payload starts at `@12` in the response,

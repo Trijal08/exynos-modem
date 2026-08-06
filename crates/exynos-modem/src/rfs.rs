@@ -8,7 +8,7 @@
 //! keeps us off the device's flash).  NV reads come from the factory nv_*.bin
 //! the init mounts read-only under /mnt/vendor/efs.
 //!
-//! Wire framing (research/rfs-protocol.md, RE'd from downstream rfsd):
+//! Wire framing (docs/subsystems/modem/reference/rfs-protocol.md, RE'd from downstream rfsd):
 //!   u16 cmd @0, u16 token @2, u32 len @4 (payload bytes), then payload.
 //! The kernel wraps/strips the 12-byte EXYNOS link header; we speak bare frames.
 //! Ported from modem/rfs-server.c (freestanding C).

@@ -54,7 +54,7 @@ Commands:
   ims dial NUMBER [SECS]  place a VoLTE call -- this rings a real phone
 
 Frame offsets: a request is an 8-byte header, a 4-byte reserved word at @8,
-then the payload at @12.  Every layout in research/sit-protocol.md is quoted as
+then the payload at @12.  Every layout in docs/subsystems/modem/reference/sit-protocol.md is quoted as
 a frame offset, so 'payload' is the one you want.  'raw' writes from @8, so it
 puts your first four bytes in the reserved word and the CP answers a request
 for nothing -- a plausible wrong answer, not an error.

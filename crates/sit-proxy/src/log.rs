@@ -6,7 +6,7 @@
 //! Matching that schema is the whole point: the existing replay harness
 //! (`cargo run -p samsung-sit --example corpus-smoke -- trace.jsonl`) then reads
 //! a *mainline* capture with no changes, so the scenarios in
-//! `research/sit-capture-plan.md` stop requiring a downstream Android build to
+//! `docs/subsystems/modem/reference/sit-capture-plan.md` stop requiring a downstream Android build to
 //! collect. `corpus-smoke` reads only `data_b64` and re-derives the rest from
 //! the frame; the other fields are here for parity with those captures and so
 //! the log is usable with `jq` directly.

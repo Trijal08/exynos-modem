@@ -12,7 +12,7 @@
 //! digits) and `0x0403 GET_DEV_ID` concatenates four such fields, IMEI, IMEISV,
 //! ESN and MEID, the last two empty on a device with no CDMA past. `GET_DEV_ID`
 //! is not parsed here because nothing needs it; its layout is in
-//! `research/sit-protocol.md`.
+//! `docs/subsystems/modem/reference/sit-protocol.md`.
 
 use crate::{expect_ok_response, msg_id, SitError};
 

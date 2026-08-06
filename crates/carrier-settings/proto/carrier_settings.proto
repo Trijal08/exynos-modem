@@ -54,7 +54,7 @@ message CarrierSettings {
 }
 
 // Kept because the vendor's own APN list -- including the initial-attach type --
-// is the evidence the attach-APN work needs (research/apn-config.md).  Not used
+// is the evidence the attach-APN work needs (docs/subsystems/modem/reference/apn-config.md).  Not used
 // by the ims.db path.
 message ApnList {
   repeated ApnItem apn = 2;

@@ -12,7 +12,7 @@
 //! and `0x09` for the indication (header + a 1-byte call count).
 //!
 //! All v4/v6/DNS offsets are confirmed against captured v4, v6-only and
-//! dual-stack responses (see research/sit-protocol.md); the LP-retry / AMBR /
+//! dual-stack responses (see docs/subsystems/modem/reference/sit-protocol.md); the LP-retry / AMBR /
 //! QoS extensions past byte 132 (sized by `DetermineDCTypeBySize`) remain
 //! unmodeled.
 //!

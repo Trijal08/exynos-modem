@@ -9,7 +9,7 @@
 //! is physically present.
 //!
 //! Extract the files with `lpunpack` plus `scripts/ext4-extract.py`; see
-//! `research/voice.md`.
+//! `docs/subsystems/modem/voice.md`.
 //!
 //! **The effective configuration is layered.** A carrier's own file carries only
 //! its deltas — `o2_de.pb` is 3 KB against 141 keys in the merged result — so

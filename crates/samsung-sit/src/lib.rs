@@ -119,7 +119,7 @@ pub mod msg_type {
 }
 
 /// SIT message ids the crate builds or parses (full inventory in
-/// `research/sit-protocol.md`).
+/// `docs/subsystems/modem/reference/sit-protocol.md`).
 pub mod msg_id {
     pub const GET_CALL_LIST: u16 = 0x0000;
     pub const DIAL: u16 = 0x0001;
@@ -201,7 +201,7 @@ pub mod msg_id {
 /// `@8`/`@9` are always zero on the wire either way, and it keeps the builders'
 /// body offsets unchanged. It does mean those two bytes are *not* a status:
 /// a response's status is the single byte at [`STATUS_OFFSET`]. See
-/// `research/sit-protocol.md`.
+/// `docs/subsystems/modem/reference/sit-protocol.md`.
 #[derive(Debug, Clone, PartialEq, Eq, BinRead, BinWrite)]
 #[brw(little)]
 pub struct SitHeader {

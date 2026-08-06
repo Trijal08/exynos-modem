@@ -5,7 +5,7 @@
 //! (type 5) records are decoded; the other V5 types are stepped over until they
 //! are needed. Layouts are reverse-engineered from `CellInfoListParserV5` and
 //! `ProtocolUtils::Fill{Lte,Nr}CellInfo` in the downstream RIL and confirmed
-//! against captured 5G/NSA frames (see research/sit-protocol.md).
+//! against captured 5G/NSA frames (see docs/subsystems/modem/reference/sit-protocol.md).
 
 use crate::{expect_ok_response, le32, msg_id, SitError};
 

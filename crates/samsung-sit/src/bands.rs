@@ -4,7 +4,7 @@
 //! This is the only message in the SIT inventory that carries a real band list.
 //! `0x0709`/`0x0708` are Android's coarse regional band *mode* (a preset, not
 //! bands) and `0x0746`/`0x0741` report the serving band rather than a set. See
-//! `research/sit-protocol.md`.
+//! `docs/subsystems/modem/reference/sit-protocol.md`.
 //!
 //! The response is `u8 manual_mode @12` then **two 43-byte blocks**: what the
 //! part supports, and what it is currently restricted to. With no restriction
