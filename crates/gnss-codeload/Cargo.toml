@@ -1,0 +1,17 @@
+[package]
+name = "gnss-codeload"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "Start the Samsung KEPLER GNSS receiver over /dev/gnss_boot0"
+
+[[bin]]
+name = "gnss-codeload"
+path = "src/main.rs"
+
+[dependencies]
+# Tiny zero-dependency argument parser, as in exynos-modem and sit-tool.
+lexopt = "0.3"
+# Raw ioctl()/poll() for IOCTL_LOAD_GNSS_IMAGE and the reply pacing.
+libc = "0.2"

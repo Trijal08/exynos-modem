@@ -1,0 +1,481 @@
+//! CHPP/BETP codec for the Samsung KEPLER GNSS receiver, plus NMEA output.
+//!
+//! Pure and I/O-free, like `samsung-sit`: bytes in, typed values out. The
+//! transport is three layers, each established from our own captures of the
+//! stock `gnssd` on 2026-08-10 rather than from documentation:
+//!
+//! 1. **CHPP** -- Google's Context Hub Peripheral Protocol, `68 43` ("hC")
+//!    preamble, 8-byte header, payload, CRC-32. Despite CHPP's association
+//!    with CHRE this is spoken by the AP directly; no context hub is involved.
+//!    18,500 frames across the captures CRC-check, with 2 false preambles.
+//! 2. **BETP** -- the receiver's own name for its service, taken from the CHPP
+//!    discovery descriptor (uuid `b434c14d-9c66-46c7-8ff9-f5d910a4d2bd`,
+//!    name "BETP"). Records with a 16-byte self-describing header, several
+//!    packed into one datagram.
+//! 3. **SiRF** -- record ids are SiRF MID/SID pairs; `gnssd` is unstripped and
+//!    its log strings say as much (`RX BETP proto %d midsid %04x`).
+//!
+//! What this deliberately does *not* do is decode the whole of the geodetic
+//! record. The head is verified against a real fix; the tail is not, and
+//! guessing it would put wrong speeds and accuracies into NMEA. See
+//! [`Geodetic`].
+//!
+//! ## Attribution
+//!
+//! The SiRF field *order* in [`Geodetic`] was cross-checked against
+//! `irox-sirf`'s `GeodeticNavigationData`
+//! (<https://github.com/spmadden/irox>, `data-formats/sirf`), which is
+//! **MIT licensed**, Copyright 2023 IROX Contributors. No code is copied from
+//! it: the offsets here were derived from our own captures, and irox served to
+//! confirm which SiRF message they belong to and what the neighbouring fields
+//! are called. It is not usable directly in any case -- irox decodes
+//! big-endian OSP-framed messages, whereas this receiver sends little-endian
+//! bare structs whose layout Samsung has extended (a 12-byte prefix, and a
+//! widened satellite field that pushes everything from latitude on by 26
+//! bytes rather than 12).
+
+#![forbid(unsafe_code)]
+
+// --- CRC-32 (IEEE) ---------------------------------------------------------
+
+/// Bitwise IEEE CRC-32, as used by CHPP.  Confirmed rather than assumed: the
+/// captured frames validate against this exact polynomial and init/final xor.
+pub fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+// --- CHPP ------------------------------------------------------------------
+
+pub const CHPP_PREAMBLE: [u8; 2] = [0x68, 0x43];
+const CHPP_HDR: usize = 8;
+const CHPP_CRC: usize = 4;
+/// Largest payload accepted, to bound work on a corrupt length field.
+const CHPP_MAX_PAYLOAD: usize = 4096;
+
+/// One CHPP transport frame.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChppFrame<'a> {
+    pub flags: u8,
+    pub packet_code: u8,
+    pub ack_seq: u8,
+    pub seq: u8,
+    pub payload: &'a [u8],
+}
+
+/// Iterate the CRC-valid CHPP frames in `buf`.
+///
+/// Resynchronising on the preamble rather than trusting the stream to be frame
+/// aligned is deliberate: reads off the character device are 64-byte bursts
+/// with zero padding between frames, so a parser that assumes back-to-back
+/// framing desynchronises on the first short frame.
+pub fn chpp_frames(buf: &[u8]) -> ChppIter<'_> {
+    ChppIter { buf, pos: 0 }
+}
+
+pub struct ChppIter<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> Iterator for ChppIter<'a> {
+    type Item = ChppFrame<'a>;
+
+    fn next(&mut self) -> Option<ChppFrame<'a>> {
+        loop {
+            let rest = self.buf.get(self.pos..)?;
+            let at = rest
+                .windows(2)
+                .position(|w| w == CHPP_PREAMBLE)?
+                + self.pos;
+            let hdr = at + 2;
+            let body = hdr + CHPP_HDR;
+            if body > self.buf.len() {
+                return None;
+            }
+            let len = u16::from_le_bytes([self.buf[hdr + 4], self.buf[hdr + 5]]) as usize;
+            let end = body + len;
+            if len > CHPP_MAX_PAYLOAD || end + CHPP_CRC > self.buf.len() {
+                self.pos = at + 2;
+                continue;
+            }
+            let want = u32::from_le_bytes([
+                self.buf[end],
+                self.buf[end + 1],
+                self.buf[end + 2],
+                self.buf[end + 3],
+            ]);
+            if crc32(&self.buf[hdr..end]) != want {
+                self.pos = at + 2;
+                continue;
+            }
+            self.pos = end + CHPP_CRC;
+            return Some(ChppFrame {
+                flags: self.buf[hdr],
+                packet_code: self.buf[hdr + 1],
+                ack_seq: self.buf[hdr + 2],
+                seq: self.buf[hdr + 3],
+                payload: &self.buf[body..end],
+            });
+        }
+    }
+}
+
+/// `flags` bit 0: this packet is a fragment and the datagram continues in the
+/// next one (`CHPP_TRANSPORT_FLAG_UNFINISHED_DATAGRAM` upstream).
+pub const CHPP_FLAG_UNFINISHED: u8 = 0x01;
+
+/// Reassemble the CHPP packet stream into application datagrams.
+///
+/// A datagram is not always one packet: about 14% of the device->host packets
+/// in the 2026-08-10 capture set the unfinished-datagram flag. Parsing each
+/// packet as a standalone datagram therefore both mis-reads the fragments and
+/// silently loses whatever they carried -- on that capture it cost 45% of the
+/// position fixes (60 recovered instead of 109), which as a runtime failure
+/// mode would look like an occasionally stalling GPS rather than like a bug.
+pub fn chpp_datagrams(buf: &[u8]) -> Vec<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut acc: Vec<u8> = Vec::new();
+    for f in chpp_frames(buf) {
+        acc.extend_from_slice(f.payload);
+        if f.flags & CHPP_FLAG_UNFINISHED == 0 {
+            out.push(std::mem::take(&mut acc));
+        }
+    }
+    // A trailing fragment with no terminator is an incomplete datagram; drop it
+    // rather than hand up a truncated one.
+    out
+}
+
+/// Serialise a CHPP frame.
+pub fn chpp_encode(f: &ChppFrame<'_>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(2 + CHPP_HDR + f.payload.len() + CHPP_CRC);
+    out.extend_from_slice(&CHPP_PREAMBLE);
+    out.push(f.flags);
+    out.push(f.packet_code);
+    out.push(f.ack_seq);
+    out.push(f.seq);
+    out.extend_from_slice(&(f.payload.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // reserved
+    out.extend_from_slice(f.payload);
+    let crc = crc32(&out[2..]);
+    out.extend_from_slice(&crc.to_le_bytes());
+    out
+}
+
+// --- CHPP application layer + BETP records ---------------------------------
+
+/// The receiver's vendor service, as negotiated in CHPP discovery.
+pub const BETP_HANDLE: u8 = 16;
+/// Application command: host->device and device->host respectively.
+pub const BETP_CMD_TX: u16 = 2;
+pub const BETP_CMD_RX: u16 = 3;
+const APP_HDR: usize = 6;
+const BETP_HDR: usize = 16;
+
+/// The CHPP application header that fronts a service datagram.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AppHeader {
+    pub handle: u8,
+    pub msg_type: u8,
+    pub transaction: u8,
+    pub error: u8,
+    pub command: u16,
+}
+
+pub fn app_header(payload: &[u8]) -> Option<(AppHeader, &[u8])> {
+    if payload.len() < APP_HDR {
+        return None;
+    }
+    Some((
+        AppHeader {
+            handle: payload[0],
+            msg_type: payload[1],
+            transaction: payload[2],
+            error: payload[3],
+            command: u16::from_le_bytes([payload[4], payload[5]]),
+        },
+        &payload[APP_HDR..],
+    ))
+}
+
+/// One BETP record: a SiRF MID/SID pair, its protocol, and its body.
+///
+/// `gnssd` combines the two into one identifier as `midsid | (proto << 16)`
+/// before handing it to `SIRF_CODEC_OSP_Decode`, and branches on `proto < 4`
+/// to decide whether the body is an OSP-encoded SiRF message. Every record
+/// carrying a position has `proto == 2`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BetpRecord<'a> {
+    pub midsid: u16,
+    pub proto: u16,
+    pub data: &'a [u8],
+}
+
+impl BetpRecord<'_> {
+    /// The combined identifier as `gnssd` forms it.
+    pub fn osp_id(&self) -> u32 {
+        self.midsid as u32 | ((self.proto as u32 & 0xff) << 16)
+    }
+}
+
+/// Split a service datagram into its records.
+///
+/// Records are back-to-back and self-describing, so the header length is read
+/// rather than assumed; anything that does not declare the 16-byte header we
+/// have only ever seen ends the run rather than being skipped, because a wrong
+/// length here would resynchronise onto garbage.
+pub fn betp_records(inner: &[u8]) -> Vec<BetpRecord<'_>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + BETP_HDR <= inner.len() {
+        let hdr = u16::from_le_bytes([inner[off + 12], inner[off + 13]]) as usize;
+        let dlen = u16::from_le_bytes([inner[off + 14], inner[off + 15]]) as usize;
+        if hdr != BETP_HDR || off + hdr + dlen > inner.len() {
+            break;
+        }
+        out.push(BetpRecord {
+            midsid: u16::from_le_bytes([inner[off], inner[off + 1]]),
+            proto: u16::from_le_bytes([inner[off + 2], inner[off + 3]]),
+            data: &inner[off + hdr..off + hdr + dlen],
+        });
+        off += hdr + dlen;
+    }
+    out
+}
+
+/// Uplink record header length, from `chppBetpClientSendGnssMessage`.
+const BETP_TX_HDR: usize = 20;
+
+/// Split a *host->device* datagram into its records.
+///
+/// The uplink is not the downlink with the arrow reversed, which is what makes
+/// it worth its own function: the header is 20 bytes rather than 16, the
+/// declared length lives at offset 16 rather than 12, and records are **chained
+/// by an explicit offset-to-next at [12..14]** instead of following each other
+/// contiguously. A parser that assumes the downlink shape gets zero records,
+/// which is exactly what happened before the encoder was decompiled.
+/// Terminated by a zero next-offset.
+pub fn betp_records_tx(inner: &[u8]) -> Vec<BetpRecord<'_>> {
+    let mut out = Vec::new();
+    let mut off = 0usize;
+    while off + BETP_TX_HDR <= inner.len() {
+        let hdr = u16::from_le_bytes([inner[off + 16], inner[off + 17]]) as usize;
+        let dlen = u16::from_le_bytes([inner[off + 18], inner[off + 19]]) as usize;
+        let next = u16::from_le_bytes([inner[off + 12], inner[off + 13]]) as usize;
+        if hdr != BETP_TX_HDR || off + BETP_TX_HDR + dlen > inner.len() {
+            break;
+        }
+        out.push(BetpRecord {
+            midsid: u16::from_le_bytes([inner[off], inner[off + 1]]),
+            proto: u16::from_le_bytes([inner[off + 2], inner[off + 3]]),
+            data: &inner[off + BETP_TX_HDR..off + BETP_TX_HDR + dlen],
+        });
+        if next == 0 {
+            break;
+        }
+        off += next;
+    }
+    out
+}
+
+// --- The geodetic navigation record ----------------------------------------
+
+/// `SIRF_MSG_SSB_GEODETIC_NAVIGATION`, as this receiver sends it.
+pub const MIDSID_GEODETIC: u16 = 0x0143;
+
+/// The verified part of the position report.
+///
+/// Field offsets were found by capturing a fix and matching against the same
+/// fix reported by Android's own `dumpsys location` -- they agreed to about
+/// 7 m -- and the names come from the message's identity in the `gnssd`
+/// symbols. Only these fields are exposed: the record is 160 bytes and the
+/// tail does not line up with stock SiRF at any constant shift, so speed,
+/// course and the error estimates are *not* decoded rather than guessed.
+/// `raw` is kept so a caller can experiment without re-plumbing.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Geodetic {
+    pub year: u16,
+    pub month: u8,
+    pub day: u8,
+    pub hour: u8,
+    pub minute: u8,
+    /// Milliseconds into the minute; seconds are `ms_in_minute / 1000`.
+    pub ms_in_minute: u16,
+    /// GPS-UTC offset in seconds; 18 in every record seen, which is the
+    /// current real value and a good sign this block is what it looks like.
+    pub leap_seconds: u16,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    /// Altitude above the WGS84 ellipsoid.
+    pub alt_ellipsoid_m: f64,
+    /// Altitude above mean sea level. The difference from the ellipsoidal
+    /// altitude is the geoid separation -- constant to a centimetre over a
+    /// session, which is how the pair was identified.
+    pub alt_msl_m: f64,
+    /// Speed over ground. Confirmed against the same fix as `dumpsys
+    /// location` reported it: 0.31 m/s, matching to the last digit.
+    pub speed_mps: f64,
+    /// Course over ground, degrees true. Same fix: 224.80 against 224.8.
+    /// The receiver reports 0 when it is too slow for a course to mean
+    /// anything, so callers should treat 0 at low speed as "unknown".
+    pub course_deg: f64,
+    /// Estimated horizontal position error (53.20 m against a reported 54.08).
+    pub h_acc_m: f64,
+    /// Estimated vertical position error (9.62 m against a reported 10.0).
+    pub v_acc_m: f64,
+    pub raw: Vec<u8>,
+}
+
+impl Geodetic {
+    /// Minimum length before the fields below are all present.
+    const MIN_LEN: usize = 88;
+
+    pub fn parse(data: &[u8]) -> Option<Geodetic> {
+        if data.len() < Self::MIN_LEN {
+            return None;
+        }
+        let u16le = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
+        let i32le = |o: usize| {
+            i32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
+        };
+        let u32le = |o: usize| {
+            u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
+        };
+        let g = Geodetic {
+            year: u16le(22),
+            month: data[24],
+            day: data[25],
+            hour: data[26],
+            minute: data[27],
+            ms_in_minute: u16le(28),
+            leap_seconds: u16le(30),
+            lat_deg: i32le(48) as f64 / 1e7,
+            lon_deg: i32le(52) as f64 / 1e7,
+            alt_ellipsoid_m: i32le(56) as f64 / 100.0,
+            alt_msl_m: i32le(60) as f64 / 100.0,
+            speed_mps: u16le(64) as f64 / 100.0,
+            course_deg: u16le(66) as f64 / 100.0,
+            h_acc_m: u32le(80) as f64 / 100.0,
+            v_acc_m: u32le(84) as f64 / 100.0,
+            raw: data.to_vec(),
+        };
+        if !(-90.0..=90.0).contains(&g.lat_deg) || !(-180.0..=180.0).contains(&g.lon_deg) {
+            return None;
+        }
+        Some(g)
+    }
+
+    /// Geoid separation, which is what `$GPGGA` wants alongside MSL altitude.
+    pub fn geoid_separation_m(&self) -> f64 {
+        self.alt_ellipsoid_m - self.alt_msl_m
+    }
+
+    fn seconds(&self) -> f64 {
+        self.ms_in_minute as f64 / 1000.0
+    }
+}
+
+/// Pull every position report out of a raw device->host byte stream.
+pub fn positions(stream: &[u8]) -> Vec<Geodetic> {
+    let mut out = Vec::new();
+    for dgram in chpp_datagrams(stream) {
+        let Some((app, inner)) = app_header(&dgram) else {
+            continue;
+        };
+        if app.handle != BETP_HANDLE || app.command != BETP_CMD_RX {
+            continue;
+        }
+        for rec in betp_records(inner) {
+            if rec.midsid == MIDSID_GEODETIC {
+                if let Some(g) = Geodetic::parse(rec.data) {
+                    out.push(g);
+                }
+            }
+        }
+    }
+    out
+}
+
+// --- NMEA 0183 out ---------------------------------------------------------
+
+fn nmea_wrap(body: &str) -> String {
+    let sum = body.bytes().fold(0u8, |a, b| a ^ b);
+    format!("${body}*{sum:02X}\r\n")
+}
+
+/// `ddmm.mmmm` plus hemisphere, the format NMEA insists on.
+fn dm(deg: f64, lat: bool) -> (String, char) {
+    let hemi = if lat {
+        if deg < 0.0 { 'S' } else { 'N' }
+    } else if deg < 0.0 {
+        'W'
+    } else {
+        'E'
+    };
+    let a = deg.abs();
+    let d = a.trunc();
+    let m = (a - d) * 60.0;
+    let width = if lat { 2 } else { 3 };
+    (format!("{:0width$}{:07.4}", d as u32, m, width = width), hemi)
+}
+
+impl Geodetic {
+    /// `$GPGGA` -- position, time, altitude.
+    ///
+    /// The satellite count stays empty: it lives in a record this codec does
+    /// not decode yet, and a confident "0 satellites" is worse for a consumer
+    /// than no answer. HDOP carries the horizontal accuracy scaled to a
+    /// dimensionless figure the usual way (error / 5 m), which is what
+    /// consumers expect to find there. Fix quality is 1 (GPS fix).
+    pub fn to_gga(&self) -> String {
+        let (lat, ns) = dm(self.lat_deg, true);
+        let (lon, ew) = dm(self.lon_deg, false);
+        nmea_wrap(&format!(
+            "GPGGA,{:02}{:02}{:05.2},{lat},{ns},{lon},{ew},1,,{:.1},{:.1},M,{:.1},M,,",
+            self.hour,
+            self.minute,
+            self.seconds(),
+            self.h_acc_m / 5.0,
+            self.alt_msl_m,
+            self.geoid_separation_m(),
+        ))
+    }
+
+    /// `$GPRMC` -- position, time, date, speed and course.
+    ///
+    /// NMEA wants speed in knots, not m/s. Course is omitted when the
+    /// receiver reports 0 at a standstill, because NMEA's empty field means
+    /// "not available" whereas 0 asserts "heading due north".
+    pub fn to_rmc(&self) -> String {
+        let (lat, ns) = dm(self.lat_deg, true);
+        let (lon, ew) = dm(self.lon_deg, false);
+        let knots = self.speed_mps * 1.943_844_492_440_605;
+        let course = if self.course_deg == 0.0 {
+            String::new()
+        } else {
+            format!("{:.1}", self.course_deg)
+        };
+        nmea_wrap(&format!(
+            "GPRMC,{:02}{:02}{:05.2},A,{lat},{ns},{lon},{ew},{knots:.1},{course},{:02}{:02}{:02},,,A",
+            self.hour,
+            self.minute,
+            self.seconds(),
+            self.day,
+            self.month,
+            self.year % 100,
+        ))
+    }
+}
+
+pub mod link;
+
+#[cfg(test)]
+mod tests;

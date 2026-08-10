@@ -1,0 +1,18 @@
+[package]
+name = "gnss-betp"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "CHPP/BETP codec for the Samsung KEPLER GNSS receiver, and NMEA out"
+
+[lib]
+name = "gnss_betp"
+path = "src/lib.rs"
+
+# No dependencies on purpose.  CHPP's CRC is plain IEEE CRC-32 over frames of a
+# few hundred bytes, so crc32fast would buy nothing measurable and cost a
+# dependency in a workspace that optimises hard for small static binaries; the
+# NMEA side is a format string and an XOR.  See the note on irox in lib.rs for
+# where the SiRF layout came from.
+[dependencies]
