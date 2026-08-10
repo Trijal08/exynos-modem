@@ -6,7 +6,10 @@
 //!
 //! 1. **CHPP** -- Google's Context Hub Peripheral Protocol, `68 43` ("hC")
 //!    preamble, 8-byte header, payload, CRC-32. Despite CHPP's association
-//!    with CHRE this is spoken by the AP directly; no context hub is involved.
+//!    with CHRE, the AP speaks it to the receiver directly: our own write to
+//!    /dev/gnss0 drew a CRC-valid reply with no context hub in the path.
+//!    (CHRE is not absent from the device -- logcat shows it running its own
+//!    "CHPP GNSS" client -- but it is not on this path.)
 //!    18,500 frames across the captures CRC-check, with 2 false preambles.
 //! 2. **BETP** -- the receiver's own name for its service, taken from the CHPP
 //!    discovery descriptor (uuid `b434c14d-9c66-46c7-8ff9-f5d910a4d2bd`,
