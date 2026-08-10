@@ -397,3 +397,24 @@ mod link_tests {
         assert_eq!(first_frame(ack).ack_seq, 2);
     }
 }
+
+#[test]
+fn a_reset_ack_adopts_the_peers_sequence_number() {
+    use crate::link::*;
+    // Observed on hardware: the receiver's RESET_ACK carries ack=1, because
+    // our RESET consumed sequence 0. Assuming our own numbering instead makes
+    // the device answer every later packet with ERR_ORDER and send nothing --
+    // a silence that looks like an unresponsive receiver rather than a bug.
+    let mut l = Link::new();
+    l.open();
+    let ack = chpp_encode(&ChppFrame {
+        flags: 0,
+        packet_code: ATTR_RESET_ACK,
+        ack_seq: 1,
+        seq: 0,
+        payload: &[],
+    });
+    l.on_frame(&chpp_frames(&ack).next().unwrap());
+    let Some(Action::Send(next)) = l.send(b"x") else { panic!() };
+    assert_eq!(chpp_frames(&next).next().unwrap().seq, 1);
+}

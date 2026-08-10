@@ -16,3 +16,7 @@ path = "src/lib.rs"
 # NMEA side is a format string and an XOR.  See the note on irox in lib.rs for
 # where the SiRF layout came from.
 [dependencies]
+
+# Only the probe example needs poll(2); the library itself stays I/O-free.
+[dev-dependencies]
+libc = "0.2"

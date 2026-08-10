@@ -175,6 +175,19 @@ pub fn chpp_encode(f: &ChppFrame<'_>) -> Vec<u8> {
 
 // --- CHPP application layer + BETP records ---------------------------------
 
+/// CHPP discovery. Handle 16 is `CHPP_HANDLE_NEGOTIATED_RANGE_START`, i.e.
+/// the *first negotiated service*, so it is not addressable until discovery
+/// has run -- sending to it beforehand is silently ignored.
+pub const CHPP_HANDLE_DISCOVERY: u8 = 0x0F;
+pub const CHPP_DISCOVERY_DISCOVER_ALL: u16 = 0x0001;
+
+/// Build a bare application request: header only, no payload.
+pub fn app_request(handle: u8, command: u16) -> Vec<u8> {
+    let mut v = vec![handle, 0, 0, 0];
+    v.extend_from_slice(&command.to_le_bytes());
+    v
+}
+
 /// The receiver's vendor service, as negotiated in CHPP discovery.
 pub const BETP_HANDLE: u8 = 16;
 /// Application command: host->device and device->host respectively.
@@ -287,6 +300,50 @@ pub fn betp_records_tx(inner: &[u8]) -> Vec<BetpRecord<'_>> {
         off += next;
     }
     out
+}
+
+/// Build a host->device service datagram carrying `records` as
+/// `(midsid, proto, data)`.
+///
+/// Mirrors `chppBetpClientSendGnssMessage`: a 6-byte application header, then
+/// 20-byte record headers chained by offset-to-next, the last one carrying 0.
+/// The length appears twice -- once as a `u32` at +4 and again as a `u16` at
+/// +18 -- which is what the daemon writes, so it is what we write.
+pub fn betp_encode_tx(records: &[(u16, u16, &[u8])]) -> Vec<u8> {
+    let mut out = vec![BETP_HANDLE, 2, 0, 0];
+    out.extend_from_slice(&BETP_CMD_TX.to_le_bytes());
+    for (i, (midsid, proto, data)) in records.iter().enumerate() {
+        let last = i + 1 == records.len();
+        let next: u16 = if last { 0 } else { (BETP_TX_HDR + data.len()) as u16 };
+        out.extend_from_slice(&midsid.to_le_bytes());
+        out.extend_from_slice(&proto.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&next.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&(BETP_TX_HDR as u16).to_le_bytes());
+        out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        out.extend_from_slice(data);
+    }
+    out
+}
+
+/// `SIRF_MSG_SSB_PS_QOS_REQ`, exactly as the stock daemon sends it.
+pub const MIDSID_PS_QOS_REQ: u16 = 0x0365;
+pub const PS_QOS_REQ_BYTES: [u8; 11] =
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0];
+
+/// `SIRF_MSG_POS_REQ`. The leading `u32` is `tbf`, the time between fixes in
+/// milliseconds; 0 stops the stream, which is the same message the daemon
+/// sends to close a session.
+pub const MIDSID_POS_REQ: u16 = 0x0465;
+pub fn pos_req_bytes(tbf_ms: u32) -> [u8; 13] {
+    let mut b = [0u8; 13];
+    b[0..4].copy_from_slice(&tbf_ms.to_le_bytes());
+    b[4] = 0x01;
+    b[5..7].copy_from_slice(&0x05e6u16.to_le_bytes());
+    b[9] = 0x0a;
+    b
 }
 
 // --- The geodetic navigation record ----------------------------------------

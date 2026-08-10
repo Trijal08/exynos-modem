@@ -139,9 +139,21 @@ impl Link {
             ATTR_RESET_ACK => {
                 self.state = State::Open;
                 self.rx_seq = f.seq.wrapping_add(1);
+                // Adopt the peer's expectation rather than assuming our own:
+                // its ackSeq is the sequence number it wants next, and the
+                // RESET we sent consumed one. Getting this wrong is not
+                // visible as a bad frame -- the device simply answers every
+                // subsequent packet with ERR_ORDER and sends nothing else.
+                self.tx_seq = f.ack_seq;
                 return acts;
             }
             _ => {}
+        }
+
+        // An out-of-order report tells us what the peer actually wants next,
+        // so resynchronise instead of repeating the same wrong number.
+        if err(f.packet_code) == ERR_ORDER {
+            self.tx_seq = f.ack_seq;
         }
 
         if f.payload.is_empty() {
