@@ -21,8 +21,88 @@ use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, PartialEq, Eq)]
+struct ReplayRecord {
+    midsid: u16,
+    proto: u16,
+    data: Vec<u8>,
+}
+
+/// Replay length-prefixed writes captured from Android's `/dev/gnss_dump`.
+///
+/// Each record is `len u32le, payload[len]`. Keeping the original write
+/// boundaries matters because the modem mux turns each write into one channel
+/// 0xef packet rather than exposing a byte stream to KEPLER.
+fn replay_dump_channel(path: &str) -> std::io::Result<(usize, usize)> {
+    let raw = std::fs::read(path)?;
+    let device = std::env::var("GNSS_DUMP_DEVICE").unwrap_or_else(|_| "/dev/gnss_dump0".into());
+    let mut dev = std::fs::OpenOptions::new().write(true).open(device)?;
+    let mut records = 0usize;
+    let mut bytes = 0usize;
+    let mut off = 0usize;
+
+    while off < raw.len() {
+        if raw.len() - off < 4 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated dump-replay length",
+            ));
+        }
+        let len = u32::from_le_bytes(raw[off..off + 4].try_into().unwrap()) as usize;
+        off += 4;
+        if raw.len() - off < len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "truncated dump-replay record",
+            ));
+        }
+        dev.write_all(&raw[off..off + len])?;
+        off += len;
+        records += 1;
+        bytes += len;
+    }
+
+    Ok((records, bytes))
+}
+
+fn load_stock_prologue(path: &str) -> Vec<ReplayRecord> {
+    let raw = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
+    let mut records = Vec::new();
+    let mut o = 0usize;
+    while o + 6 <= raw.len() {
+        let midsid = u16::from_le_bytes([raw[o], raw[o + 1]]);
+        let proto = u16::from_le_bytes([raw[o + 2], raw[o + 3]]);
+        let len = u16::from_le_bytes([raw[o + 4], raw[o + 5]]) as usize;
+        o += 6;
+        assert!(o + len <= raw.len(), "truncated prologue record at {o}");
+        records.push(ReplayRecord {
+            midsid,
+            proto,
+            data: raw[o..o + len].to_vec(),
+        });
+        o += len;
+    }
+    assert_eq!(o, raw.len(), "trailing bytes in prologue");
+
+    // The original extraction mistook the transport retransmission of 0x7304
+    // for a second application enqueue. The complete stock console records one
+    // enqueue, and the two CHPP frames are byte-identical at the same sequence.
+    records.dedup();
+    let ids: Vec<_> = records.iter().map(|r| r.midsid).collect();
+    assert_eq!(
+        ids,
+        [0x00e4, 0x0edd, 0x08ad, 0x0d46, 0x7304, 0x09d3],
+        "prologue is not the captured six-record stock sequence"
+    );
+    records
+}
+
 fn poll_in(fd: i32, ms: i32) -> bool {
-    let mut p = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+    let mut p = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
     unsafe { libc::poll(&mut p, 1, ms) > 0 && (p.revents & libc::POLLIN) != 0 }
 }
 
@@ -30,6 +110,7 @@ fn main() {
     let mut a = std::env::args().skip(1);
     let path = a.next().unwrap_or_else(|| "/dev/gnss_ipc".into());
     let secs: u64 = a.next().and_then(|s| s.parse().ok()).unwrap_or(15);
+    let replay = a.next().map(|path| load_stock_prologue(&path));
 
     let mut dev = std::fs::OpenOptions::new()
         .read(true)
@@ -47,16 +128,26 @@ fn main() {
 
     let mut acc: Vec<u8> = Vec::new();
     let mut handled = 0usize;
-    let mut sent_discovery = false;
+    let mut discoveries_sent = 0usize;
+    let mut discovery_responses = 0usize;
     let mut discovered = false;
+    let mut sent_timesync = false;
+    let mut timesync_done = false;
+    let mut sent_service_open = false;
+    let mut service_open = false;
     let mut sent_start = false;
+    let mut replay_step = 0usize;
+    let mut replay_due: Option<Instant> = None;
+    let dump_replay = std::env::var("GNSS_DUMP_REPLAY").ok();
+    let mut dump_replayed = false;
     let mut records: BTreeMap<u16, usize> = BTreeMap::new();
     let mut positions = 0usize;
+    let verbose_frames = std::env::var_os("CHPP_VERBOSE_FRAMES").is_some();
     let deadline = Instant::now() + Duration::from_secs(secs);
     let mut buf = [0u8; 4096];
 
     while Instant::now() < deadline {
-        if poll_in(fd, 500) {
+        if poll_in(fd, 20) {
             match dev.read(&mut buf) {
                 Ok(0) | Err(_) => {}
                 Ok(n) => acc.extend_from_slice(&buf[..n]),
@@ -67,40 +158,69 @@ fn main() {
         // probe runs for seconds, and it avoids a second framing implementation
         // whose bugs would be confused with the receiver's behaviour.
         let frames: Vec<_> = chpp_frames(&acc).collect();
-        for f in frames.iter().skip(handled) {
-            // Print every frame: when the receiver stays quiet the question is
-            // always "quiet, or answering something we are misreading?"
-            // RESET/RESET_ACK carry a transport configuration, not an
-            // application datagram; decoding it as one prints nonsense.
-            let app = if gnss_betp::link::attr(f.packet_code) != 0 {
-                String::new()
-            } else {
-                app_header(f.payload)
-                    .map(|(a, _)| format!(" handle={} cmd={:#06x} type={:#04x} err={}",
-                                          a.handle, a.command, a.msg_type, a.error))
-                    .unwrap_or_default()
-            };
-            println!(
-                "<- flags={:#04x} code={:#04x}(attr={:#04x} err={}) seq={} ack={} len={}{}",
-                f.flags, f.packet_code,
-                gnss_betp::link::attr(f.packet_code),
-                gnss_betp::link::err(f.packet_code),
-                f.seq, f.ack_seq, f.payload.len(), app
-            );
+        for (frame_index, f) in frames.iter().skip(handled).enumerate() {
+            if gnss_betp::link::attr(f.packet_code) == gnss_betp::link::ATTR_RESET {
+                // CHPP resets the application layer together with transport.
+                // Any discovery/open state from before this packet is stale.
+                discoveries_sent = 0;
+                discovery_responses = 0;
+                discovered = false;
+                sent_timesync = false;
+                timesync_done = false;
+                sent_service_open = false;
+                service_open = false;
+                sent_start = false;
+                replay_step = 0;
+                replay_due = None;
+                dump_replayed = false;
+            }
+            // Keep the handshake and the first few stream frames visible, but
+            // do not print every fragment of a sustained GNSS stream unless
+            // explicitly requested. Application headers are decoded only
+            // after Link has reassembled a complete datagram below.
+            if verbose_frames || handled + frame_index < 32 {
+                println!(
+                    "<- flags={:#04x} code={:#04x}(attr={:#04x} err={}) seq={} ack={} len={}",
+                    f.flags,
+                    f.packet_code,
+                    gnss_betp::link::attr(f.packet_code),
+                    gnss_betp::link::err(f.packet_code),
+                    f.seq,
+                    f.ack_seq,
+                    f.payload.len(),
+                );
+            }
+            let mut transport_replies = Vec::new();
             for act in link.on_frame(f) {
                 match act {
                     Action::Send(b) => {
-                        let _ = dev.write_all(&b);
+                        transport_replies.push(b);
                     }
                     Action::Deliver(d) => {
                         if let Some((app, inner)) = app_header(&d) {
                             if app.handle == CHPP_HANDLE_DISCOVERY {
-                                discovered = true;
+                                discovery_responses += 1;
+                                discovered = discovery_responses >= 2;
                                 let name = inner
                                     .get(16..20)
                                     .map(|b| String::from_utf8_lossy(b).to_string())
                                     .unwrap_or_default();
                                 println!("<- discovery response: service {name:?}");
+                            }
+                            if app.handle == CHPP_HANDLE_TIMESYNC
+                                && app.msg_type == 1
+                                && app.command == CHPP_TIMESYNC_GET_TIME
+                            {
+                                timesync_done = true;
+                                println!("<- TIMESYNC response ({} B)", inner.len());
+                            }
+                            if app.handle == BETP_HANDLE
+                                && app.msg_type == 1
+                                && app.command == CHPP_SERVICE_OPEN
+                                && app.error == 0
+                            {
+                                service_open = true;
+                                println!("<- BETP service OPEN");
                             }
                             if app.handle == BETP_HANDLE && app.command == BETP_CMD_RX {
                                 for r in betp_records(inner) {
@@ -122,67 +242,137 @@ fn main() {
                     }
                 }
             }
+
+            // CHPP acknowledgements ride on the next payload-bearing packet.
+            // Do not issue a separate SPI write when processing this response
+            // has made an immediate application follow-up ready; the stock
+            // conversation likewise goes discovery -> timesync -> service
+            // open without empty ACK writes between them.
+            let application_follow_up = (discoveries_sent < 2
+                && discovery_responses >= discoveries_sent
+                && link.state() == State::Open)
+                || (!sent_timesync && discovered)
+                || (!sent_service_open && timesync_done)
+                || (service_open
+                    && !sent_start
+                    && std::env::var_os("CHPP_NO_SETUP").is_none()
+                    && replay_due.is_none());
+            for b in transport_replies {
+                let plain_ack = chpp_frames(&b).next().is_some_and(|reply| {
+                    reply.payload.is_empty()
+                        && gnss_betp::link::attr(reply.packet_code) == 0
+                        && gnss_betp::link::err(reply.packet_code) == 0
+                });
+                if !(plain_ack && application_follow_up) {
+                    dev.write_all(&b).expect("write transport reply");
+                }
+            }
+
+            // Stock restores the encrypted SGEE file on modem channel 0xef
+            // after GNSS_INIT (0x00e4) is acknowledged and before sending the
+            // TCXO/DCXO configuration batch. Its 0x6538 status response is the
+            // first application datagram returned by the receiver.
+            if !dump_replayed
+                && replay_step == 1
+                && f.payload.is_empty()
+                && gnss_betp::link::attr(f.packet_code) == 0
+                && gnss_betp::link::err(f.packet_code) == 0
+                && f.ack_seq == 6
+            {
+                if let Some(path) = dump_replay.as_deref() {
+                    let (count, bytes) = replay_dump_channel(path)
+                        .unwrap_or_else(|e| panic!("replay {path} on dump channel: {e}"));
+                    println!("-> SGEE dump-channel replay ({count} writes, {bytes} B)");
+                }
+                dump_replayed = true;
+            }
         }
         handled = frames.len();
 
-        if !sent_discovery && link.state() == State::Open {
-            sent_discovery = true;
+        if discoveries_sent < 2
+            && discovery_responses >= discoveries_sent
+            && link.state() == State::Open
+        {
+            discoveries_sent += 1;
             // Handle 16 is only addressable once discovery has assigned it.
             let dg = app_request(CHPP_HANDLE_DISCOVERY, CHPP_DISCOVERY_DISCOVER_ALL);
             if let Some(Action::Send(b)) = link.send(&dg) {
                 dev.write_all(&b).expect("write discovery");
-                println!("-> DISCOVER_ALL");
+                println!("-> DISCOVER_ALL #{}", discoveries_sent);
             }
         }
 
-        // CHPP_NO_SETUP isolates the setup records from everything below them:
-        // reset and discovery alone, so a following run says whether the
-        // receiver was left responsive.
-        if !sent_start && discovered && std::env::var_os("CHPP_NO_SETUP").is_none() {
-            sent_start = true;
-            // A replay file is a *prologue*, not a replacement. The stock
-            // daemon configures the receiver with a run of records before it
-            // asks for anything, and an unconfigured receiver acks the ask and
-            // then says nothing -- so the file goes out first and the
-            // session-open batch still follows it.
-            let replay = std::env::args().nth(3);
-            let mut sent = 0usize;
-            if let Some(f) = replay {
-                let raw = std::fs::read(&f).unwrap_or_else(|e| panic!("read {f}: {e}"));
-                let mut o = 0usize;
-                while o + 6 <= raw.len() {
-                    let midsid = u16::from_le_bytes([raw[o], raw[o + 1]]);
-                    let proto = u16::from_le_bytes([raw[o + 2], raw[o + 3]]);
-                    let len = u16::from_le_bytes([raw[o + 4], raw[o + 5]]) as usize;
-                    o += 6;
-                    if o + len > raw.len() { break; }
-                    let dg = betp_encode_tx(&[(midsid, proto, &raw[o..o + len])]);
-                    o += len;
-                    if let Some(Action::Send(b)) = link.send(&dg) {
-                        dev.write_all(&b).expect("write replay record");
-                        sent += 1;
-                        println!("-> replay {midsid:#06x} proto={proto} ({len} B)");
-                        std::thread::sleep(Duration::from_millis(60));
+        if !sent_timesync && discovered {
+            sent_timesync = true;
+            let dg = app_request(CHPP_HANDLE_TIMESYNC, CHPP_TIMESYNC_GET_TIME);
+            if let Some(Action::Send(b)) = link.send(&dg) {
+                dev.write_all(&b).expect("write TIMESYNC");
+                println!("-> TIMESYNC");
+            }
+        }
+
+        if !sent_service_open && timesync_done {
+            sent_service_open = true;
+            let dg = app_request(BETP_HANDLE, CHPP_SERVICE_OPEN);
+            if let Some(Action::Send(b)) = link.send(&dg) {
+                dev.write_all(&b).expect("write BETP OPEN");
+                println!("-> BETP service OPEN");
+            }
+        }
+
+        // CHPP_NO_SETUP isolates reset/discovery/timesync/service-open from
+        // BETP setup. Otherwise reproduce the *application enqueues* in the
+        // stock console, including the dd+ad batch and their measured spacing.
+        // Keep polling between sends so receiver replies are drained and
+        // acknowledged instead of being blocked behind a sleep.
+        if service_open && !sent_start && std::env::var_os("CHPP_NO_SETUP").is_none() {
+            let now = Instant::now();
+            let due = replay_due.get_or_insert(now);
+            if now >= *due {
+                if let Some(records) = &replay {
+                    const STEPS: [(usize, usize, u64); 5] = [
+                        (0, 1, 189),  // 0x00e4
+                        (1, 3, 63),   // 0x0edd + 0x08ad, one batch
+                        (3, 4, 3857), // 0x0d46
+                        (4, 5, 9863), // 0x7304
+                        (5, 6, 750),  // 0x09d3, then drain its large reply
+                    ];
+                    if let Some(&(first, end, delay_ms)) = STEPS.get(replay_step) {
+                        let batch: Vec<_> = records[first..end]
+                            .iter()
+                            .map(|r| (r.midsid, r.proto, r.data.as_slice()))
+                            .collect();
+                        let dg = betp_encode_tx(&batch);
+                        if let Some(Action::Send(b)) = link.send(&dg) {
+                            dev.write_all(&b).expect("write replay batch");
+                            print!("-> replay batch:");
+                            for (midsid, _, _) in &batch {
+                                print!(" {midsid:#06x}");
+                            }
+                            println!(" ({} B)", dg.len());
+                            replay_step += 1;
+                            replay_due = Some(now + Duration::from_millis(delay_ms));
+                        }
+                        continue;
                     }
                 }
-            }
-            {
+
                 // The captured session-open batch, byte for byte: five records
                 // in one datagram, of which POS_REQ is the third. PS_QOS_REQ is
-                // not among them -- the stock daemon does not send it here at
-                // all, and POS_REQ on its own is acked and then ignored.
+                // not among them -- the stock daemon does not send it here.
                 let dg = session_open_batch(1000);
                 if let Some(Action::Send(b)) = link.send(&dg) {
                     dev.write_all(&b).expect("write request");
-                    sent += SESSION_OPEN.len();
+                    sent_start = true;
                     print!("-> session-open batch ({} B):", dg.len());
                     for (midsid, _) in SESSION_OPEN {
                         print!(" {midsid:#06x}");
                     }
                     println!();
+                    let replay_records = replay.as_ref().map_or(0, Vec::len);
+                    println!("sent {} setup records", replay_records + SESSION_OPEN.len());
                 }
             }
-            println!("sent {sent} setup records");
         }
     }
 
