@@ -116,6 +116,7 @@ pub struct Protocol {
     streaming: bool,
     started_once: bool,
     interval_ms: u32,
+    setup_generation: u64,
 }
 
 impl Protocol {
@@ -129,6 +130,7 @@ impl Protocol {
             streaming: false,
             started_once: false,
             interval_ms,
+            setup_generation: 0,
         }
     }
 
@@ -145,6 +147,11 @@ impl Protocol {
 
     pub fn is_ready(&self) -> bool {
         self.phase == Phase::Ready
+    }
+
+    /// Changes whenever setup restarts, including a receiver-initiated RESET.
+    pub fn setup_generation(&self) -> u64 {
+        self.setup_generation
     }
 
     #[cfg(test)]
@@ -274,6 +281,7 @@ impl Protocol {
         self.due = None;
         self.streaming = false;
         self.started_once = false;
+        self.setup_generation = self.setup_generation.wrapping_add(1);
     }
 
     fn send_app(&mut self, datagram: Vec<u8>) -> Option<Vec<u8>> {
@@ -570,6 +578,7 @@ mod tests {
         protocol.streaming = true;
         protocol.started_once = true;
         protocol.phase = Phase::Ready;
+        let generation = protocol.setup_generation();
 
         let reset = owned(
             0,
@@ -585,6 +594,7 @@ mod tests {
         assert!(!protocol.streaming);
         assert!(!protocol.started_once);
         assert_eq!(protocol.phase, Phase::LinkReset);
+        assert_eq!(protocol.setup_generation(), generation.wrapping_add(1));
         assert!(protocol.wanted, "a connected client still wants navigation");
     }
 

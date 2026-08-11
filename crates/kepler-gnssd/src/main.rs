@@ -622,13 +622,18 @@ fn run_loop(
     peers: &mut Vec<Peer>,
 ) -> io::Result<()> {
     let mut was_ready = protocol.is_ready();
+    let mut setup_generation = protocol.setup_generation();
     let mut setup_deadline = (!was_ready).then(|| Instant::now() + SETUP_TIMEOUT);
     while !STOP.load(Ordering::Acquire) {
         dump_drain.check()?;
         let now = Instant::now();
         handle_output(protocol.tick(now), chpp, peers, args.verbose)?;
         let ready = protocol.is_ready();
-        if ready {
+        let generation = protocol.setup_generation();
+        if generation != setup_generation {
+            setup_generation = generation;
+            setup_deadline = Some(now + SETUP_TIMEOUT);
+        } else if ready {
             setup_deadline = None;
         } else if was_ready {
             setup_deadline = Some(now + SETUP_TIMEOUT);
