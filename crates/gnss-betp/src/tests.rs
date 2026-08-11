@@ -69,6 +69,101 @@ fn framing_resynchronises_across_burst_padding() {
 }
 
 #[test]
+fn incremental_chpp_decoder_handles_split_reads_and_discards_consumed_bytes() {
+    let frame = hex(F_RX);
+    let mut decoder = ChppDecoder::new();
+
+    decoder.push(&[0, 0, CHPP_PREAMBLE[0]]);
+    assert!(decoder.next_frame().is_none());
+    assert_eq!(decoder.buffered_len(), 1, "retain a split preamble only");
+
+    decoder.push(&frame[1..9]);
+    assert!(
+        decoder.next_frame().is_none(),
+        "header without body is partial"
+    );
+    decoder.push(&frame[9..]);
+    let got = decoder.next_frame().expect("complete frame");
+    assert_eq!(got.as_frame(), chpp_frames(&frame).next().unwrap());
+    assert_eq!(decoder.buffered_len(), 0, "valid input is consumed");
+}
+
+#[test]
+fn incremental_chpp_decoder_skips_a_bad_frame_and_resynchronises() {
+    let mut bad = hex(F_RX);
+    *bad.last_mut().unwrap() ^= 0x80;
+    let good = hex(F_DISCOVERY);
+    let mut decoder = ChppDecoder::new();
+    decoder.push(&bad);
+    decoder.push(&[0; 19]);
+    decoder.push(&good);
+    let got = decoder.next_frame().expect("frame after corrupt candidate");
+    assert_eq!(got.as_frame(), chpp_frames(&good).next().unwrap());
+    assert!(decoder.next_frame().is_none());
+}
+
+fn framed_dump(flags: u16, midsid: u16, data: &[u8], trailer: Option<u32>) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&BETP_STREAM_PREAMBLE);
+    out.extend_from_slice(&(data.len() as u16).to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&midsid.to_le_bytes());
+    out.extend_from_slice(data);
+    if let Some(value) = trailer {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out.extend_from_slice(&BETP_STREAM_TERMINATOR);
+    out
+}
+
+#[test]
+fn dump_decoder_recovers_sequence_framed_log_text() {
+    let mut body = vec![2, 7, 0, 0, 0, 0];
+    body.extend_from_slice(&13_566u32.to_le_bytes());
+    body.extend_from_slice(b"Start time set back by 0 ms\0");
+    let frame = framed_dump(0x4002, MIDSID_LOG_TEXT, &body, Some(0x1234));
+
+    let mut decoder = DumpDecoder::new();
+    decoder.push(&[0xff, 0xa0]);
+    assert!(decoder.next_frame().is_none());
+    decoder.push(&frame[1..12]);
+    assert!(decoder.next_frame().is_none());
+    decoder.push(&frame[12..]);
+
+    let got = decoder.next_frame().expect("complete dump frame");
+    assert_eq!(got.protocol(), 2);
+    assert_eq!(got.sequence(), Some(0x1234));
+    assert_eq!(dump_message_name(got.midsid), Some("LOG_TEXT"));
+    let log = got.log_text().expect("LOG_TEXT body");
+    assert_eq!(log.prefix, &[2, 7, 0, 0, 0, 0]);
+    assert_eq!(log.receiver_ms, 13_566);
+    assert_eq!(log.text, "Start time set back by 0 ms");
+    assert_eq!(decoder.buffered_len(), 0);
+}
+
+#[test]
+fn dump_decoder_validates_crc_framing_and_keeps_unknown_ids() {
+    let body = b"opaque binary";
+    let mut covered = Vec::new();
+    covered.extend_from_slice(&(body.len() as u16).to_le_bytes());
+    covered.extend_from_slice(&0x8002u16.to_le_bytes());
+    covered.extend_from_slice(&0x7777u16.to_le_bytes());
+    covered.extend_from_slice(body);
+    let good = framed_dump(0x8002, 0x7777, body, Some(crc32(&covered)));
+    let mut bad = good.clone();
+    let trailer = 8 + body.len();
+    bad[trailer] ^= 1;
+
+    let mut decoder = DumpDecoder::new();
+    decoder.push(&bad);
+    decoder.push(&good);
+    let got = decoder.next_frame().expect("valid frame after bad CRC");
+    assert_eq!(got.midsid, 0x7777);
+    assert_eq!(got.data, body);
+    assert_eq!(dump_message_name(got.midsid), None);
+}
+
+#[test]
 fn discovery_names_the_betp_service() {
     let buf = hex(F_DISCOVERY);
     let f = chpp_frames(&buf).next().unwrap();

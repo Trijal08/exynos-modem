@@ -73,6 +73,112 @@ pub struct ChppFrame<'a> {
     pub payload: &'a [u8],
 }
 
+/// An owned CHPP frame returned by [`ChppDecoder`].
+///
+/// The borrowing [`ChppFrame`] is convenient for complete captures. A daemon
+/// reads arbitrary chunks forever, so it needs to discard consumed input
+/// without invalidating the frame currently being handled.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChppOwnedFrame {
+    pub flags: u8,
+    pub packet_code: u8,
+    pub ack_seq: u8,
+    pub seq: u8,
+    pub payload: Vec<u8>,
+}
+
+impl ChppOwnedFrame {
+    pub fn as_frame(&self) -> ChppFrame<'_> {
+        ChppFrame {
+            flags: self.flags,
+            packet_code: self.packet_code,
+            ack_seq: self.ack_seq,
+            seq: self.seq,
+            payload: &self.payload,
+        }
+    }
+}
+
+/// Incrementally decode a byte stream into CRC-valid CHPP frames.
+///
+/// Character-device reads are not frame boundaries and include zero padding.
+/// This decoder keeps only a possible incomplete frame, resynchronises after a
+/// corrupt candidate, and consumes valid frames as they are returned. Unlike
+/// repeatedly calling [`chpp_frames`] over all bytes seen so far, its memory
+/// use therefore stays bounded in a long-running daemon.
+#[derive(Debug, Default)]
+pub struct ChppDecoder {
+    buf: Vec<u8>,
+}
+
+impl ChppDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn next_frame(&mut self) -> Option<ChppOwnedFrame> {
+        loop {
+            let Some(at) = self
+                .buf
+                .windows(CHPP_PREAMBLE.len())
+                .position(|w| w == CHPP_PREAMBLE)
+            else {
+                // Retain a trailing first preamble byte in case the second
+                // arrives in the next read; everything else cannot begin a
+                // future frame.
+                if self.buf.last() == Some(&CHPP_PREAMBLE[0]) {
+                    let last = self.buf.len() - 1;
+                    self.buf.drain(..last);
+                } else {
+                    self.buf.clear();
+                }
+                return None;
+            };
+            if at != 0 {
+                self.buf.drain(..at);
+            }
+
+            let body = 2 + CHPP_HDR;
+            if self.buf.len() < body {
+                return None;
+            }
+            let len = u16::from_le_bytes([self.buf[6], self.buf[7]]) as usize;
+            if len > CHPP_MAX_PAYLOAD {
+                self.buf.drain(..2);
+                continue;
+            }
+            let end = body + len;
+            let total = end + CHPP_CRC;
+            if self.buf.len() < total {
+                return None;
+            }
+            let want = u32::from_le_bytes(self.buf[end..total].try_into().unwrap());
+            if crc32(&self.buf[2..end]) != want {
+                self.buf.drain(..2);
+                continue;
+            }
+
+            let frame = ChppOwnedFrame {
+                flags: self.buf[2],
+                packet_code: self.buf[3],
+                ack_seq: self.buf[4],
+                seq: self.buf[5],
+                payload: self.buf[body..end].to_vec(),
+            };
+            self.buf.drain(..total);
+            return Some(frame);
+        }
+    }
+}
+
 /// Iterate the CRC-valid CHPP frames in `buf`.
 ///
 /// Resynchronising on the preamble rather than trusting the stream to be frame
@@ -188,6 +294,186 @@ pub fn chpp_encode(f: &ChppFrame<'_>) -> Vec<u8> {
     let crc = crc32(&out[2..]);
     out.extend_from_slice(&crc.to_le_bytes());
     out
+}
+
+// --- Framed BETP on the SHMIPC dump/assistance channel --------------------
+
+/// The dump channel uses BETP's stream framing, unlike CHPP where records are
+/// bare inside an already-framed application datagram.
+pub const BETP_STREAM_PREAMBLE: [u8; 2] = [0xa0, 0xa3];
+pub const BETP_STREAM_TERMINATOR: [u8; 2] = [0xb0, 0xb3];
+const BETP_STREAM_HDR: usize = 8;
+const BETP_STREAM_TRAILER: usize = 4;
+const BETP_STREAM_FLAG_SEQUENCE: u16 = 0x4000;
+const BETP_STREAM_FLAG_CRC32: u16 = 0x8000;
+
+/// One framed message from `/dev/gnss_dump0`.
+///
+/// Every frame in the no-drop Tegu capture had flags `0x4002`: OSP protocol 2
+/// and a four-byte sequence trailer. CRC32 is an alternative trailer selected
+/// by bit 15 in `BETP_Unwrapper_Ex`; it is validated before such a frame is
+/// returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DumpFrame {
+    pub flags: u16,
+    pub midsid: u16,
+    pub data: Vec<u8>,
+    pub trailer: Option<u32>,
+}
+
+impl DumpFrame {
+    pub fn protocol(&self) -> u8 {
+        (self.flags & 0x0f) as u8
+    }
+
+    pub fn sequence(&self) -> Option<u32> {
+        (self.flags & BETP_STREAM_FLAG_SEQUENCE != 0)
+            .then_some(self.trailer)
+            .flatten()
+    }
+
+    /// Decode `SIRF_MSG_LOG_TEXT` (`0x00fd`).
+    ///
+    /// Its OSP body has a fixed ten-byte prefix in every captured record,
+    /// followed by a NUL-terminated UTF-8 line. The first six bytes are kept
+    /// uninterpreted; the receiver timestamp at +6 is independently visible
+    /// in the printed lines and is useful for ordering them.
+    pub fn log_text(&self) -> Option<DumpLogText<'_>> {
+        if self.midsid != MIDSID_LOG_TEXT || self.data.len() < 10 {
+            return None;
+        }
+        let receiver_ms = u32::from_le_bytes(self.data[6..10].try_into().unwrap());
+        let bytes = self.data[10..]
+            .split(|&b| b == 0)
+            .next()
+            .unwrap_or_default();
+        Some(DumpLogText {
+            prefix: self.data[..6].try_into().unwrap(),
+            receiver_ms,
+            text: std::str::from_utf8(bytes).ok()?,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DumpLogText<'a> {
+    pub prefix: &'a [u8; 6],
+    pub receiver_ms: u32,
+    pub text: &'a str,
+}
+
+pub const MIDSID_LOG_TEXT: u16 = 0x00fd;
+
+/// Names retained in the stock daemon's ELF for the dump records observed on
+/// Tegu. Unknown ids deliberately return `None`; decoding can grow one message
+/// at a time without discarding the rest of the framed stream.
+pub fn dump_message_name(midsid: u16) -> Option<&'static str> {
+    Some(match midsid {
+        0x002a => "CORRELATOR_TAPS",
+        0x00fd => "LOG_TEXT",
+        0x0133 => "SIRFNAV_COMPLETE",
+        0x014c => "CLOCK_STATUS_EXT_1HZ",
+        0x0150 => "CLK_VALUE_UPDATE",
+        0x0240 => "NL_AUX_MEAS_DATA",
+        0x0243 => "RAW_MEAS_DATA",
+        0x0343 => "RAW_DL_DATA",
+        0x0540 => "COND_MEAS_DATA",
+        0x062a => "CORRELATOR_TAPS_3SEC",
+        0x0640 => "NL_AUX_DCXO_CLOCK_DATA",
+        0x0840 => "NL_AUX_POWER_DATA",
+        0x0a4c => "TSX_CLOCK_HI_RATE",
+        0x0edd => "TCXO_SIMPLE",
+        0x1043 => "GNSS_SAT_DATA",
+        0xff02 => "MEASURED_NAVIGATION",
+        0xff1e => "NL_SV_STATE_DATA",
+        0xff1f => "NL_INIT_DATA",
+        0xff29 => "GEODETIC_NAVIGATION",
+        0xff32 => "SBAS_PARAM",
+        _ => return None,
+    })
+}
+
+/// Incremental decoder for BETP-framed dump-channel messages.
+#[derive(Debug, Default)]
+pub struct DumpDecoder {
+    buf: Vec<u8>,
+}
+
+impl DumpDecoder {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn buffered_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn next_frame(&mut self) -> Option<DumpFrame> {
+        loop {
+            let Some(at) = self
+                .buf
+                .windows(BETP_STREAM_PREAMBLE.len())
+                .position(|w| w == BETP_STREAM_PREAMBLE)
+            else {
+                if self.buf.last() == Some(&BETP_STREAM_PREAMBLE[0]) {
+                    let last = self.buf.len() - 1;
+                    self.buf.drain(..last);
+                } else {
+                    self.buf.clear();
+                }
+                return None;
+            };
+            if at != 0 {
+                self.buf.drain(..at);
+            }
+            if self.buf.len() < BETP_STREAM_HDR {
+                return None;
+            }
+
+            let len = u16::from_le_bytes([self.buf[2], self.buf[3]]) as usize;
+            let flags = u16::from_le_bytes([self.buf[4], self.buf[5]]);
+            let midsid = u16::from_le_bytes([self.buf[6], self.buf[7]]);
+            let trailer_flags = flags & (BETP_STREAM_FLAG_SEQUENCE | BETP_STREAM_FLAG_CRC32);
+            // The vendor decoder reserves one four-byte trailer and treats the
+            // two selectors as alternatives. No capture has both set.
+            if trailer_flags == (BETP_STREAM_FLAG_SEQUENCE | BETP_STREAM_FLAG_CRC32) {
+                self.buf.drain(..2);
+                continue;
+            }
+            let trailer_len = usize::from(trailer_flags != 0) * BETP_STREAM_TRAILER;
+            let data_end = BETP_STREAM_HDR + len;
+            let trailer_end = data_end + trailer_len;
+            let total = trailer_end + BETP_STREAM_TERMINATOR.len();
+            if self.buf.len() < total {
+                return None;
+            }
+            if self.buf[trailer_end..total] != BETP_STREAM_TERMINATOR {
+                self.buf.drain(..2);
+                continue;
+            }
+
+            let trailer = (trailer_len != 0)
+                .then(|| u32::from_le_bytes(self.buf[data_end..trailer_end].try_into().unwrap()));
+            if flags & BETP_STREAM_FLAG_CRC32 != 0 && trailer != Some(crc32(&self.buf[2..data_end]))
+            {
+                self.buf.drain(..2);
+                continue;
+            }
+
+            let frame = DumpFrame {
+                flags,
+                midsid,
+                data: self.buf[BETP_STREAM_HDR..data_end].to_vec(),
+                trailer,
+            };
+            self.buf.drain(..total);
+            return Some(frame);
+        }
+    }
 }
 
 // --- CHPP application layer + BETP records ---------------------------------
