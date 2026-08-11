@@ -1,15 +1,15 @@
 //! Drive the KEPLER receiver directly and see whether it streams.
 //!
-//! Opens the transport node, runs the CHPP reset handshake, sends the two
-//! messages the stock daemon sends to start a position stream
-//! (`PS_QOS_REQ` then `POS_REQ` with a time-between-fixes), and reports what
-//! comes back.
+//! Opens the transport node, reproduces stock's CHPP discovery, timesync and
+//! BETP service-open handshake, optionally replays its six-record prologue,
+//! sends the captured five-record session-open batch, and reports what comes
+//! back. It also drains the receiver's diagnostic channel while it runs.
 //!
 //! Works on either side of the port: `/dev/gnss_ipc` under Android with the
 //! stock daemon stopped, or `/dev/gnss0` on mainline. Android is the faster
 //! loop, because the receiver there is already codeloaded.
 //!
-//!   chpp-probe /dev/gnss_ipc 15
+//!   chpp-probe /dev/gnss_ipc 30
 //!
 //! A fix is not needed to call this a success. What is being tested is whether
 //! the receiver starts *sending on its own*; position records with no valid
@@ -33,10 +33,8 @@ struct ReplayRecord {
 /// Each record is `len u32le, payload[len]`. Keeping the original write
 /// boundaries matters because the modem mux turns each write into one channel
 /// 0xef packet rather than exposing a byte stream to KEPLER.
-fn replay_dump_channel(path: &str) -> std::io::Result<(usize, usize)> {
+fn replay_dump_channel(path: &str, dev: &mut std::fs::File) -> std::io::Result<(usize, usize)> {
     let raw = std::fs::read(path)?;
-    let device = std::env::var("GNSS_DUMP_DEVICE").unwrap_or_else(|_| "/dev/gnss_dump0".into());
-    let mut dev = std::fs::OpenOptions::new().write(true).open(device)?;
     let mut records = 0usize;
     let mut bytes = 0usize;
     let mut off = 0usize;
@@ -65,6 +63,21 @@ fn replay_dump_channel(path: &str) -> std::io::Result<(usize, usize)> {
     Ok((records, bytes))
 }
 
+fn open_and_drain_dump_channel() -> std::io::Result<std::fs::File> {
+    let path = std::env::var("GNSS_DUMP_DEVICE").unwrap_or_else(|_| "/dev/gnss_dump0".into());
+    let dev = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    let mut reader = dev.try_clone()?;
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 4096];
+        while reader.read(&mut buf).is_ok_and(|n| n != 0) {}
+    });
+    println!("draining {path}");
+    Ok(dev)
+}
+
 fn load_stock_prologue(path: &str) -> Vec<ReplayRecord> {
     let raw = std::fs::read(path).unwrap_or_else(|e| panic!("read {path}: {e}"));
     let mut records = Vec::new();
@@ -84,10 +97,15 @@ fn load_stock_prologue(path: &str) -> Vec<ReplayRecord> {
     }
     assert_eq!(o, raw.len(), "trailing bytes in prologue");
 
-    // The original extraction mistook the transport retransmission of 0x7304
-    // for a second application enqueue. The complete stock console records one
-    // enqueue, and the two CHPP frames are byte-identical at the same sequence.
-    records.dedup();
+    // Compatibility with the original extraction, which mistook one known
+    // sequence-8 retransmission for a second application enqueue. Restrict the
+    // repair to that exact adjacent 0x7304 pair; a repeated record elsewhere
+    // may be a legitimate new enqueue.
+    if records.get(4).is_some_and(|r| r.midsid == 0x7304)
+        && records.get(5).is_some_and(|r| r == &records[4])
+    {
+        records.remove(5);
+    }
     let ids: Vec<_> = records.iter().map(|r| r.midsid).collect();
     assert_eq!(
         ids,
@@ -109,7 +127,7 @@ fn poll_in(fd: i32, ms: i32) -> bool {
 fn main() {
     let mut a = std::env::args().skip(1);
     let path = a.next().unwrap_or_else(|| "/dev/gnss_ipc".into());
-    let secs: u64 = a.next().and_then(|s| s.parse().ok()).unwrap_or(15);
+    let secs: u64 = a.next().and_then(|s| s.parse().ok()).unwrap_or(30);
     let replay = a.next().map(|path| load_stock_prologue(&path));
 
     let mut dev = std::fs::OpenOptions::new()
@@ -119,6 +137,13 @@ fn main() {
         .unwrap_or_else(|e| panic!("open {path}: {e}"));
     let fd = dev.as_raw_fd();
     println!("opened {path}");
+    let mut dump_dev = match open_and_drain_dump_channel() {
+        Ok(dev) => Some(dev),
+        Err(e) => {
+            eprintln!("warning: cannot drain GNSS dump channel: {e}");
+            None
+        }
+    };
 
     let mut link = Link::new();
     if let Action::Send(b) = link.open() {
@@ -280,7 +305,10 @@ fn main() {
                 && f.ack_seq == 6
             {
                 if let Some(path) = dump_replay.as_deref() {
-                    let (count, bytes) = replay_dump_channel(path)
+                    let dump = dump_dev
+                        .as_mut()
+                        .unwrap_or_else(|| panic!("GNSS_DUMP_REPLAY requires a dump channel"));
+                    let (count, bytes) = replay_dump_channel(path, dump)
                         .unwrap_or_else(|e| panic!("replay {path} on dump channel: {e}"));
                     println!("-> SGEE dump-channel replay ({count} writes, {bytes} B)");
                 }
@@ -322,7 +350,7 @@ fn main() {
 
         // CHPP_NO_SETUP isolates reset/discovery/timesync/service-open from
         // BETP setup. Otherwise reproduce the *application enqueues* in the
-        // stock console, including the dd+ad batch and their measured spacing.
+        // stock console, including the dd+ad batch and the short measured gaps.
         // Keep polling between sends so receiver replies are drained and
         // acknowledged instead of being blocked behind a sleep.
         if service_open && !sent_start && std::env::var_os("CHPP_NO_SETUP").is_none() {
@@ -335,7 +363,9 @@ fn main() {
                         (1, 3, 63),   // 0x0edd + 0x08ad, one batch
                         (3, 4, 3857), // 0x0d46
                         (4, 5, 9863), // 0x7304
-                        (5, 6, 750),  // 0x09d3, then drain its large reply
+                        // Stock waited about 75 s here while other work ran.
+                        // 750 ms is intentionally shortened for the probe.
+                        (5, 6, 750),
                     ];
                     if let Some(&(first, end, delay_ms)) = STEPS.get(replay_step) {
                         let batch: Vec<_> = records[first..end]

@@ -140,10 +140,30 @@ pub const CHPP_FLAG_UNFINISHED: u8 = 0x01;
 /// silently loses whatever they carried -- on that capture it cost 45% of the
 /// position fixes (60 recovered instead of 109), which as a runtime failure
 /// mode would look like an occasionally stalling GPS rather than like a bug.
+/// Transport retransmissions are discarded by sequence number, just as the
+/// live [`link::Link`] state machine discards them before application delivery.
 pub fn chpp_datagrams(buf: &[u8]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     let mut acc: Vec<u8> = Vec::new();
+    let mut last_seq = None;
     for f in chpp_frames(buf) {
+        if link::attr(f.packet_code) != link::ATTR_NONE {
+            acc.clear();
+            last_seq = None;
+            continue;
+        }
+        if f.payload.is_empty() {
+            continue;
+        }
+        if last_seq == Some(f.seq) {
+            continue;
+        }
+        if last_seq.is_some_and(|seq| f.seq != seq.wrapping_add(1)) {
+            // A gap invalidates an unfinished datagram; accept this packet as
+            // a possible new start rather than joining bytes across the gap.
+            acc.clear();
+        }
+        last_seq = Some(f.seq);
         acc.extend_from_slice(f.payload);
         if f.flags & CHPP_FLAG_UNFINISHED == 0 {
             out.push(std::mem::take(&mut acc));

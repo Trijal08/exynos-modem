@@ -56,7 +56,7 @@ pub enum Action {
 pub enum State {
     /// Nothing sent yet.
     Closed,
-    /// `RESET` sent, waiting for `RESET_ACK`.
+    /// A reset handshake is in progress.
     Resetting,
     /// Handshake complete; datagrams may flow.
     Open,
@@ -70,6 +70,8 @@ pub struct Link {
     tx_seq: u8,
     /// Next sequence number we expect from the device.
     rx_seq: u8,
+    /// We answered a device RESET with RESET_ACK and await its bare ACK.
+    reset_ack_pending: bool,
     /// Partial datagram accumulated across unfinished packets.
     rx_acc: Vec<u8>,
 }
@@ -86,6 +88,7 @@ impl Link {
             state: State::Closed,
             tx_seq: 0,
             rx_seq: 0,
+            reset_ack_pending: false,
             rx_acc: Vec::new(),
         }
     }
@@ -121,6 +124,7 @@ impl Link {
         self.state = State::Resetting;
         self.tx_seq = 0;
         self.rx_seq = 0;
+        self.reset_ack_pending = false;
         self.rx_acc.clear();
         Action::Send(self.frame(0, ATTR_RESET | ERR_NONE, &RESET_CONFIG))
     }
@@ -152,6 +156,7 @@ impl Link {
                 self.rx_seq = f.seq.wrapping_add(1);
                 self.rx_acc.clear();
                 self.state = State::Resetting;
+                self.reset_ack_pending = true;
                 let ack = self.frame(0, ATTR_RESET_ACK | ERR_NONE, &RESET_CONFIG);
                 acts.push(Action::Send(ack));
                 return acts;
@@ -164,6 +169,7 @@ impl Link {
                     return acts;
                 }
                 self.state = State::Open;
+                self.reset_ack_pending = false;
                 self.rx_seq = f.seq.wrapping_add(1);
                 // Adopt the peer's expectation rather than assuming our own:
                 // its ackSeq is the sequence number it wants next, and the
@@ -174,6 +180,21 @@ impl Link {
                 return acts;
             }
             _ => {}
+        }
+
+        // The sender of RESET_ACK waits for an ordinary empty ACK before it
+        // reopens application services. This is the receiver-initiated reset
+        // path; a second RESET_ACK is not part of the upstream CHPP exchange.
+        if self.state == State::Resetting
+            && self.reset_ack_pending
+            && attr(f.packet_code) == ATTR_NONE
+            && err(f.packet_code) == ERR_NONE
+            && f.payload.is_empty()
+        {
+            self.state = State::Open;
+            self.reset_ack_pending = false;
+            self.tx_seq = f.ack_seq;
+            return acts;
         }
 
         // Upstream discards ordinary packets until the reset handshake has

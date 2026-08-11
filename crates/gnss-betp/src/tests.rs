@@ -256,8 +256,9 @@ fn fragmented_datagrams_are_reassembled() {
 
     let mut stream = a.clone();
     stream.extend_from_slice(&b);
+    stream.extend_from_slice(&b); // transport retransmission at the same seq
     let dgrams = chpp_datagrams(&stream);
-    assert_eq!(dgrams.len(), 1, "two packets, one datagram");
+    assert_eq!(dgrams.len(), 1, "two packets plus retransmit, one datagram");
 
     let (app, inner) = app_header(&dgrams[0]).unwrap();
     assert_eq!((app.handle, app.command), (BETP_HANDLE, BETP_CMD_RX));
@@ -342,10 +343,10 @@ mod link_tests {
 
         let peer_ack = chpp_encode(&ChppFrame {
             flags: 0,
-            packet_code: ATTR_RESET_ACK,
+            packet_code: ATTR_NONE,
             ack_seq: 1,
             seq: 0,
-            payload: &config,
+            payload: &[],
         });
         assert!(l.on_frame(&first_frame(&peer_ack)).is_empty());
         assert_eq!(l.state(), State::Open);
