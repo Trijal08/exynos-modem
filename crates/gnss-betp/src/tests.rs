@@ -442,3 +442,25 @@ fn a_reset_ack_adopts_the_peers_sequence_number() {
     let Some(Action::Send(next)) = l.send(b"x") else { panic!() };
     assert_eq!(chpp_frames(&next).next().unwrap().seq, 1);
 }
+
+/// The chain carries two sizes: this record's at +12 and the *next*
+/// record's at +14, both zero only on the last. A single-record datagram
+/// cannot tell a correct encoder from one that always writes zero, so pin
+/// it with a batch -- which is also the shape the daemon actually sends.
+#[test]
+fn a_batched_uplink_chains_this_size_and_the_next() {
+    let a = [0u8; 11];
+    let b = [0u8; 13];
+    let dg = betp_encode_tx(&[(0x0365, 2, &a[..]), (0x0465, 2, &b[..])]);
+
+    let r0 = 6; // after the 6-byte application header
+    let at = |o: usize| u16::from_le_bytes([dg[o], dg[o + 1]]);
+    assert_eq!(at(r0 + 12), (20 + a.len()) as u16, "record 0: own size");
+    assert_eq!(at(r0 + 14), (20 + b.len()) as u16, "record 0: next size");
+
+    let r1 = r0 + 20 + a.len();
+    assert_eq!(at(r1), 0x0465, "record 1 follows immediately");
+    assert_eq!(at(r1 + 12), 0, "last record ends the chain");
+    assert_eq!(at(r1 + 14), 0, "last record has no next");
+    assert_eq!(dg.len(), 6 + 20 + a.len() + 20 + b.len());
+}

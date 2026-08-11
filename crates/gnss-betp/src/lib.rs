@@ -309,18 +309,30 @@ pub fn betp_records_tx(inner: &[u8]) -> Vec<BetpRecord<'_>> {
 /// 20-byte record headers chained by offset-to-next, the last one carrying 0.
 /// The length appears twice -- once as a `u32` at +4 and again as a `u16` at
 /// +18 -- which is what the daemon writes, so it is what we write.
+///
+/// The daemon **batches**: its own log line is "CHPP batching %u messages for
+/// AP->GNSS TX", and it chains every message it has into one datagram rather
+/// than sending one datagram each. Callers should pass the whole burst.
+///
+/// Two size fields ride in the chain, not one. At +12 is this record's total
+/// size, and at +14 is the *next* record's -- `*(short *)(param_1 + 7) + 0x14`
+/// in the decompile, reading past the current record into the following one.
+/// Both are zero on the last record, which is why a single-record datagram
+/// cannot show the difference and a batched one can.
 pub fn betp_encode_tx(records: &[(u16, u16, &[u8])]) -> Vec<u8> {
     let mut out = vec![BETP_HANDLE, 2, 0, 0];
     out.extend_from_slice(&BETP_CMD_TX.to_le_bytes());
     for (i, (midsid, proto, data)) in records.iter().enumerate() {
         let last = i + 1 == records.len();
-        let next: u16 = if last { 0 } else { (BETP_TX_HDR + data.len()) as u16 };
+        let total = |d: &[u8]| (BETP_TX_HDR + d.len()) as u16;
+        let this_size: u16 = if last { 0 } else { total(data) };
+        let next_size: u16 = if last { 0 } else { total(records[i + 1].2) };
         out.extend_from_slice(&midsid.to_le_bytes());
         out.extend_from_slice(&proto.to_le_bytes());
         out.extend_from_slice(&(data.len() as u32).to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
-        out.extend_from_slice(&next.to_le_bytes());
-        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&this_size.to_le_bytes());
+        out.extend_from_slice(&next_size.to_le_bytes());
         out.extend_from_slice(&(BETP_TX_HDR as u16).to_le_bytes());
         out.extend_from_slice(&(data.len() as u16).to_le_bytes());
         out.extend_from_slice(data);

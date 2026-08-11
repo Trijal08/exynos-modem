@@ -165,16 +165,24 @@ fn main() {
                     }
                 }
             } else {
-                for (name, midsid, data) in [
-                    ("PS_QOS_REQ", MIDSID_PS_QOS_REQ, PS_QOS_REQ_BYTES.to_vec()),
-                    ("POS_REQ", MIDSID_POS_REQ, pos_req_bytes(1000).to_vec()),
-                ] {
-                    let dg = betp_encode_tx(&[(midsid, 2, &data)]);
-                    if let Some(Action::Send(b)) = link.send(&dg) {
-                        dev.write_all(&b).expect("write request");
-                        sent += 1;
-                        println!("-> {name} ({} B payload)", data.len());
-                    }
+                // Batched into one datagram, the way the daemon does it: it
+                // logs "CHPP batching %u messages for AP->GNSS TX" and chains
+                // everything it has. Sending them as separate datagrams is
+                // acked at the transport and acted on at neither.
+                let qos = PS_QOS_REQ_BYTES.to_vec();
+                let pos = pos_req_bytes(1000).to_vec();
+                let dg = betp_encode_tx(&[
+                    (MIDSID_PS_QOS_REQ, 2, qos.as_slice()),
+                    (MIDSID_POS_REQ, 2, pos.as_slice()),
+                ]);
+                if let Some(Action::Send(b)) = link.send(&dg) {
+                    dev.write_all(&b).expect("write request");
+                    sent += 2;
+                    println!(
+                        "-> PS_QOS_REQ ({} B) + POS_REQ ({} B), batched",
+                        qos.len(),
+                        pos.len()
+                    );
                 }
             }
             println!("sent {sent} setup records");
