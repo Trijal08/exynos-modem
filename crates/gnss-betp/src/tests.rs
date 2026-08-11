@@ -462,5 +462,20 @@ fn a_batched_uplink_chains_this_size_and_the_next() {
     assert_eq!(at(r1), 0x0465, "record 1 follows immediately");
     assert_eq!(at(r1 + 12), 0, "last record ends the chain");
     assert_eq!(at(r1 + 14), 0, "last record has no next");
-    assert_eq!(dg.len(), 6 + 20 + a.len() + 20 + b.len());
+    // N * 20 + 26 + data, the daemon's own allocation: 6 of that 26 is the
+    // application header, the remaining 20 is slack it sends on every datagram.
+    assert_eq!(dg.len(), 2 * 20 + 26 + a.len() + b.len());
+}
+
+/// The captured session-open datagram, byte for byte. This is the strongest
+/// test in the crate: it pins the application header, both chain fields, the
+/// record order, every payload and the trailing slack against what the stock
+/// daemon actually wrote on a boot that fixed in twenty seconds.
+#[test]
+fn session_open_reproduces_the_captured_datagram() {
+    let want = hex(
+        "10020000020084ff0200010000000000000015001d001400010000de10020009000000000000001d00210014000900002f60000000000000650402000d0000000000000021002b0014000d00e803000001e60500000a000000d706020017000000000000002b00140014001700010001645f000000030000000000000000000000000003de120200000000000000000000000000140000000000000000000000000000000000000000000000",
+    );
+    assert_eq!(session_open_batch(1000), want);
+    assert_eq!(want.len(), 172, "5 * 20 + 26 + 46");
 }

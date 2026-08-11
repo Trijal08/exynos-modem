@@ -337,6 +337,16 @@ pub fn betp_encode_tx(records: &[(u16, u16, &[u8])]) -> Vec<u8> {
         out.extend_from_slice(&(data.len() as u16).to_le_bytes());
         out.extend_from_slice(data);
     }
+    // The daemon allocates `N * 20 + 26 + data` and sends the whole allocation,
+    // where only `6 + N * 20 + data` is used -- 26 covers the 6-byte header and
+    // leaves one record header spare. So its datagrams carry 20 trailing zero
+    // bytes, on every send: the batch of five is 172 where 152 is used, and a
+    // single message is 98 where 78 is. The chain already ends at the record
+    // whose offset-to-next is zero, so this is slack rather than protocol --
+    // but it is what the receiver is given, and matching it byte for byte
+    // costs nothing while guessing has cost this bring-up repeatedly.
+    let data: usize = records.iter().map(|(_, _, d)| d.len()).sum();
+    out.resize(records.len() * BETP_TX_HDR + 26 + data, 0);
     out
 }
 
@@ -356,6 +366,48 @@ pub fn pos_req_bytes(tbf_ms: u32) -> [u8; 13] {
     b[5..7].copy_from_slice(&0x05e6u16.to_le_bytes());
     b[9] = 0x0a;
     b
+}
+
+/// The batch the stock daemon sends to open a session, captured whole.
+///
+/// `HW 2026-08-11`, from an `LD_PRELOAD` dump of `gnssd` writing
+/// `/dev/gnss_ipc` on a boot that fixed in twenty seconds. Five records in
+/// **one** datagram; `POS_REQ` is the third of them, and sending it alone --
+/// or preceded by `PS_QOS_REQ`, which the daemon does not send here at all --
+/// is acknowledged by the transport and acted on by nothing.
+///
+/// The four besides `POS_REQ` are unidentified: the console log names them
+/// only as mid/sid pairs, so they are replayed verbatim rather than
+/// constructed. Their payloads look like configuration -- one is empty, and
+/// `0x06d7` carries what appear to be small counts and a `0x5f64` -- but
+/// nothing here depends on knowing that.
+pub const SESSION_OPEN: [(u16, &[u8]); 5] = [
+    (0xff84, &[0x00]),
+    (0x10de, &[0x00, 0x2f, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    // Placeholder: POS_REQ carries the caller's tbf, so session_open_batch()
+    // substitutes pos_req_bytes() here rather than replaying a fixed rate.
+    (MIDSID_POS_REQ, &[]),
+    (
+        0x06d7,
+        &[
+            0x01, 0x00, 0x01, 0x64, 0x5f, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+        ],
+    ),
+    (0x12de, &[]),
+];
+
+/// The session-open datagram, with `POS_REQ` set to `tbf_ms`.
+pub fn session_open_batch(tbf_ms: u32) -> Vec<u8> {
+    let pos = pos_req_bytes(tbf_ms);
+    let recs: Vec<(u16, u16, &[u8])> = SESSION_OPEN
+        .iter()
+        .map(|&(midsid, data)| {
+            let d: &[u8] = if midsid == MIDSID_POS_REQ { &pos } else { data };
+            (midsid, 2u16, d)
+        })
+        .collect();
+    betp_encode_tx(&recs)
 }
 
 // --- The geodetic navigation record ----------------------------------------

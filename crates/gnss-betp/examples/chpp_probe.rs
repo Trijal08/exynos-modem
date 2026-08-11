@@ -165,24 +165,19 @@ fn main() {
                     }
                 }
             } else {
-                // Batched into one datagram, the way the daemon does it: it
-                // logs "CHPP batching %u messages for AP->GNSS TX" and chains
-                // everything it has. Sending them as separate datagrams is
-                // acked at the transport and acted on at neither.
-                let qos = PS_QOS_REQ_BYTES.to_vec();
-                let pos = pos_req_bytes(1000).to_vec();
-                let dg = betp_encode_tx(&[
-                    (MIDSID_PS_QOS_REQ, 2, qos.as_slice()),
-                    (MIDSID_POS_REQ, 2, pos.as_slice()),
-                ]);
+                // The captured session-open batch, byte for byte: five records
+                // in one datagram, of which POS_REQ is the third. PS_QOS_REQ is
+                // not among them -- the stock daemon does not send it here at
+                // all, and POS_REQ on its own is acked and then ignored.
+                let dg = session_open_batch(1000);
                 if let Some(Action::Send(b)) = link.send(&dg) {
                     dev.write_all(&b).expect("write request");
-                    sent += 2;
-                    println!(
-                        "-> PS_QOS_REQ ({} B) + POS_REQ ({} B), batched",
-                        qos.len(),
-                        pos.len()
-                    );
+                    sent += SESSION_OPEN.len();
+                    print!("-> session-open batch ({} B):", dg.len());
+                    for (midsid, _) in SESSION_OPEN {
+                        print!(" {midsid:#06x}");
+                    }
+                    println!();
                 }
             }
             println!("sent {sent} setup records");
