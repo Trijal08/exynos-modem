@@ -140,10 +140,11 @@ fn main() {
         // receiver was left responsive.
         if !sent_start && discovered && std::env::var_os("CHPP_NO_SETUP").is_none() {
             sent_start = true;
-            // Two messages are enough in theory, but the stock daemon sends a
-            // short run of setup records first and the receiver evidently
-            // wants them: sending POS_REQ alone is acked and then ignored.
-            // Replay the captured sequence verbatim when one is supplied.
+            // A replay file is a *prologue*, not a replacement. The stock
+            // daemon configures the receiver with a run of records before it
+            // asks for anything, and an unconfigured receiver acks the ask and
+            // then says nothing -- so the file goes out first and the
+            // session-open batch still follows it.
             let replay = std::env::args().nth(3);
             let mut sent = 0usize;
             if let Some(f) = replay {
@@ -164,7 +165,8 @@ fn main() {
                         std::thread::sleep(Duration::from_millis(60));
                     }
                 }
-            } else {
+            }
+            {
                 // The captured session-open batch, byte for byte: five records
                 // in one datagram, of which POS_REQ is the third. PS_QOS_REQ is
                 // not among them -- the stock daemon does not send it here at
