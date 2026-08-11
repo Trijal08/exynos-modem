@@ -73,6 +73,42 @@ const BLC_TEARDOWN: (u32, u32) = (0x0102_0000, 0);
 /// The status poll: a counter read, used here only to show signs of life.
 const BLC_POLL: [(u32, u32); 3] = [(0x0024_0000, 0), (0x0023_0000, 0), (0x0023_0000, 0)];
 
+/// Bytes changed by stock `gnssd` in the second, 912-byte staging block.
+///
+/// These are window/header-block offsets, not offsets in `kepler.bin` (where
+/// the corresponding bytes are four bytes later).  The values come from a
+/// downstream `IOCTL_READ_GNSS_IMAGE` readback made after stock codeload with
+/// the Pixel 9a `gps.cfg`.  Checking the file's original byte makes this fail
+/// closed if a future firmware changes the header layout.
+const TEGU_HEADER_PATCH: &[(usize, u8, u8)] = &[
+    (0x00c, 0x00, 0x01),
+    (0x00d, 0x00, 0x80),
+    (0x00f, 0x00, 0x80),
+    (0x018, 0x00, 0x46),
+    (0x01a, 0x00, 0x02),
+    (0x01c, 0x07, 0x05),
+    (0x028, 0x00, 0x05),
+    (0x029, 0x00, 0x05),
+    (0x02c, 0x32, 0x33),
+    (0x02d, 0x08, 0x0c),
+    (0x20e, 0x3f, 0x2f),
+    (0x20f, 0x00, 0x60),
+    (0x23c, 0x00, 0x01),
+    (0x256, 0x00, 0x01),
+    (0x289, 0x00, 0x04),
+    (0x28a, 0x00, 0x1f),
+    (0x325, 0x08, 0x00),
+    (0x330, 0x08, 0x00),
+    (0x331, 0x07, 0x00),
+    (0x340, 0x2c, 0xc8),
+    (0x341, 0x01, 0x00),
+    (0x344, 0x2c, 0xc8),
+    (0x345, 0x01, 0x00),
+    (0x348, 0x3c, 0x14),
+    (0x34c, 0x3c, 0x14),
+    (0x38c, 0x00, 0x01),
+];
+
 /// `INIT` reply `payload[0]`.
 const STATE_OFF: u8 = 0;
 const STATE_RUNNING: u8 = 1;
@@ -84,6 +120,23 @@ const REPLY_TIMEOUT: i32 = 2000;
 
 fn err<E: std::fmt::Display>(msg: E) -> io::Error {
     io::Error::new(io::ErrorKind::Other, msg.to_string())
+}
+
+fn patch_tegu_header(header: &mut [u8]) -> io::Result<()> {
+    for &(offset, expected, patched) in TEGU_HEADER_PATCH {
+        let Some(byte) = header.get_mut(offset) else {
+            return Err(err(format!(
+                "firmware header is too short for tegu patch at {offset:#x}"
+            )));
+        };
+        if *byte != expected {
+            return Err(err(format!(
+                "firmware header byte {offset:#x} is {byte:#04x}, expected {expected:#04x}"
+            )));
+        }
+        *byte = patched;
+    }
+    Ok(())
 }
 
 /// The 14-byte packed command body, kept separate from the I/O so the wire
@@ -401,7 +454,9 @@ fn run() -> io::Result<()> {
     // is not what the stock stack leaves behind.
     boot.stage(&fw, 0)?;
     boot.load(0, fw.len() as u32)?;
-    boot.stage(&fw[4..4 + hdr_len], 0)?;
+    let mut header = fw[4..4 + hdr_len].to_vec();
+    patch_tegu_header(&mut header)?;
+    boot.stage(&header, 0)?;
     boot.load(4, hdr_len as u32)?;
 
     boot.blc("BLC(start)", BLC_START.0, BLC_START.1)?;
@@ -477,6 +532,27 @@ mod tests {
     }
 
     #[test]
+    fn tegu_header_patch_matches_the_stock_window_readback() {
+        let mut header = vec![0u8; 912];
+        for &(offset, expected, _) in TEGU_HEADER_PATCH {
+            header[offset] = expected;
+        }
+
+        patch_tegu_header(&mut header).unwrap();
+
+        for &(offset, _, patched) in TEGU_HEADER_PATCH {
+            assert_eq!(header[offset], patched, "header offset {offset:#x}");
+        }
+        assert_eq!(TEGU_HEADER_PATCH.len(), 26);
+    }
+
+    #[test]
+    fn tegu_header_patch_rejects_an_unknown_header() {
+        let mut header = vec![0u8; 912];
+        assert!(patch_tegu_header(&mut header).is_err());
+    }
+
+    #[test]
     fn ioctl_numbers_match_the_kernel() {
         // strace decoded both staging calls as _IOC(_IOC_WRITE, 0x6f, 0x41, 0x10).
         assert_eq!(IOCTL_LOAD_GNSS_IMAGE, 0x4010_6f41);
@@ -494,7 +570,10 @@ mod tests {
     #[test]
     fn replies_parse_as_captured() {
         // INIT, cold: state 0.  Warm: state 1.  After a reset: state 2.
-        assert_eq!(parse(&[0x01, 0x05, 0, 0, 0, 0, 0]), (0x01, 0, vec![0, 0, 0, 0]));
+        assert_eq!(
+            parse(&[0x01, 0x05, 0, 0, 0, 0, 0]),
+            (0x01, 0, vec![0, 0, 0, 0])
+        );
         assert_eq!(parse(&[0x01, 0x05, 0, 1, 0, 0, 0]).2[0], STATE_RUNNING);
         assert_eq!(parse(&[0x01, 0x05, 0, 2, 0, 0, 0]).2[0], STATE_RESET);
         // The three-byte replies are status-only.
@@ -502,6 +581,9 @@ mod tests {
             assert_eq!(parse(&[sub, 0x01, 0x00]), (sub, 0, vec![]));
         }
         // A poll reply carries the receiver's advancing counter.
-        assert_eq!(parse(&[0x09, 0x05, 0x00, 0xce, 0x43, 0, 0]).2, vec![0xce, 0x43, 0, 0]);
+        assert_eq!(
+            parse(&[0x09, 0x05, 0x00, 0xce, 0x43, 0, 0]).2,
+            vec![0xce, 0x43, 0, 0]
+        );
     }
 }
