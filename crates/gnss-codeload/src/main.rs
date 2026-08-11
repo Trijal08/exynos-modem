@@ -344,22 +344,33 @@ fn run() -> io::Result<()> {
     }
     eprintln!("receiver state after INIT: {state}");
 
-    if state == STATE_RUNNING {
-        // Warm path: the receiver is already up, so tear it down instead of
-        // powering it on -- the stock daemon never sends POWER_ON here.
-        eprintln!("receiver already running; resetting it");
-        boot.blc("BLC(teardown)", BLC_TEARDOWN.0, BLC_TEARDOWN.1)?;
-        boot.op("ASSERT_RESET", OP_ASSERT_RESET)?;
-        boot.op("RELEASE_RESET", OP_RELEASE_RESET)?;
-        let r = boot.op("INIT", OP_INIT)?;
-        state = *r.payload.first().unwrap_or(&STATE_OFF);
-        if state != STATE_RESET {
-            eprintln!("warning: state {state} after reset, expected {STATE_RESET}");
+    match state {
+        STATE_RUNNING => {
+            // Warm path: the receiver is already up, so tear it down instead of
+            // powering it on -- the stock daemon never sends POWER_ON here.
+            eprintln!("receiver already running; resetting it");
+            boot.blc("BLC(teardown)", BLC_TEARDOWN.0, BLC_TEARDOWN.1)?;
+            boot.op("ASSERT_RESET", OP_ASSERT_RESET)?;
+            boot.op("RELEASE_RESET", OP_RELEASE_RESET)?;
+            let r = boot.op("INIT", OP_INIT)?;
+            state = *r.payload.first().unwrap_or(&STATE_OFF);
+            if state != STATE_RESET {
+                eprintln!("warning: state {state} after reset, expected {STATE_RESET}");
+            }
         }
-    } else {
-        boot.op("POWER_ON", OP_POWER_ON)?;
-        boot.op("ASSERT_RESET", OP_ASSERT_RESET)?;
-        boot.op("RELEASE_RESET", OP_RELEASE_RESET)?;
+        // Already reset and waiting for an image: this is exactly where the warm
+        // path above leaves the receiver, so start staging from here. Sending
+        // POWER_ON instead wedges it -- the receiver stops answering and every
+        // later run fails the same way, because nothing takes it out of this
+        // state. That is a dead receiver, and it looks like dead hardware
+        // rather than a wrong command: the reply that comes back is the
+        // previous INIT's, so the failure surfaces as a mismatched opcode.
+        STATE_RESET => eprintln!("receiver already reset; staging straight away"),
+        _ => {
+            boot.op("POWER_ON", OP_POWER_ON)?;
+            boot.op("ASSERT_RESET", OP_ASSERT_RESET)?;
+            boot.op("RELEASE_RESET", OP_RELEASE_RESET)?;
+        }
     }
 
     // Stage and describe, twice.  The second pass is what puts the header block
