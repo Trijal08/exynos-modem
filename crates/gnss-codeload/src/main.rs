@@ -73,41 +73,57 @@ const BLC_TEARDOWN: (u32, u32) = (0x0102_0000, 0);
 /// The status poll: a counter read, used here only to show signs of life.
 const BLC_POLL: [(u32, u32); 3] = [(0x0024_0000, 0), (0x0023_0000, 0), (0x0023_0000, 0)];
 
-/// Bytes changed by stock `gnssd` in the second, 912-byte staging block.
+/// Pixel 9a policy serialized by stock `gnssd` into the second staging block.
 ///
-/// These are window/header-block offsets, not offsets in `kepler.bin` (where
-/// the corresponding bytes are four bytes later).  The values come from a
-/// downstream `IOCTL_READ_GNSS_IMAGE` readback made after stock codeload with
-/// the Pixel 9a `gps.cfg`.  Complete input and output hashes below make this
-/// fail closed if a future firmware changes any part of the header layout.
-const TEGU_HEADER_PATCH: &[(usize, u8, u8)] = &[
-    (0x00c, 0x00, 0x01),
-    (0x00d, 0x00, 0x80),
-    (0x00f, 0x00, 0x80),
-    (0x018, 0x00, 0x46),
-    (0x01a, 0x00, 0x02),
-    (0x01c, 0x07, 0x05),
-    (0x028, 0x00, 0x05),
-    (0x029, 0x00, 0x05),
-    (0x02c, 0x32, 0x33),
-    (0x02d, 0x08, 0x0c),
-    (0x20e, 0x3f, 0x2f),
-    (0x20f, 0x00, 0x60),
-    (0x23c, 0x00, 0x01),
-    (0x256, 0x00, 0x01),
-    (0x289, 0x00, 0x04),
-    (0x28a, 0x00, 0x1f),
-    (0x325, 0x08, 0x00),
-    (0x330, 0x08, 0x00),
-    (0x331, 0x07, 0x00),
-    (0x340, 0x2c, 0xc8),
-    (0x341, 0x01, 0x00),
-    (0x344, 0x2c, 0xc8),
-    (0x345, 0x01, 0x00),
-    (0x348, 0x3c, 0x14),
-    (0x34c, 0x3c, 0x14),
-    (0x38c, 0x00, 0x01),
-];
+/// Android obtains most of these values from `gps.cfg`; ACT-L5 falls back to
+/// ACT, customer 4 is the parser default, and product model 0x1f is hard-coded
+/// by `getProductModel()`.  Keeping them named makes the board policy explicit
+/// without claiming compatibility with the vendor daemon's much larger config
+/// file.  The offsets are window/header offsets, four bytes before their
+/// positions in `kepler.bin`.
+struct TeguHeaderConfig {
+    rf_misc_ctrl: u32,
+    aiding_configuration: u32,
+    mems_data_configuration: u32,
+    act: u8,
+    act_l5: u8,
+    sdl_bypass: bool,
+    android_measurement_corrections: bool,
+    constellation_constraints: u16,
+    scheduling_enabled: bool,
+    dcxo_crystal_type: u8,
+    customer: u8,
+    product_model: u8,
+    mailbox_disabled: u8,
+    watchdog_period: u16,
+    vdr_high_distance: u32,
+    vdr_low_distance: u32,
+    vdr_high_time: u32,
+    vdr_low_time: u32,
+    timemark_option: u8,
+}
+
+const TEGU_HEADER_CONFIG: TeguHeaderConfig = TeguHeaderConfig {
+    rf_misc_ctrl: 0x8000_8001,
+    aiding_configuration: 0x0002_0046,
+    mems_data_configuration: 5,
+    act: 5,
+    act_l5: 5,
+    sdl_bypass: true,
+    android_measurement_corrections: true,
+    constellation_constraints: 0x602f,
+    scheduling_enabled: true,
+    dcxo_crystal_type: 1,
+    customer: 4,
+    product_model: 0x1f,
+    mailbox_disabled: 0,
+    watchdog_period: 0,
+    vdr_high_distance: 200,
+    vdr_low_distance: 200,
+    vdr_high_time: 20,
+    vdr_low_time: 20,
+    timemark_option: 1,
+};
 
 const TEGU_HEADER_LEN: usize = 912;
 /// FNV-1a over the complete known input header and stock staged header.
@@ -133,7 +149,26 @@ fn fnv1a64(bytes: &[u8]) -> u64 {
     })
 }
 
-fn patch_tegu_header(header: &mut [u8]) -> io::Result<()> {
+fn put_u16(header: &mut [u8], offset: usize, value: u16) {
+    header[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_u32(header: &mut [u8], offset: usize, value: u32) {
+    header[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn set_u32_flag(header: &mut [u8], offset: usize, mask: u32, enabled: bool) {
+    let mut bytes = [0; 4];
+    bytes.copy_from_slice(&header[offset..offset + 4]);
+    let old = u32::from_le_bytes(bytes);
+    put_u32(
+        header,
+        offset,
+        if enabled { old | mask } else { old & !mask },
+    );
+}
+
+fn configure_tegu_header(header: &mut [u8]) -> io::Result<()> {
     if header.len() != TEGU_HEADER_LEN || fnv1a64(header) != TEGU_HEADER_INPUT_FNV64 {
         return Err(err(format!(
             "unsupported firmware header ({} bytes, hash {:#018x})",
@@ -142,18 +177,36 @@ fn patch_tegu_header(header: &mut [u8]) -> io::Result<()> {
         )));
     }
 
-    for &(offset, expected, patched) in TEGU_HEADER_PATCH {
-        let byte = &mut header[offset];
-        if *byte != expected {
-            return Err(err(format!(
-                "firmware header byte {offset:#x} is {byte:#04x}, expected {expected:#04x}"
-            )));
-        }
-        *byte = patched;
-    }
+    let config = &TEGU_HEADER_CONFIG;
+    put_u32(header, 0x00c, config.rf_misc_ctrl);
+    put_u32(header, 0x018, config.aiding_configuration);
+    put_u32(header, 0x01c, config.mems_data_configuration);
+    header[0x028] = config.act;
+    header[0x029] = config.act_l5;
+    set_u32_flag(header, 0x02c, 1 << 0, config.sdl_bypass);
+    set_u32_flag(
+        header,
+        0x02c,
+        1 << 10,
+        config.android_measurement_corrections,
+    );
+    put_u16(header, 0x20e, config.constellation_constraints);
+    set_u32_flag(header, 0x23c, 1 << 0, config.scheduling_enabled);
+    header[0x256] = config.dcxo_crystal_type;
+    header[0x289] = config.customer;
+    header[0x28a] = config.product_model;
+    header[0x325] = config.mailbox_disabled;
+    put_u16(header, 0x330, config.watchdog_period);
+    put_u32(header, 0x340, config.vdr_high_distance);
+    put_u32(header, 0x344, config.vdr_low_distance);
+    put_u32(header, 0x348, config.vdr_high_time);
+    put_u32(header, 0x34c, config.vdr_low_time);
+    header[0x38c] = config.timemark_option;
 
     if fnv1a64(header) != TEGU_HEADER_STAGED_FNV64 {
-        return Err(err("patched firmware header does not match stock readback"));
+        return Err(err(
+            "configured firmware header does not match stock readback",
+        ));
     }
     Ok(())
 }
@@ -421,7 +474,7 @@ fn run() -> io::Result<()> {
     // block before opening either device. An unsupported image must not leave
     // a reset receiver or a partially loaded firmware behind.
     let mut header = fw[4..4 + hdr_len].to_vec();
-    patch_tegu_header(&mut header)?;
+    configure_tegu_header(&mut header)?;
 
     wait_for_cp(&args.cp_dev, Duration::from_secs(args.cp_wait))?;
 
@@ -570,22 +623,30 @@ mod tests {
     }
 
     #[test]
-    fn tegu_header_patch_matches_the_stock_window_readback() {
+    fn tegu_header_configuration_matches_the_stock_window_readback() {
         let mut header = hex(include_str!("../testdata/tegu-header.hex"));
+        let original = header.clone();
         assert_eq!(header.len(), TEGU_HEADER_LEN);
         assert_eq!(fnv1a64(&header), TEGU_HEADER_INPUT_FNV64);
 
-        patch_tegu_header(&mut header).unwrap();
+        configure_tegu_header(&mut header).unwrap();
 
         assert_eq!(fnv1a64(&header), TEGU_HEADER_STAGED_FNV64);
-        assert_eq!(TEGU_HEADER_PATCH.len(), 26);
+        assert_eq!(
+            header
+                .iter()
+                .zip(original.iter())
+                .filter(|(configured, input)| configured != input)
+                .count(),
+            26
+        );
     }
 
     #[test]
-    fn tegu_header_patch_rejects_an_unknown_header() {
+    fn tegu_header_configuration_rejects_an_unknown_header() {
         let mut header = hex(include_str!("../testdata/tegu-header.hex"));
         header[0x100] ^= 1;
-        assert!(patch_tegu_header(&mut header).is_err());
+        assert!(configure_tegu_header(&mut header).is_err());
     }
 
     #[test]
