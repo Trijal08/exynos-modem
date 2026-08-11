@@ -18,14 +18,19 @@
 //!   sequence number, so it acknowledges everything before it.
 //! * `flags` bit 0 marks a datagram that continues in the next packet.
 
-use crate::{
-    chpp_encode, ChppFrame, CHPP_FLAG_UNFINISHED,
-};
+use crate::{chpp_encode, ChppFrame, CHPP_FLAG_UNFINISHED};
 
 /// `packetCode` attribute nibble.
 pub const ATTR_NONE: u8 = 0x00;
 pub const ATTR_RESET: u8 = 0x10;
 pub const ATTR_RESET_ACK: u8 = 0x20;
+
+/// Transport configuration carried by RESET in the stock conversation.
+///
+/// The receiver echoes these ten bytes in RESET_ACK. Sending a header-only
+/// RESET is not equivalent: KEPLER answers it with its own RESET packets and
+/// does not settle the link promptly.
+const RESET_CONFIG: [u8; 10] = [1, 0, 0, 0, 0, 5, 1, 0, 0xe8, 0x03];
 
 /// `packetCode` error nibble.
 pub const ERR_NONE: u8 = 0x0;
@@ -90,15 +95,25 @@ impl Link {
     }
 
     fn frame(&self, flags: u8, code: u8, payload: &[u8]) -> Vec<u8> {
+        self.frame_with_seq(flags, code, self.tx_seq, payload)
+    }
+
+    fn frame_with_seq(&self, flags: u8, code: u8, seq: u8, payload: &[u8]) -> Vec<u8> {
         chpp_encode(&ChppFrame {
             flags,
             packet_code: code,
             // Every packet we send carries the current expectation, so an
             // acknowledgement rides along with ordinary traffic.
             ack_seq: self.rx_seq,
-            seq: self.tx_seq,
+            seq,
             payload,
         })
+    }
+
+    fn empty_frame(&self, code: u8) -> Vec<u8> {
+        // Empty transport packets do not consume the payload sequence space.
+        // The stock GNSS client leaves seq at zero on its bare ACKs.
+        self.frame_with_seq(0, code, 0, &[])
     }
 
     /// Open the link: send `RESET` and wait for `RESET_ACK`.
@@ -107,7 +122,7 @@ impl Link {
         self.tx_seq = 0;
         self.rx_seq = 0;
         self.rx_acc.clear();
-        Action::Send(self.frame(0, ATTR_RESET | ERR_NONE, &[]))
+        Action::Send(self.frame(0, ATTR_RESET | ERR_NONE, &RESET_CONFIG))
     }
 
     /// Queue an application datagram. Only valid once open.
@@ -128,23 +143,26 @@ impl Link {
             ATTR_RESET => {
                 // The device can reset us too; answer and start over.
                 //
-                // Adopt its expectation rather than assuming our own, for the
-                // same reason the RESET_ACK arm does: the peer's ackSeq is the
-                // sequence number it wants next, and it is not necessarily
-                // zero. Assuming zero here is not visible as a bad frame --
-                // the device answers ERR_ORDER and then stops talking
-                // altogether, which reads as dead hardware rather than as a
-                // numbering disagreement.
-                self.tx_seq = f.ack_seq;
+                // RESET restarts the sequence space, and RESET_ACK is its first
+                // payload-bearing packet. Keep application traffic blocked
+                // until the peer acknowledges sequence zero: upstream CHPP's
+                // stop-and-wait queue does the same, while marking the link
+                // Open here races discovery ahead of RESET_ACK.
+                self.tx_seq = 0;
                 self.rx_seq = f.seq.wrapping_add(1);
                 self.rx_acc.clear();
-                self.state = State::Open;
-                acts.push(Action::Send(
-                    self.frame(0, ATTR_RESET_ACK | ERR_NONE, &[]),
-                ));
+                self.state = State::Resetting;
+                let ack = self.frame(0, ATTR_RESET_ACK | ERR_NONE, &RESET_CONFIG);
+                acts.push(Action::Send(ack));
                 return acts;
             }
             ATTR_RESET_ACK => {
+                if self.state == State::Open {
+                    // A simultaneous reset gives both endpoints a sequence-0
+                    // RESET_ACK. Upstream CHPP ignores the second one once its
+                    // own reset has completed.
+                    return acts;
+                }
                 self.state = State::Open;
                 self.rx_seq = f.seq.wrapping_add(1);
                 // Adopt the peer's expectation rather than assuming our own:
@@ -156,6 +174,12 @@ impl Link {
                 return acts;
             }
             _ => {}
+        }
+
+        // Upstream discards ordinary packets until the reset handshake has
+        // completed. In particular, they cannot open an application service.
+        if self.state != State::Open {
+            return acts;
         }
 
         // An out-of-order report tells us what the peer actually wants next,
@@ -172,7 +196,14 @@ impl Link {
         // Out-of-order: do not consume the payload, and re-state what we want.
         // The capture shows this happening routinely rather than exceptionally.
         if f.seq != self.rx_seq {
-            acts.push(Action::Send(self.frame(0, ATTR_NONE | ERR_ORDER, &[])));
+            let code = if f.seq == self.rx_seq.wrapping_sub(1) {
+                // The previous ACK was lost. Re-ACK a duplicate without
+                // delivering its payload twice.
+                ATTR_NONE | ERR_NONE
+            } else {
+                ATTR_NONE | ERR_ORDER
+            };
+            acts.push(Action::Send(self.empty_frame(code)));
             return acts;
         }
 
@@ -182,7 +213,7 @@ impl Link {
             acts.push(Action::Deliver(std::mem::take(&mut self.rx_acc)));
         }
         // Acknowledge by advertising the new expectation.
-        acts.push(Action::Send(self.frame(0, ATTR_NONE | ERR_NONE, &[])));
+        acts.push(Action::Send(self.empty_frame(ATTR_NONE | ERR_NONE)));
         acts
     }
 }

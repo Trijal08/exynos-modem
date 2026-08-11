@@ -94,10 +94,7 @@ impl<'a> Iterator for ChppIter<'a> {
     fn next(&mut self) -> Option<ChppFrame<'a>> {
         loop {
             let rest = self.buf.get(self.pos..)?;
-            let at = rest
-                .windows(2)
-                .position(|w| w == CHPP_PREAMBLE)?
-                + self.pos;
+            let at = rest.windows(2).position(|w| w == CHPP_PREAMBLE)? + self.pos;
             let hdr = at + 2;
             let body = hdr + CHPP_HDR;
             if body > self.buf.len() {
@@ -180,6 +177,11 @@ pub fn chpp_encode(f: &ChppFrame<'_>) -> Vec<u8> {
 /// has run -- sending to it beforehand is silently ignored.
 pub const CHPP_HANDLE_DISCOVERY: u8 = 0x0F;
 pub const CHPP_DISCOVERY_DISCOVER_ALL: u16 = 0x0001;
+/// Basic CHPP timesync service and its timestamp command.
+pub const CHPP_HANDLE_TIMESYNC: u8 = 2;
+pub const CHPP_TIMESYNC_GET_TIME: u16 = 1;
+/// Negotiated-service open command, sent before the first BETP record.
+pub const CHPP_SERVICE_OPEN: u16 = 0;
 
 /// Build a bare application request: header only, no payload.
 pub fn app_request(handle: u8, command: u16) -> Vec<u8> {
@@ -352,8 +354,7 @@ pub fn betp_encode_tx(records: &[(u16, u16, &[u8])]) -> Vec<u8> {
 
 /// `SIRF_MSG_SSB_PS_QOS_REQ`, exactly as the stock daemon sends it.
 pub const MIDSID_PS_QOS_REQ: u16 = 0x0365;
-pub const PS_QOS_REQ_BYTES: [u8; 11] =
-    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0];
+pub const PS_QOS_REQ_BYTES: [u8; 11] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0x01, 0];
 
 /// `SIRF_MSG_POS_REQ`. The leading `u32` is `tbf`, the time between fixes in
 /// milliseconds; 0 stops the stream, which is the same message the daemon
@@ -383,7 +384,10 @@ pub fn pos_req_bytes(tbf_ms: u32) -> [u8; 13] {
 /// nothing here depends on knowing that.
 pub const SESSION_OPEN: [(u16, &[u8]); 5] = [
     (0xff84, &[0x00]),
-    (0x10de, &[0x00, 0x2f, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+    (
+        0x10de,
+        &[0x00, 0x2f, 0x60, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
+    ),
     // Placeholder: POS_REQ carries the caller's tbf, so session_open_batch()
     // substitutes pos_req_bytes() here rather than replaying a fixed rate.
     (MIDSID_POS_REQ, &[]),
@@ -467,12 +471,8 @@ impl Geodetic {
             return None;
         }
         let u16le = |o: usize| u16::from_le_bytes([data[o], data[o + 1]]);
-        let i32le = |o: usize| {
-            i32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
-        };
-        let u32le = |o: usize| {
-            u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]])
-        };
+        let i32le = |o: usize| i32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+        let u32le = |o: usize| u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
         let g = Geodetic {
             year: u16le(22),
             month: data[24],
@@ -538,7 +538,11 @@ fn nmea_wrap(body: &str) -> String {
 /// `ddmm.mmmm` plus hemisphere, the format NMEA insists on.
 fn dm(deg: f64, lat: bool) -> (String, char) {
     let hemi = if lat {
-        if deg < 0.0 { 'S' } else { 'N' }
+        if deg < 0.0 {
+            'S'
+        } else {
+            'N'
+        }
     } else if deg < 0.0 {
         'W'
     } else {
@@ -548,7 +552,10 @@ fn dm(deg: f64, lat: bool) -> (String, char) {
     let d = a.trunc();
     let m = (a - d) * 60.0;
     let width = if lat { 2 } else { 3 };
-    (format!("{:0width$}{:07.4}", d as u32, m, width = width), hemi)
+    (
+        format!("{:0width$}{:07.4}", d as u32, m, width = width),
+        hemi,
+    )
 }
 
 impl Geodetic {

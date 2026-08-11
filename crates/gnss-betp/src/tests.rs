@@ -107,7 +107,10 @@ fn synthetic_geodetic() -> Vec<u8> {
 #[test]
 fn geodetic_decodes_its_verified_fields() {
     let g = Geodetic::parse(&synthetic_geodetic()).unwrap();
-    assert_eq!((g.year, g.month, g.day, g.hour, g.minute), (2026, 8, 10, 16, 1));
+    assert_eq!(
+        (g.year, g.month, g.day, g.hour, g.minute),
+        (2026, 8, 10, 16, 1)
+    );
     assert_eq!(g.ms_in_minute, 23456);
     assert_eq!(g.leap_seconds, 18);
     assert!((g.lat_deg - 12.345_678_9).abs() < 1e-9);
@@ -150,11 +153,15 @@ fn nmea_sentences_are_well_formed() {
     let gga = g.to_gga();
     let rmc = g.to_rmc();
 
-    assert!(gga.starts_with("$GPGGA,160123.46,1220.7407,N,09845.9259,W,1,,10.6,534.1,M,47.6,M,,*"),
-            "got {gga}");
+    assert!(
+        gga.starts_with("$GPGGA,160123.46,1220.7407,N,09845.9259,W,1,,10.6,534.1,M,47.6,M,,*"),
+        "got {gga}"
+    );
     // 0.31 m/s is 0.6 knots.
-    assert!(rmc.starts_with("$GPRMC,160123.46,A,1220.7407,N,09845.9259,W,0.6,224.8,100826,,,A*"),
-            "got {rmc}");
+    assert!(
+        rmc.starts_with("$GPRMC,160123.46,A,1220.7407,N,09845.9259,W,0.6,224.8,100826,,,A*"),
+        "got {rmc}"
+    );
     for s in [&gga, &rmc] {
         assert!(s.ends_with("\r\n"), "sentences are CRLF terminated");
         assert!(nmea_checksum_ok(s), "bad checksum in {s:?}");
@@ -264,6 +271,7 @@ fn fragmented_datagrams_are_reassembled() {
 }
 
 mod link_tests {
+    use super::{hex, F_TX};
     use crate::link::*;
     use crate::*;
 
@@ -282,9 +290,16 @@ mod link_tests {
     #[test]
     fn open_sends_reset_and_completes_on_reset_ack() {
         let mut l = Link::new();
-        let Action::Send(bytes) = l.open() else { panic!() };
+        let Action::Send(bytes) = l.open() else {
+            panic!()
+        };
         assert_eq!(l.state(), State::Resetting);
         assert_eq!(attr(first_frame(&bytes).packet_code), ATTR_RESET);
+        assert_eq!(
+            bytes,
+            hex(F_TX),
+            "RESET must carry the captured transport configuration"
+        );
 
         let ack = chpp_encode(&ChppFrame {
             flags: 0,
@@ -297,18 +312,18 @@ mod link_tests {
         assert_eq!(l.state(), State::Open);
     }
 
-    /// A device-initiated RESET carries the sequence number it wants next, and
-    /// on this receiver that is 1, not 0. Answering with 0 earns ERR_ORDER and
-    /// then silence, so the acknowledgement has to adopt what was asked for.
+    /// RESET_ACK is sequence zero, and application payload must remain blocked
+    /// until the peer acknowledges that reset packet.
     #[test]
-    fn a_device_reset_is_answered_at_the_sequence_it_asked_for() {
+    fn a_device_reset_blocks_application_traffic_until_acknowledged() {
         let mut l = Link::new();
+        let config = hex("0100000000050100e803");
         let reset = chpp_encode(&ChppFrame {
             flags: 0,
             packet_code: ATTR_RESET,
             ack_seq: 1,
             seq: 0,
-            payload: &[],
+            payload: &config,
         });
 
         let acts = l.on_frame(&first_frame(&reset));
@@ -317,8 +332,32 @@ mod link_tests {
         };
         let ack = first_frame(&bytes);
         assert_eq!(attr(ack.packet_code), ATTR_RESET_ACK);
-        assert_eq!(ack.seq, 1, "must answer at the peer's expected sequence");
+        assert_eq!(ack.seq, 0, "RESET_ACK restarts the sequence space");
+        assert_eq!(
+            ack.payload, config,
+            "RESET_ACK must carry the local captured configuration"
+        );
+        assert_eq!(l.state(), State::Resetting);
+        assert!(l.send(b"too early").is_none());
+
+        let peer_ack = chpp_encode(&ChppFrame {
+            flags: 0,
+            packet_code: ATTR_RESET_ACK,
+            ack_seq: 1,
+            seq: 0,
+            payload: &config,
+        });
+        assert!(l.on_frame(&first_frame(&peer_ack)).is_empty());
         assert_eq!(l.state(), State::Open);
+
+        let Some(Action::Send(bytes)) = l.send(b"application") else {
+            panic!()
+        };
+        assert_eq!(
+            first_frame(&bytes).seq,
+            1,
+            "the first application packet adopts the peer's ackSeq"
+        );
     }
 
     #[test]
@@ -353,8 +392,10 @@ mod link_tests {
             payload: b"hello ",
         });
         let acts = l.on_frame(&first_frame(&a));
-        assert!(!acts.iter().any(|a| matches!(a, Action::Deliver(_))),
-                "an unfinished fragment must not be delivered");
+        assert!(
+            !acts.iter().any(|a| matches!(a, Action::Deliver(_))),
+            "an unfinished fragment must not be delivered"
+        );
 
         let b = chpp_encode(&ChppFrame {
             flags: 0,
@@ -387,7 +428,9 @@ mod link_tests {
         });
         let acts = l.on_frame(&first_frame(&bad));
         assert!(!acts.iter().any(|a| matches!(a, Action::Deliver(_))));
-        let Action::Send(reply) = &acts[0] else { panic!() };
+        let Action::Send(reply) = &acts[0] else {
+            panic!()
+        };
         assert_eq!(err(first_frame(reply).packet_code), ERR_ORDER);
 
         // The expected packet still lands afterwards, proving the out-of-order
@@ -416,8 +459,35 @@ mod link_tests {
             payload: b"x",
         });
         let acts = l.on_frame(&first_frame(&f));
-        let Action::Send(ack) = acts.last().unwrap() else { panic!() };
+        let Action::Send(ack) = acts.last().unwrap() else {
+            panic!()
+        };
         // ackSeq is the *next* expected, so receiving seq 1 acknowledges with 2.
+        assert_eq!(first_frame(ack).ack_seq, 2);
+        assert_eq!(first_frame(ack).seq, 0, "bare ACK does not consume seq");
+    }
+
+    #[test]
+    fn a_duplicate_payload_is_reacked_without_redelivery() {
+        let mut l = opened();
+        let f = chpp_encode(&ChppFrame {
+            flags: 0,
+            packet_code: 0,
+            ack_seq: 0,
+            seq: 1,
+            payload: b"once",
+        });
+        assert!(l
+            .on_frame(&first_frame(&f))
+            .iter()
+            .any(|a| matches!(a, Action::Deliver(d) if d == b"once")));
+
+        let acts = l.on_frame(&first_frame(&f));
+        assert!(!acts.iter().any(|a| matches!(a, Action::Deliver(_))));
+        let Action::Send(ack) = &acts[0] else {
+            panic!()
+        };
+        assert_eq!(err(first_frame(ack).packet_code), ERR_NONE);
         assert_eq!(first_frame(ack).ack_seq, 2);
     }
 }
@@ -439,7 +509,9 @@ fn a_reset_ack_adopts_the_peers_sequence_number() {
         payload: &[],
     });
     l.on_frame(&chpp_frames(&ack).next().unwrap());
-    let Some(Action::Send(next)) = l.send(b"x") else { panic!() };
+    let Some(Action::Send(next)) = l.send(b"x") else {
+        panic!()
+    };
     assert_eq!(chpp_frames(&next).next().unwrap().seq, 1);
 }
 
