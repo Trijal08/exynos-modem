@@ -9,7 +9,7 @@
 //! stock daemon stopped, or `/dev/gnss0` on mainline. Android is the faster
 //! loop, because the receiver there is already codeloaded.
 //!
-//!   chpp-probe /dev/gnss_ipc 30
+//!   chpp_probe /dev/gnss_ipc 30
 //!
 //! A fix is not needed to call this a success. What is being tested is whether
 //! the receiver starts *sending on its own*; position records with no valid
@@ -54,7 +54,13 @@ fn replay_dump_channel(path: &str, dev: &mut std::fs::File) -> std::io::Result<(
                 "truncated dump-replay record",
             ));
         }
-        dev.write_all(&raw[off..off + len])?;
+        let written = dev.write(&raw[off..off + len])?;
+        if written != len {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                format!("short dump-channel write: {written} of {len} bytes"),
+            ));
+        }
         off += len;
         records += 1;
         bytes += len;
@@ -63,8 +69,8 @@ fn replay_dump_channel(path: &str, dev: &mut std::fs::File) -> std::io::Result<(
     Ok((records, bytes))
 }
 
-fn open_and_drain_dump_channel() -> std::io::Result<std::fs::File> {
-    let path = std::env::var("GNSS_DUMP_DEVICE").unwrap_or_else(|_| "/dev/gnss_dump0".into());
+fn open_and_drain_dump_channel(default_path: &str) -> std::io::Result<std::fs::File> {
+    let path = std::env::var("GNSS_DUMP_DEVICE").unwrap_or_else(|_| default_path.into());
     let dev = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -137,7 +143,12 @@ fn main() {
         .unwrap_or_else(|e| panic!("open {path}: {e}"));
     let fd = dev.as_raw_fd();
     println!("opened {path}");
-    let mut dump_dev = match open_and_drain_dump_channel() {
+    let default_dump = if path == "/dev/gnss_ipc" {
+        "/dev/gnss_dump"
+    } else {
+        "/dev/gnss_dump0"
+    };
+    let mut dump_dev = match open_and_drain_dump_channel(default_dump) {
         Ok(dev) => Some(dev),
         Err(e) => {
             eprintln!("warning: cannot drain GNSS dump channel: {e}");

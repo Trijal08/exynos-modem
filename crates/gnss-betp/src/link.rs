@@ -189,6 +189,7 @@ impl Link {
             && self.reset_ack_pending
             && attr(f.packet_code) == ATTR_NONE
             && err(f.packet_code) == ERR_NONE
+            && f.ack_seq == 1
             && f.payload.is_empty()
         {
             self.state = State::Open;

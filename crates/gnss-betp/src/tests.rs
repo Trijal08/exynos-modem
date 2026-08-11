@@ -341,6 +341,16 @@ mod link_tests {
         assert_eq!(l.state(), State::Resetting);
         assert!(l.send(b"too early").is_none());
 
+        let stale_ack = chpp_encode(&ChppFrame {
+            flags: 0,
+            packet_code: ATTR_NONE,
+            ack_seq: 0,
+            seq: 0,
+            payload: &[],
+        });
+        assert!(l.on_frame(&first_frame(&stale_ack)).is_empty());
+        assert_eq!(l.state(), State::Resetting);
+
         let peer_ack = chpp_encode(&ChppFrame {
             flags: 0,
             packet_code: ATTR_NONE,
