@@ -23,8 +23,9 @@ use gnss_betp::*;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -80,6 +81,38 @@ struct DumpChannel {
     capture_path: String,
     reads: Arc<AtomicUsize>,
     bytes: Arc<AtomicUsize>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<DumpDrainResult>>,
+}
+
+#[derive(Default)]
+struct DumpDrainResult {
+    capture_error: Option<String>,
+    read_error: Option<String>,
+}
+
+impl DumpChannel {
+    fn finish(mut self) {
+        self.stop.store(true, Ordering::Release);
+        let result = self.thread.take().expect("dump drain thread exists").join();
+        println!(
+            "dump channel: {} bytes in {} reads -> {}",
+            self.bytes.load(Ordering::Relaxed),
+            self.reads.load(Ordering::Relaxed),
+            self.capture_path
+        );
+        match result {
+            Ok(result) => {
+                if let Some(e) = result.capture_error {
+                    eprintln!("warning: GNSS dump capture is incomplete: {e}");
+                }
+                if let Some(e) = result.read_error {
+                    eprintln!("warning: GNSS dump drain stopped on a read error: {e}");
+                }
+            }
+            Err(_) => eprintln!("warning: GNSS dump drain thread panicked"),
+        }
+    }
 }
 
 fn open_and_drain_dump_channel(default_path: &str) -> std::io::Result<DumpChannel> {
@@ -100,23 +133,49 @@ fn open_and_drain_dump_channel(default_path: &str) -> std::io::Result<DumpChanne
     };
     let reads = Arc::new(AtomicUsize::new(0));
     let bytes = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
     let thread_reads = Arc::clone(&reads);
     let thread_bytes = Arc::clone(&bytes);
-    std::thread::spawn(move || {
+    let thread_stop = Arc::clone(&stop);
+    let thread = std::thread::spawn(move || {
+        let mut result = DumpDrainResult::default();
+        let mut stop_deadline = None;
         let mut buf = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut buf) {
-            if n == 0 {
+        loop {
+            if thread_stop.load(Ordering::Acquire) && stop_deadline.is_none() {
+                // Drain data already queued at the probe deadline, but do not
+                // wait forever if an active receiver keeps logging.
+                stop_deadline = Some(Instant::now() + Duration::from_millis(100));
+            }
+            if stop_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                 break;
             }
-            if let Some(file) = &mut capture {
-                if let Err(e) = file.write_all(&buf[..n]) {
-                    eprintln!("warning: GNSS dump capture stopped: {e}");
-                    capture = None;
+            if !poll_in(reader.as_raw_fd(), 20) {
+                if stop_deadline.is_some() {
+                    break;
+                }
+                continue;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if let Some(file) = &mut capture {
+                        if let Err(e) = file.write_all(&buf[..n]) {
+                            result.capture_error = Some(e.to_string());
+                            capture = None;
+                        }
+                    }
+                    thread_reads.fetch_add(1, Ordering::Relaxed);
+                    thread_bytes.fetch_add(n, Ordering::Relaxed);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    result.read_error = Some(e.to_string());
+                    break;
                 }
             }
-            thread_reads.fetch_add(1, Ordering::Relaxed);
-            thread_bytes.fetch_add(n, Ordering::Relaxed);
         }
+        result
     });
     println!("draining {path} -> {capture_path}");
     Ok(DumpChannel {
@@ -124,6 +183,8 @@ fn open_and_drain_dump_channel(default_path: &str) -> std::io::Result<DumpChanne
         capture_path,
         reads,
         bytes,
+        stop,
+        thread: Some(thread),
     })
 }
 
@@ -477,13 +538,8 @@ fn main() {
     let _ = std::fs::write(&dump, &acc);
     println!("\nraw {} bytes -> {dump}", acc.len());
     println!("CHPP TX -> {tx_dump}");
-    if let Some(dump) = &dump_dev {
-        println!(
-            "dump channel: {} bytes in {} reads -> {}",
-            dump.bytes.load(Ordering::Relaxed),
-            dump.reads.load(Ordering::Relaxed),
-            dump.capture_path
-        );
+    if let Some(dump) = dump_dev.take() {
+        dump.finish();
     }
     println!("{} CHPP frames, link {:?}", handled, link.state());
     println!("{positions} position records");
