@@ -123,6 +123,28 @@ struct Boot {
 }
 
 impl Boot {
+    /// Discard replies already queued on the channel.
+    ///
+    /// Every command here reads back the reply it expects, so a run that dies
+    /// part-way leaves one behind.  The next run then reads *that* as the
+    /// answer to its first command and is one reply out of step for good,
+    /// failing on a mismatched opcode rather than on anything real -- and
+    /// failing that way leaves another stale reply, so it never recovers on
+    /// its own.  Start from a known-empty channel instead.
+    fn drain(&mut self) {
+        let mut buf = [0u8; 256];
+        while poll_in(self.dev.as_raw_fd(), 0).unwrap_or(false) {
+            match self.dev.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    if self.verbose {
+                        eprintln!("  ** discarded stale reply: {:02x?}", &buf[..n]);
+                    }
+                }
+                _ => break,
+            }
+        }
+    }
+
     /// Read one reply, or time out.  The stock daemon reads with a 256-byte
     /// buffer on a thread of its own; one channel message arrives per read.
     fn read_reply(&mut self, ms: i32) -> io::Result<Reply> {
@@ -334,6 +356,7 @@ fn run() -> io::Result<()> {
         dev,
         verbose: args.verbose,
     };
+    boot.drain();
 
     // INIT three times, as the stock daemon does; the last reply is the one
     // whose state decides the path.

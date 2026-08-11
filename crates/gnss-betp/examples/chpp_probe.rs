@@ -135,7 +135,10 @@ fn main() {
             }
         }
 
-        if !sent_start && discovered {
+        // CHPP_NO_SETUP isolates the setup records from everything below them:
+        // reset and discovery alone, so a following run says whether the
+        // receiver was left responsive.
+        if !sent_start && discovered && std::env::var_os("CHPP_NO_SETUP").is_none() {
             sent_start = true;
             // Two messages are enough in theory, but the stock daemon sends a
             // short run of setup records first and the receiver evidently
@@ -178,7 +181,12 @@ fn main() {
         }
     }
 
-    println!("\n{} CHPP frames, link {:?}", handled, link.state());
+    // Keep the raw stream: when framing finds nothing, the question is
+    // whether the device said nothing or whether we are misreading it.
+    let dump = std::env::var("CHPP_DUMP").unwrap_or_else(|_| "/tmp/probe-rx.bin".into());
+    let _ = std::fs::write(&dump, &acc);
+    println!("\nraw {} bytes -> {dump}", acc.len());
+    println!("{} CHPP frames, link {:?}", handled, link.state());
     println!("{positions} position records");
     if records.is_empty() {
         println!("no BETP records: the receiver said nothing");
