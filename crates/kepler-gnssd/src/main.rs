@@ -32,6 +32,7 @@ const DEFAULT_SOCKET: &str = "/run/gnss-share.sock";
 const DEFAULT_PROLOGUE: &str = "/etc/kepler-gnssd/session-prologue.bin";
 const DEFAULT_GROUP: &str = "geoclue";
 const MAX_CLIENT_BACKLOG: usize = 16 * 1024;
+const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 const USAGE: &str = "\
 kepler-gnssd -- serve Samsung KEPLER GNSS positions as NMEA
@@ -267,6 +268,7 @@ fn timeout_ms(deadline: Option<Instant>) -> i32 {
 struct Peer {
     stream: UnixStream,
     output: VecDeque<u8>,
+    read_open: bool,
     doomed: bool,
 }
 
@@ -278,6 +280,7 @@ fn accept_all(listener: &UnixListener, peers: &mut Vec<Peer>, verbose: bool) -> 
                 peers.push(Peer {
                     stream,
                     output: VecDeque::new(),
+                    read_open: true,
                     doomed: false,
                 });
                 if verbose {
@@ -295,16 +298,19 @@ fn accept_all(listener: &UnixListener, peers: &mut Vec<Peer>, verbose: bool) -> 
 }
 
 fn service_peer(peer: &mut Peer, revents: libc::c_short) {
-    if revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+    if revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
         peer.doomed = true;
         return;
     }
-    if revents & libc::POLLIN != 0 {
+    if peer.read_open && revents & libc::POLLIN != 0 {
         let mut discard = [0u8; 128];
         loop {
             match peer.stream.read(&mut discard) {
                 Ok(0) => {
-                    peer.doomed = true;
+                    // NMEA is a one-way stream. A client may close only its
+                    // write half (for example `socat` after stdin reaches EOF)
+                    // and continue reading fixes from the other half.
+                    peer.read_open = false;
                     break;
                 }
                 Ok(_) => continue,
@@ -328,6 +334,9 @@ fn service_peer(peer: &mut Peer, revents: libc::c_short) {
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => peer.doomed = true,
         }
+    }
+    if revents & libc::POLLHUP != 0 {
+        peer.doomed = true;
     }
 }
 
@@ -530,7 +539,10 @@ impl DumpDrain {
 
     fn finish(mut self) -> io::Result<DumpSummary> {
         self.stop.store(true, Ordering::Release);
-        match self.handle.take().unwrap().join() {
+        let Some(handle) = self.handle.take() else {
+            return Err(io::Error::other("dump drain already stopped"));
+        };
+        match handle.join() {
             Ok(result) => result,
             Err(_) => Err(io::Error::other("dump drain thread panicked")),
         }
@@ -600,6 +612,105 @@ fn dump_summary(summary: &DumpSummary) {
     }
 }
 
+fn run_loop(
+    args: &Args,
+    listener: &UnixListener,
+    chpp: &mut File,
+    dump_drain: &mut DumpDrain,
+    protocol: &mut Protocol,
+    chpp_decoder: &mut ChppDecoder,
+    peers: &mut Vec<Peer>,
+) -> io::Result<()> {
+    let mut was_ready = protocol.is_ready();
+    let mut setup_deadline = (!was_ready).then(|| Instant::now() + SETUP_TIMEOUT);
+    while !STOP.load(Ordering::Acquire) {
+        dump_drain.check()?;
+        let now = Instant::now();
+        handle_output(protocol.tick(now), chpp, peers, args.verbose)?;
+        let ready = protocol.is_ready();
+        if ready {
+            setup_deadline = None;
+        } else if was_ready {
+            setup_deadline = Some(now + SETUP_TIMEOUT);
+        }
+        was_ready = ready;
+        if setup_deadline.is_some_and(|deadline| deadline <= now) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "CHPP/BETP setup did not complete within 30 seconds",
+            ));
+        }
+
+        let mut fds = Vec::with_capacity(2 + peers.len());
+        fds.push(pollfd(chpp.as_raw_fd(), libc::POLLIN));
+        fds.push(pollfd(listener.as_raw_fd(), libc::POLLIN));
+        for peer in peers.iter() {
+            let mut events = 0;
+            if peer.read_open {
+                events |= libc::POLLIN;
+            }
+            if !peer.output.is_empty() {
+                events |= libc::POLLOUT;
+            }
+            fds.push(pollfd(peer.stream.as_raw_fd(), events));
+        }
+        let polled_peers = peers.len();
+        let deadline = [protocol.next_deadline(), setup_deadline]
+            .into_iter()
+            .flatten()
+            .min();
+        let rc = unsafe {
+            libc::poll(
+                fds.as_mut_ptr(),
+                fds.len() as libc::nfds_t,
+                timeout_ms(deadline),
+            )
+        };
+        if rc < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+
+        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::BrokenPipe,
+                "CHPP channel failed",
+            ));
+        }
+        if fds[0].revents & libc::POLLIN != 0 {
+            read_chpp(chpp, chpp_decoder, protocol, peers, args.verbose)?;
+        }
+        let wanted_before = args.always_on || !peers.is_empty();
+        if fds[1].revents & libc::POLLIN != 0 {
+            accept_all(listener, peers, args.verbose)?;
+        }
+        for i in 0..polled_peers {
+            service_peer(&mut peers[i], fds[2 + i].revents);
+        }
+        let old_len = peers.len();
+        peers.retain(|peer| !peer.doomed);
+        if args.verbose && peers.len() != old_len {
+            eprintln!(
+                "kepler-gnssd: NMEA client disconnected ({} total)",
+                peers.len()
+            );
+        }
+        let wanted_after = args.always_on || !peers.is_empty();
+        if wanted_before != wanted_after {
+            handle_output(
+                protocol.set_wanted(wanted_after, Instant::now()),
+                chpp,
+                peers,
+                args.verbose,
+            )?;
+        }
+    }
+    Ok(())
+}
+
 fn run(args: Args) -> io::Result<()> {
     let raw = std::fs::read(&args.prologue)?;
     let prologue = parse_prologue(&raw).map_err(|e| {
@@ -632,93 +743,40 @@ fn run(args: Args) -> io::Result<()> {
         )?;
     }
 
-    while !STOP.load(Ordering::Acquire) {
-        dump_drain.check()?;
-        handle_output(
-            protocol.tick(Instant::now()),
-            &mut chpp,
-            &mut peers,
-            args.verbose,
-        )?;
-
-        let mut fds = Vec::with_capacity(2 + peers.len());
-        fds.push(pollfd(chpp.as_raw_fd(), libc::POLLIN));
-        fds.push(pollfd(listener.as_raw_fd(), libc::POLLIN));
-        for peer in &peers {
-            let mut events = libc::POLLIN;
-            if !peer.output.is_empty() {
-                events |= libc::POLLOUT;
-            }
-            fds.push(pollfd(peer.stream.as_raw_fd(), events));
-        }
-        let polled_peers = peers.len();
-        let rc = unsafe {
-            libc::poll(
-                fds.as_mut_ptr(),
-                fds.len() as libc::nfds_t,
-                timeout_ms(protocol.next_deadline()),
-            )
-        };
-        if rc < 0 {
-            let e = io::Error::last_os_error();
-            if e.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(e);
-        }
-
-        if fds[0].revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "CHPP channel failed",
-            ));
-        }
-        if fds[0].revents & libc::POLLIN != 0 {
-            read_chpp(
-                &mut chpp,
-                &mut chpp_decoder,
-                &mut protocol,
-                &mut peers,
-                args.verbose,
-            )?;
-        }
-        let wanted_before = args.always_on || !peers.is_empty();
-        if fds[1].revents & libc::POLLIN != 0 {
-            accept_all(&listener, &mut peers, args.verbose)?;
-        }
-        for i in 0..polled_peers {
-            service_peer(&mut peers[i], fds[2 + i].revents);
-        }
-        let old_len = peers.len();
-        peers.retain(|peer| !peer.doomed);
-        if args.verbose && peers.len() != old_len {
-            eprintln!(
-                "kepler-gnssd: NMEA client disconnected ({} total)",
-                peers.len()
-            );
-        }
-        let wanted_after = args.always_on || !peers.is_empty();
-        if wanted_before != wanted_after {
-            handle_output(
-                protocol.set_wanted(wanted_after, Instant::now()),
-                &mut chpp,
-                &mut peers,
-                args.verbose,
-            )?;
-        }
-    }
+    let loop_result = run_loop(
+        &args,
+        &listener,
+        &mut chpp,
+        &mut dump_drain,
+        &mut protocol,
+        &mut chpp_decoder,
+        &mut peers,
+    );
 
     // POS_REQ(tbf=0) is the application close. Keep the descriptors alive for
     // a short grace period after the write so the kernel completes the SPI
     // transaction before process teardown.
-    handle_output(
+    let stop_result = handle_output(
         protocol.stop(Instant::now()),
         &mut chpp,
         &mut peers,
         args.verbose,
-    )?;
+    );
     std::thread::sleep(Duration::from_millis(200));
-    let summary = dump_drain.finish()?;
+    let dump_result = dump_drain.finish();
+
+    if let Err(primary) = loop_result {
+        if let Err(cleanup) = stop_result {
+            eprintln!("kepler-gnssd: navigation-stop cleanup failed: {cleanup}");
+        }
+        if let Err(cleanup) = dump_result {
+            eprintln!("kepler-gnssd: dump cleanup failed: {cleanup}");
+        }
+        return Err(primary);
+    }
+
+    stop_result?;
+    let summary = dump_result?;
     if args.verbose || args.dump_log || args.dump_capture.is_some() {
         dump_summary(&summary);
     }
@@ -749,5 +807,30 @@ mod tests {
         assert_eq!(timeout_ms(None), 1_000);
         assert!(timeout_ms(Some(Instant::now() + Duration::from_secs(10))) <= 1_000);
         assert_eq!(timeout_ms(Some(Instant::now())), 0);
+    }
+
+    #[test]
+    fn client_write_half_close_keeps_the_nmea_subscriber() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut peer = Peer {
+            stream: server,
+            output: VecDeque::new(),
+            read_open: true,
+            doomed: false,
+        };
+
+        client.shutdown(std::net::Shutdown::Write).unwrap();
+        let revents = poll_revents(peer.stream.as_raw_fd(), 0).unwrap();
+        assert_ne!(revents & libc::POLLIN, 0);
+        service_peer(&mut peer, revents);
+        assert!(!peer.doomed);
+        assert!(!peer.read_open);
+
+        peer.output.extend(b"$GPRMC,test\r\n");
+        service_peer(&mut peer, libc::POLLOUT);
+        let mut got = [0u8; 13];
+        client.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"$GPRMC,test\r\n");
     }
 }

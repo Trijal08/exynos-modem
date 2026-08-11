@@ -143,7 +143,6 @@ impl Protocol {
         }
     }
 
-    #[cfg(test)]
     pub fn is_ready(&self) -> bool {
         self.phase == Phase::Ready
     }
@@ -317,6 +316,8 @@ impl Protocol {
         match self.phase {
             Phase::Discovery { sent, responses }
                 if app.handle == CHPP_HANDLE_DISCOVERY
+                    && app.msg_type == 1
+                    && app.error == 0
                     && app.command == CHPP_DISCOVERY_DISCOVER_ALL =>
             {
                 self.phase = Phase::Discovery {
@@ -327,6 +328,7 @@ impl Protocol {
             Phase::WaitTimesync
                 if app.handle == CHPP_HANDLE_TIMESYNC
                     && app.msg_type == 1
+                    && app.error == 0
                     && app.command == CHPP_TIMESYNC_GET_TIME =>
             {
                 self.phase = Phase::SendServiceOpen;
@@ -427,6 +429,34 @@ mod tests {
         assert_eq!(parse_prologue(&raw).unwrap(), prologue());
         raw[0] ^= 1;
         assert!(parse_prologue(&raw).unwrap_err().contains("wrong prologue"));
+    }
+
+    #[test]
+    fn setup_error_responses_do_not_advance_the_session() {
+        let now = Instant::now();
+        let mut protocol = Protocol::new(prologue(), 1_000);
+        let mut out = Output::default();
+
+        protocol.phase = Phase::Discovery {
+            sent: 1,
+            responses: 0,
+        };
+        let mut error = response(CHPP_HANDLE_DISCOVERY, CHPP_DISCOVERY_DISCOVER_ALL);
+        error[3] = 1;
+        protocol.on_datagram(&error, now, &mut out);
+        assert_eq!(
+            protocol.phase,
+            Phase::Discovery {
+                sent: 1,
+                responses: 0
+            }
+        );
+
+        protocol.phase = Phase::WaitTimesync;
+        let mut error = response(CHPP_HANDLE_TIMESYNC, CHPP_TIMESYNC_GET_TIME);
+        error[3] = 1;
+        protocol.on_datagram(&error, now, &mut out);
+        assert_eq!(protocol.phase, Phase::WaitTimesync);
     }
 
     #[test]
