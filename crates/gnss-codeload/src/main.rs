@@ -78,8 +78,8 @@ const BLC_POLL: [(u32, u32); 3] = [(0x0024_0000, 0), (0x0023_0000, 0), (0x0023_0
 /// These are window/header-block offsets, not offsets in `kepler.bin` (where
 /// the corresponding bytes are four bytes later).  The values come from a
 /// downstream `IOCTL_READ_GNSS_IMAGE` readback made after stock codeload with
-/// the Pixel 9a `gps.cfg`.  Checking the file's original byte makes this fail
-/// closed if a future firmware changes the header layout.
+/// the Pixel 9a `gps.cfg`.  Complete input and output hashes below make this
+/// fail closed if a future firmware changes any part of the header layout.
 const TEGU_HEADER_PATCH: &[(usize, u8, u8)] = &[
     (0x00c, 0x00, 0x01),
     (0x00d, 0x00, 0x80),
@@ -109,6 +109,11 @@ const TEGU_HEADER_PATCH: &[(usize, u8, u8)] = &[
     (0x38c, 0x00, 0x01),
 ];
 
+const TEGU_HEADER_LEN: usize = 912;
+/// FNV-1a over the complete known input header and stock staged header.
+const TEGU_HEADER_INPUT_FNV64: u64 = 0x130d_19c4_9b54_df0e;
+const TEGU_HEADER_STAGED_FNV64: u64 = 0x4b22_85df_989b_80c9;
+
 /// `INIT` reply `payload[0]`.
 const STATE_OFF: u8 = 0;
 const STATE_RUNNING: u8 = 1;
@@ -122,19 +127,33 @@ fn err<E: std::fmt::Display>(msg: E) -> io::Error {
     io::Error::new(io::ErrorKind::Other, msg.to_string())
 }
 
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(*byte)).wrapping_mul(0x0000_0100_0000_01b3)
+    })
+}
+
 fn patch_tegu_header(header: &mut [u8]) -> io::Result<()> {
+    if header.len() != TEGU_HEADER_LEN || fnv1a64(header) != TEGU_HEADER_INPUT_FNV64 {
+        return Err(err(format!(
+            "unsupported firmware header ({} bytes, hash {:#018x})",
+            header.len(),
+            fnv1a64(header)
+        )));
+    }
+
     for &(offset, expected, patched) in TEGU_HEADER_PATCH {
-        let Some(byte) = header.get_mut(offset) else {
-            return Err(err(format!(
-                "firmware header is too short for tegu patch at {offset:#x}"
-            )));
-        };
+        let byte = &mut header[offset];
         if *byte != expected {
             return Err(err(format!(
                 "firmware header byte {offset:#x} is {byte:#04x}, expected {expected:#04x}"
             )));
         }
         *byte = patched;
+    }
+
+    if fnv1a64(header) != TEGU_HEADER_STAGED_FNV64 {
+        return Err(err("patched firmware header does not match stock readback"));
     }
     Ok(())
 }
@@ -398,6 +417,12 @@ fn run() -> io::Result<()> {
         fw.len()
     );
 
+    // Validate the complete known header and construct the stock second-stage
+    // block before opening either device. An unsupported image must not leave
+    // a reset receiver or a partially loaded firmware behind.
+    let mut header = fw[4..4 + hdr_len].to_vec();
+    patch_tegu_header(&mut header)?;
+
     wait_for_cp(&args.cp_dev, Duration::from_secs(args.cp_wait))?;
 
     let dev = OpenOptions::new()
@@ -454,8 +479,6 @@ fn run() -> io::Result<()> {
     // is not what the stock stack leaves behind.
     boot.stage(&fw, 0)?;
     boot.load(0, fw.len() as u32)?;
-    let mut header = fw[4..4 + hdr_len].to_vec();
-    patch_tegu_header(&mut header)?;
     boot.stage(&header, 0)?;
     boot.load(4, hdr_len as u32)?;
 
@@ -484,6 +507,21 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn hex(s: &str) -> Vec<u8> {
+        let compact: Vec<_> = s.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
+        compact
+            .chunks_exact(2)
+            .map(|pair| {
+                let digit = |b: u8| match b {
+                    b'0'..=b'9' => b - b'0',
+                    b'a'..=b'f' => b - b'a' + 10,
+                    _ => panic!("non-hex digit"),
+                };
+                (digit(pair[0]) << 4) | digit(pair[1])
+            })
+            .collect()
+    }
 
     // Every expected value below is the literal payload of a write() or read()
     // in the 2026-08-10 capture of the stock gnssd (docs/subsystems/gps.md).
@@ -533,22 +571,20 @@ mod tests {
 
     #[test]
     fn tegu_header_patch_matches_the_stock_window_readback() {
-        let mut header = vec![0u8; 912];
-        for &(offset, expected, _) in TEGU_HEADER_PATCH {
-            header[offset] = expected;
-        }
+        let mut header = hex(include_str!("../testdata/tegu-header.hex"));
+        assert_eq!(header.len(), TEGU_HEADER_LEN);
+        assert_eq!(fnv1a64(&header), TEGU_HEADER_INPUT_FNV64);
 
         patch_tegu_header(&mut header).unwrap();
 
-        for &(offset, _, patched) in TEGU_HEADER_PATCH {
-            assert_eq!(header[offset], patched, "header offset {offset:#x}");
-        }
+        assert_eq!(fnv1a64(&header), TEGU_HEADER_STAGED_FNV64);
         assert_eq!(TEGU_HEADER_PATCH.len(), 26);
     }
 
     #[test]
     fn tegu_header_patch_rejects_an_unknown_header() {
-        let mut header = vec![0u8; 912];
+        let mut header = hex(include_str!("../testdata/tegu-header.hex"));
+        header[0x100] ^= 1;
         assert!(patch_tegu_header(&mut header).is_err());
     }
 
