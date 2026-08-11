@@ -127,7 +127,15 @@ impl Link {
         match attr(f.packet_code) {
             ATTR_RESET => {
                 // The device can reset us too; answer and start over.
-                self.tx_seq = 0;
+                //
+                // Adopt its expectation rather than assuming our own, for the
+                // same reason the RESET_ACK arm does: the peer's ackSeq is the
+                // sequence number it wants next, and it is not necessarily
+                // zero. Assuming zero here is not visible as a bad frame --
+                // the device answers ERR_ORDER and then stops talking
+                // altogether, which reads as dead hardware rather than as a
+                // numbering disagreement.
+                self.tx_seq = f.ack_seq;
                 self.rx_seq = f.seq.wrapping_add(1);
                 self.rx_acc.clear();
                 self.state = State::Open;

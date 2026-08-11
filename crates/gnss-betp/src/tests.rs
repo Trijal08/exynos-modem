@@ -297,6 +297,30 @@ mod link_tests {
         assert_eq!(l.state(), State::Open);
     }
 
+    /// A device-initiated RESET carries the sequence number it wants next, and
+    /// on this receiver that is 1, not 0. Answering with 0 earns ERR_ORDER and
+    /// then silence, so the acknowledgement has to adopt what was asked for.
+    #[test]
+    fn a_device_reset_is_answered_at_the_sequence_it_asked_for() {
+        let mut l = Link::new();
+        let reset = chpp_encode(&ChppFrame {
+            flags: 0,
+            packet_code: ATTR_RESET,
+            ack_seq: 1,
+            seq: 0,
+            payload: &[],
+        });
+
+        let acts = l.on_frame(&first_frame(&reset));
+        let Some(Action::Send(bytes)) = acts.into_iter().next() else {
+            panic!("a device RESET must be acknowledged")
+        };
+        let ack = first_frame(&bytes);
+        assert_eq!(attr(ack.packet_code), ATTR_RESET_ACK);
+        assert_eq!(ack.seq, 1, "must answer at the peer's expected sequence");
+        assert_eq!(l.state(), State::Open);
+    }
+
     #[test]
     fn nothing_is_sent_before_the_link_is_open() {
         let mut l = Link::new();
