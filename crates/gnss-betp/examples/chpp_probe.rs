@@ -3,7 +3,11 @@
 //! Opens the transport node, reproduces stock's CHPP discovery, timesync and
 //! BETP service-open handshake, optionally replays its six-record prologue,
 //! sends the captured five-record session-open batch, and reports what comes
-//! back. It also drains the receiver's diagnostic channel while it runs.
+//! back. It also drains and saves the receiver's diagnostic channel while it
+//! runs. Exact host TX, receiver RX and diagnostic bytes land in
+//! `/tmp/probe-tx.bin`, `/tmp/probe-rx.bin` and `/tmp/probe-gnss-dump.bin`;
+//! the corresponding `CHPP_TX_DUMP`, `CHPP_DUMP` and `GNSS_DUMP_CAPTURE`
+//! variables override those paths.
 //!
 //! Works on either side of the port: `/dev/gnss_ipc` under Android with the
 //! stock daemon stopped, or `/dev/gnss0` on mainline. Android is the faster
@@ -19,6 +23,8 @@ use gnss_betp::*;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::os::unix::io::AsRawFd;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -69,19 +75,64 @@ fn replay_dump_channel(path: &str, dev: &mut std::fs::File) -> std::io::Result<(
     Ok((records, bytes))
 }
 
-fn open_and_drain_dump_channel(default_path: &str) -> std::io::Result<std::fs::File> {
+struct DumpChannel {
+    dev: std::fs::File,
+    capture_path: String,
+    reads: Arc<AtomicUsize>,
+    bytes: Arc<AtomicUsize>,
+}
+
+fn open_and_drain_dump_channel(default_path: &str) -> std::io::Result<DumpChannel> {
     let path = std::env::var("GNSS_DUMP_DEVICE").unwrap_or_else(|_| default_path.into());
     let dev = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(&path)?;
     let mut reader = dev.try_clone()?;
+    let capture_path =
+        std::env::var("GNSS_DUMP_CAPTURE").unwrap_or_else(|_| "/tmp/probe-gnss-dump.bin".into());
+    let mut capture = match std::fs::File::create(&capture_path) {
+        Ok(file) => Some(file),
+        Err(e) => {
+            eprintln!("warning: cannot capture GNSS dump channel to {capture_path}: {e}");
+            None
+        }
+    };
+    let reads = Arc::new(AtomicUsize::new(0));
+    let bytes = Arc::new(AtomicUsize::new(0));
+    let thread_reads = Arc::clone(&reads);
+    let thread_bytes = Arc::clone(&bytes);
     std::thread::spawn(move || {
         let mut buf = [0u8; 4096];
-        while reader.read(&mut buf).is_ok_and(|n| n != 0) {}
+        while let Ok(n) = reader.read(&mut buf) {
+            if n == 0 {
+                break;
+            }
+            if let Some(file) = &mut capture {
+                if let Err(e) = file.write_all(&buf[..n]) {
+                    eprintln!("warning: GNSS dump capture stopped: {e}");
+                    capture = None;
+                }
+            }
+            thread_reads.fetch_add(1, Ordering::Relaxed);
+            thread_bytes.fetch_add(n, Ordering::Relaxed);
+        }
     });
-    println!("draining {path}");
-    Ok(dev)
+    println!("draining {path} -> {capture_path}");
+    Ok(DumpChannel {
+        dev,
+        capture_path,
+        reads,
+        bytes,
+    })
+}
+
+fn write_chpp(dev: &mut std::fs::File, capture: &mut std::fs::File, data: &[u8], what: &str) {
+    capture
+        .write_all(data)
+        .unwrap_or_else(|e| panic!("capture {what}: {e}"));
+    dev.write_all(data)
+        .unwrap_or_else(|e| panic!("write {what}: {e}"));
 }
 
 fn load_stock_prologue(path: &str) -> Vec<ReplayRecord> {
@@ -143,6 +194,9 @@ fn main() {
         .unwrap_or_else(|e| panic!("open {path}: {e}"));
     let fd = dev.as_raw_fd();
     println!("opened {path}");
+    let tx_dump = std::env::var("CHPP_TX_DUMP").unwrap_or_else(|_| "/tmp/probe-tx.bin".into());
+    let mut tx_capture = std::fs::File::create(&tx_dump)
+        .unwrap_or_else(|e| panic!("create CHPP TX capture {tx_dump}: {e}"));
     let default_dump = if path == "/dev/gnss_ipc" {
         "/dev/gnss_dump"
     } else {
@@ -158,7 +212,7 @@ fn main() {
 
     let mut link = Link::new();
     if let Action::Send(b) = link.open() {
-        dev.write_all(&b).expect("write RESET");
+        write_chpp(&mut dev, &mut tx_capture, &b, "RESET");
         println!("-> RESET ({} bytes)", b.len());
     }
 
@@ -300,7 +354,7 @@ fn main() {
                         && gnss_betp::link::err(reply.packet_code) == 0
                 });
                 if !(plain_ack && application_follow_up) {
-                    dev.write_all(&b).expect("write transport reply");
+                    write_chpp(&mut dev, &mut tx_capture, &b, "transport reply");
                 }
             }
 
@@ -319,7 +373,7 @@ fn main() {
                     let dump = dump_dev
                         .as_mut()
                         .unwrap_or_else(|| panic!("GNSS_DUMP_REPLAY requires a dump channel"));
-                    let (count, bytes) = replay_dump_channel(path, dump)
+                    let (count, bytes) = replay_dump_channel(path, &mut dump.dev)
                         .unwrap_or_else(|e| panic!("replay {path} on dump channel: {e}"));
                     println!("-> SGEE dump-channel replay ({count} writes, {bytes} B)");
                 }
@@ -336,7 +390,7 @@ fn main() {
             // Handle 16 is only addressable once discovery has assigned it.
             let dg = app_request(CHPP_HANDLE_DISCOVERY, CHPP_DISCOVERY_DISCOVER_ALL);
             if let Some(Action::Send(b)) = link.send(&dg) {
-                dev.write_all(&b).expect("write discovery");
+                write_chpp(&mut dev, &mut tx_capture, &b, "discovery");
                 println!("-> DISCOVER_ALL #{}", discoveries_sent);
             }
         }
@@ -345,7 +399,7 @@ fn main() {
             sent_timesync = true;
             let dg = app_request(CHPP_HANDLE_TIMESYNC, CHPP_TIMESYNC_GET_TIME);
             if let Some(Action::Send(b)) = link.send(&dg) {
-                dev.write_all(&b).expect("write TIMESYNC");
+                write_chpp(&mut dev, &mut tx_capture, &b, "TIMESYNC");
                 println!("-> TIMESYNC");
             }
         }
@@ -354,7 +408,7 @@ fn main() {
             sent_service_open = true;
             let dg = app_request(BETP_HANDLE, CHPP_SERVICE_OPEN);
             if let Some(Action::Send(b)) = link.send(&dg) {
-                dev.write_all(&b).expect("write BETP OPEN");
+                write_chpp(&mut dev, &mut tx_capture, &b, "BETP OPEN");
                 println!("-> BETP service OPEN");
             }
         }
@@ -385,7 +439,7 @@ fn main() {
                             .collect();
                         let dg = betp_encode_tx(&batch);
                         if let Some(Action::Send(b)) = link.send(&dg) {
-                            dev.write_all(&b).expect("write replay batch");
+                            write_chpp(&mut dev, &mut tx_capture, &b, "replay batch");
                             print!("-> replay batch:");
                             for (midsid, _, _) in &batch {
                                 print!(" {midsid:#06x}");
@@ -403,7 +457,7 @@ fn main() {
                 // not among them -- the stock daemon does not send it here.
                 let dg = session_open_batch(1000);
                 if let Some(Action::Send(b)) = link.send(&dg) {
-                    dev.write_all(&b).expect("write request");
+                    write_chpp(&mut dev, &mut tx_capture, &b, "session-open batch");
                     sent_start = true;
                     print!("-> session-open batch ({} B):", dg.len());
                     for (midsid, _) in SESSION_OPEN {
@@ -422,6 +476,15 @@ fn main() {
     let dump = std::env::var("CHPP_DUMP").unwrap_or_else(|_| "/tmp/probe-rx.bin".into());
     let _ = std::fs::write(&dump, &acc);
     println!("\nraw {} bytes -> {dump}", acc.len());
+    println!("CHPP TX -> {tx_dump}");
+    if let Some(dump) = &dump_dev {
+        println!(
+            "dump channel: {} bytes in {} reads -> {}",
+            dump.bytes.load(Ordering::Relaxed),
+            dump.reads.load(Ordering::Relaxed),
+            dump.capture_path
+        );
+    }
     println!("{} CHPP frames, link {:?}", handled, link.state());
     println!("{positions} position records");
     if records.is_empty() {
