@@ -363,8 +363,28 @@ impl Rfs {
                 } else {
                     let woff = e.woff;
                     let token = e.token;
+                    // Closing the sink flushes it before the rename below.
                     e.wfd = None;
-                    eprintln!("rfs:   write done fid={} ({} bytes to tmpfs)", fid, woff);
+                    // Publish here, not at RFS_CLOSE: the NV files are
+                    // implicitly open in downstream rfsd and the CP never
+                    // closes them, so a transfer ending is the only signal
+                    // that the image is complete. (It closed on CLOSE first,
+                    // and the .part files simply accumulated.)
+                    match nv_name(fid) {
+                        Some(name) => match self.store.commit(Kind::Efs, name) {
+                            Ok(path) => eprintln!(
+                                "rfs:   write done fid={} ({} bytes) -> {}",
+                                fid,
+                                woff,
+                                path.display()
+                            ),
+                            Err(e) => eprintln!(
+                                "rfs:   write done fid={} ({} bytes) but commit failed: {}",
+                                fid, woff, e
+                            ),
+                        },
+                        None => eprintln!("rfs:   write done fid={} ({} bytes)", fid, woff),
+                    }
                     self.op_status(token, fid, 0);
                 }
             }
@@ -375,18 +395,7 @@ impl Rfs {
                 }
                 let fid = le32(&f[8..]);
                 if (fid as usize) < MAXFID && self.files[fid as usize].used {
-                    // Publish a completed write before dropping the entry: the
-                    // rename is what makes the CP's image ours to serve back.
-                    let wrote = self.files[fid as usize].wfd.is_some();
                     self.files[fid as usize] = Fent::default();
-                    if wrote {
-                        if let Some(name) = nv_name(fid) {
-                            match self.store.commit(Kind::Efs, name) {
-                                Ok(p) => eprintln!("rfs: stored {} -> {}", name, p.display()),
-                                Err(e) => eprintln!("rfs: commit {}: {}", name, e),
-                            }
-                        }
-                    }
                 }
                 self.op_status(token, fid, 0);
             }
@@ -450,5 +459,61 @@ fn serve(mut rfs: Rfs) {
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
             Err(_) => break,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Kind;
+
+    fn frame(cmd: u16, token: u16, body: &[u8]) -> Vec<u8> {
+        let mut f = Vec::new();
+        f.extend(cmd.to_le_bytes());
+        f.extend(token.to_le_bytes());
+        f.extend((body.len() as u32).to_le_bytes());
+        f.extend(body);
+        f
+    }
+
+    /// The CP never closes the NV files -- they are implicitly open in
+    /// downstream rfsd -- so a completed transfer is the only signal that the
+    /// image is whole. Committing on RFS_CLOSE instead left .part files piling
+    /// up on the device while the CP's NV was silently discarded, exactly the
+    /// bug this whole change set exists to fix.
+    #[test]
+    fn a_write_is_committed_without_any_close() {
+        let root = std::env::temp_dir().join(format!("rfstest{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dev = std::fs::File::create(root.with_extension("dev")).unwrap();
+        let mut rfs = Rfs::new(dev, Store::new(root.clone()), false);
+
+        // IO_REQUEST: fid 1, offset 0, 4 bytes, type WRITE.
+        let mut body = Vec::new();
+        body.extend(1u32.to_le_bytes()); // fid
+        body.extend(0u32.to_le_bytes()); // off
+        body.extend(4u32.to_le_bytes()); // len
+        body.extend(IO_WRITE.to_le_bytes());
+        rfs.handle(&frame(RFS_IO_REQUEST, 7, &body));
+
+        // RFS_WRITE carries fid at 0xc and the chunk length at 0x10.
+        let mut w = Vec::new();
+        w.extend(0u32.to_le_bytes()); // pad to 0xc
+        w.extend(1u32.to_le_bytes()); // fid
+        w.extend(4u32.to_le_bytes()); // clen
+        w.extend(b"NVNV");
+        rfs.handle(&frame(RFS_WRITE, 7, &w));
+
+        let store = Store::new(root.clone());
+        let path = store
+            .read_path(Kind::Efs, "nv_normal.bin")
+            .expect("committed without a CLOSE");
+        assert_eq!(std::fs::read(&path).unwrap(), b"NVNV");
+        assert!(
+            !store.part(Kind::Efs, "nv_normal.bin").unwrap().exists(),
+            "the .part must be consumed by the rename"
+        );
+        std::fs::remove_dir_all(&root).ok();
+        std::fs::remove_file(root.with_extension("dev")).ok();
     }
 }
