@@ -4,9 +4,19 @@
 // the service is named by a pair of hashes rather than by a message id.
 //
 // The envelope below is reconstructed from the wire -- the stock daemon's own
-// traffic in research/re/smp_boot.strace (fd 11) -- not from an embedded
-// descriptor, so the field names are ours. The field numbers, wire types and
-// semantics are what stock sends and accepts.
+// traffic in research/re/smp_boot.strace (fd 11) -- so the field names are ours.
+// The field numbers, wire types and semantics are what stock sends and accepts.
+//
+// It is reconstructed because there is nothing to recover: unlike oem_ipc0 and
+// oem_ipc1, this envelope has no embedded FileDescriptorProto anywhere in the
+// vendor image. Searched with scripts/extract-protos.py, every hit dumped and
+// read: shared_modem_platform itself (14 descriptors, all gipc/services/* and
+// umi payloads), libmodem_svc_proto_legacy_soong.so (11, the oem_ipc1 schema),
+// libsit_oem_proto.so (16, the oem_ipc0 schema) and libmodem_ml_svc_proto.so
+// (1, the oem_ipc2 schema). None of the 42 declares a `fixed32` field, which
+// this envelope has two of, so it is not a protobuf message in any of them --
+// it is framed by hand around a protobuf payload. Do not re-search on a hunch;
+// re-search if a *new* vendor image ships a gipc/proto/ directory.
 //
 // The service payloads are the opposite: those ARE descriptor-derived, from
 // research/exynos-modem/gtemperature.proto (package gems.gtemperature), kept
