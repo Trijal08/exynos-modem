@@ -1,0 +1,33 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: property_message.proto
+// Descriptor offset: 0x2487c, size: 501 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+message PropertyReadRequest {
+  required string property = 1;
+}
+
+message PropertyReadResponse {
+  required string value = 1;
+}
+
+message PropertyWriteRequest {
+  required string property = 1;
+  required string value = 2;
+}
+
+message PropertyWriteResponse {
+}
+
+message PropertyMessage {
+  oneof Property {
+    PropertyReadRequest read_request = 1;
+    PropertyReadResponse read_response = 2;
+    PropertyWriteRequest write_request = 3;
+    PropertyWriteResponse write_response = 4;
+  }
+}

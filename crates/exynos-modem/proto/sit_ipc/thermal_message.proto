@@ -1,0 +1,51 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x380a0, size 938 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message ThermalRequest {
+  required sit_ipc_message.ThermalRequest.ThermalMitigationAction action = 1;
+  optional uint64 completion_window = 2;
+  required sit_ipc_message.ThermalRequest.ThermalMitigationDirection direction = 3;
+
+  enum ThermalMitigationAction {
+    NO_DATA_THROTTLING = 0;
+    DATA_THROTTLING_SECONDARY_CARRIER = 1;
+    DATA_THROTTLING_ANCHOR_CARRIER = 2;
+    DATA_THROTTLING_HOLD = 3;
+    DATA_THROTTLING = 4;
+    VOICE_ONLY = 5;
+    LIMITED_SERVICE = 6;
+  }
+
+  enum ThermalMitigationDirection {
+    HOLD = 0;
+    INCREASE = 1;
+    REDUCE = 2;
+  }
+}
+
+message ThermalResponse {
+  required bool accepted = 1;
+  optional sit_ipc_message.ThermalResponse.InternalError error = 2;
+
+  enum InternalError {
+    RADIO_OFFLINE = 0;
+    REQUEST_NOT_SUPPORTED = 1;
+    OP_NOT_ALLOWED_DURING_VOICE_CALL = 2;
+    SUBSCRIPTION_NOT_AVAILABLE = 3;
+    GENERIC_FAILURE = 4;
+    UNDEFINED_CMD = 5;
+  }
+}
+
+message ThermalMessage {
+  oneof ipc {
+    sit_ipc_message.ThermalRequest thermal_request = 1;
+    sit_ipc_message.ThermalResponse thermal_response = 2;
+  }
+}

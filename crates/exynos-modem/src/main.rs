@@ -27,6 +27,7 @@
 
 mod boot;
 mod chan;
+mod detail;
 mod gipc;
 mod oem;
 mod pb;

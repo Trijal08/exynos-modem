@@ -1,0 +1,30 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x35c14, size 395 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message RadioLinkConditionInd {
+  required uint32 slot_id = 1;
+  optional sit_ipc_message.RadioLinkConditionInd.RLD rld = 2;
+  optional sit_ipc_message.RadioLinkConditionInd.BlerInd bler_ind = 3;
+
+  message RLD {
+    required bool status = 1;
+    optional uint32 trigger_event_bitmask = 2;
+  }
+
+  message BlerInd {
+    required uint32 ul_bler_status = 1;
+    required uint32 dl_bler_status = 2;
+  }
+}
+
+message MchMessage {
+  oneof ipc {
+    sit_ipc_message.RadioLinkConditionInd rlc_ind = 1;
+  }
+}

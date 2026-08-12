@@ -1,0 +1,17 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: file_directory.proto
+// Descriptor offset: 0x22ef0, size: 165 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+enum FileDirectory {
+  FILEDIR_UNKNOWN = 0;
+  MDS_LOG_PATH = 1;
+  REPLAY_PATH = 2;
+  UECAP_PATH = 3;
+  SIM_LOG_PATH = 4;
+  FILEDIR_MAX = 5;
+}

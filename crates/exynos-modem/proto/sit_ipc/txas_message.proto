@@ -1,0 +1,34 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x3851c, size 436 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+enum TxasState {
+  TXAS_DEFAULT = 0;
+  TXAS_ENABLED = 1;
+  TXAS_CFG0 = 2;
+  TXAS_CFG1 = 3;
+}
+
+message TxasRequest {
+  required sit_ipc_message.TxasState txas_state = 1;
+}
+
+message TxasResponse {
+}
+
+message TxasRead {
+  required sit_ipc_message.TxasState txas_state = 1;
+}
+
+message TxasMessage {
+  oneof ipc {
+    sit_ipc_message.TxasRequest txas_request = 1;
+    sit_ipc_message.TxasResponse txas_response = 2;
+    sit_ipc_message.TxasRead txas_read = 3;
+  }
+}

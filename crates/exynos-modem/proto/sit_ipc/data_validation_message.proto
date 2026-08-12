@@ -1,0 +1,39 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x32e00, size 775 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message DataValidationRequest {
+  required sit_ipc_message.DataValidationRequest.TriggerType trigger_type = 1;
+  required fixed32 slot_id = 2;
+
+  enum TriggerType {
+    TRIGGER_UNKNOWN = 0;
+    TRIGGER_MODEM_DIAG_WHEN_BUGREPORT = 1;
+    TRIGGER_MODEM_DIAG_WHEN_DSTALL = 2;
+    TRIGGER_DATA_STALL_VALIDATION_START = 3;
+    TRIGGER_DATA_STALL_VALIDATION_FAIL = 4;
+    TRIGGER_DATA_RESUME = 5;
+    TRIGGER_DATA_STALL_VALIDATION_STOP = 6;
+  }
+}
+
+message DataValidationResponse {
+  required sit_ipc_message.DataValidationResponse.ResponseResult response_result = 1;
+
+  enum ResponseResult {
+    RESULT_NOT_SUPPORTED = 0;
+    RESULT_OK = 1;
+  }
+}
+
+message DataValidationMessage {
+  oneof ipc {
+    sit_ipc_message.DataValidationRequest data_validation_request = 1;
+    sit_ipc_message.DataValidationResponse data_validation_response = 2;
+  }
+}

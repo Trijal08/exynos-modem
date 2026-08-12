@@ -152,10 +152,25 @@ impl RadioExt {
                     eprintln!("radioext: ping indication {:?}", i.pong);
                 }
             }
-            // Everything else on this channel is telemetry we do not decode
-            // (radio-link condition, congestion, per-call KPIs, metrics). Name
-            // it once anyway, without needing -v: a payload id appearing here
-            // for the first time is how a CP-side change announces itself.
+            // Telemetry we do not act on -- radio-link condition, congestion,
+            // per-call KPIs, metrics. Every schema is compiled in, so print the
+            // whole thing; it is the only record of what the modem reports.
+            Some(other) => {
+                let first = self
+                    .seen
+                    .lock()
+                    .map(|mut s| s.insert(req.message_id))
+                    .unwrap_or(true);
+                if first || self.verbose {
+                    eprintln!(
+                        "radioext: {}({}) {}",
+                        message_name(req.message_id),
+                        req.message_id,
+                        crate::detail::describe(other),
+                    );
+                }
+            }
+            // A payload field absent from every schema we recovered.
             None => {
                 let first = self
                     .seen

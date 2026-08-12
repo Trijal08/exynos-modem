@@ -1,0 +1,26 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x32bfc, size 350 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message DataFlowStatusInd {
+  required sit_ipc_message.DataFlowStatusInd.DataFlow data_flow = 1;
+
+  enum DataFlow {
+    NO_DATA_FLOW = 0;
+    DATA_FLOW_RX_ONLY = 1;
+    DATA_FLOW_TX_ONLY = 2;
+    DATA_FLOW_LOW_THROUGHPUT = 3;
+    DATA_FLOW_NORMAL = 4;
+  }
+}
+
+message DataFlowMessage {
+  oneof ipc {
+    sit_ipc_message.DataFlowStatusInd data_flow_status_ind = 1;
+  }
+}

@@ -1,0 +1,66 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x3261c, size 1279 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message ConfigReadRequest {
+  required string key = 1;
+  required uint32 offset = 2;
+  optional int32 slot_id = 3;
+}
+
+message ConfigReadResponse {
+  required bytes config_data = 1;
+  required uint32 config_data_size = 2;
+}
+
+message ConfigWriteRequest {
+  required string key = 1;
+  required uint32 offset = 2;
+  required bytes config_data = 3;
+  required uint32 config_data_size = 4;
+  optional int32 slot_id = 5;
+}
+
+message ConfigWriteResponse {
+}
+
+message ConfigApplyRequest {
+  required sit_ipc_message.ConfigApplyRequest.ConfigApplyCommand apply_command = 1;
+
+  enum ConfigApplyCommand {
+    CONFIG_COMMAND_FLUSH = 1;
+    CONFIG_COMMAND_RESET = 2;
+    CONFIG_COMMAND_REFRESH = 3;
+    CONFIG_COMMAND_RESET_EFS = 4;
+    CONFIG_COMMAND_WIPE_EFS = 5;
+  }
+}
+
+message ConfigApplyResponse {
+}
+
+message ConfigVersionRequest {
+  optional int32 slot_id = 1;
+}
+
+message ConfigVersionResponse {
+  required string config_version = 1;
+}
+
+message ConfigMessage {
+  oneof ipc {
+    sit_ipc_message.ConfigReadRequest config_read_request = 1;
+    sit_ipc_message.ConfigReadResponse config_read_response = 2;
+    sit_ipc_message.ConfigWriteRequest config_write_request = 3;
+    sit_ipc_message.ConfigWriteResponse config_write_response = 4;
+    sit_ipc_message.ConfigApplyRequest config_apply_request = 5;
+    sit_ipc_message.ConfigApplyResponse config_apply_response = 6;
+    sit_ipc_message.ConfigVersionRequest config_version_request = 7;
+    sit_ipc_message.ConfigVersionResponse config_version_response = 8;
+  }
+}

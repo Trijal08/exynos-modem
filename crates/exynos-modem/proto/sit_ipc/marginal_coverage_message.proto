@@ -1,0 +1,27 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x35950, size 480 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message MarginalCoverageIndication {
+  required bool marginal_coverage_indication = 1;
+  required fixed32 slot_id = 2;
+  optional sit_ipc_message.MarginalCoverageIndication.MarginalCoverageTriggerEvent trigger_event = 3;
+
+  enum MarginalCoverageTriggerEvent {
+    NONE = 0;
+    FREQUENT_IN_OUT_OF_SERVICE = 1;
+    LOW_SIGNAL_CONDITIONS = 2;
+    FREQUENT_OOS_AND_LOW_SIGNAL = 3;
+  }
+}
+
+message MarginalCoverageMessage {
+  oneof ipc {
+    sit_ipc_message.MarginalCoverageIndication marginal_coverage_ind = 1;
+  }
+}

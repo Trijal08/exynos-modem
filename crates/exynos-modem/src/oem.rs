@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use prost::Message;
 
 use crate::chan::{self, Handler};
+use crate::detail;
 use crate::pb::modem_svc_message::Payload;
 use crate::pb::{
     property_message, uecap_file_message, userspace_log_message, FileDirectory, ModemSvcMessage,
@@ -71,14 +72,29 @@ impl Oem {
                 self.handle_log(m);
                 Vec::new()
             }
-            None => {
-                // Some other GEMS message type (or one we don't decode) -- name
-                // it so an unexpected channel user is visible during bring-up.
+            // Decoded, but nothing here acts on it yet. Print the whole
+            // message: the type says whether the CP is waiting for a reply,
+            // and the fields say what it wanted.
+            Some(other) => {
                 eprintln!(
-                    "oem: unhandled {} (message_id {}, token {:?})",
+                    "oem: unhandled {} {}(id {}, token {:?}): {}",
+                    type_name(req.r#type),
                     message_name(req.message_id),
                     req.message_id,
-                    req.token
+                    req.token,
+                    detail::describe(other),
+                );
+                Vec::new()
+            }
+            // No payload at all: either a bare envelope or a message_id whose
+            // payload field is not in any schema we recovered.
+            None => {
+                eprintln!(
+                    "oem: unhandled {} {}(id {}, token {:?}), no decodable payload",
+                    type_name(req.r#type),
+                    message_name(req.message_id),
+                    req.message_id,
+                    req.token,
                 );
                 Vec::new()
             }
@@ -198,10 +214,14 @@ impl Oem {
 
     fn handle_log(&self, m: &UserspaceLogMessage) {
         use userspace_log_message::UserspaceLog;
-        if let Some(UserspaceLog::LogIndication(ind)) = &m.userspace_log {
-            if self.verbose {
-                eprintln!("oem: [cp log l{}] {}", ind.level, ind.log);
+        match &m.userspace_log {
+            Some(UserspaceLog::LogIndication(ind)) if self.verbose => {
+                eprintln!("oem: [cp log l{}] {}", ind.level, ind.log)
             }
+            // EnableRequest/EnableResponse are the AP's side of this service;
+            // the CP sending one would be news.
+            Some(other) => eprintln!("oem: unexpected log message {}", detail::describe(other)),
+            _ => {}
         }
     }
 
@@ -251,8 +271,10 @@ fn describe(m: &ModemSvcMessage) -> String {
             Some(userspace_log_message::UserspaceLog::LogIndication(i)) => {
                 format!("log l{} {}", i.level, i.log)
             }
+            Some(other) => detail::describe(other),
             None => "log ?".into(),
         },
+        Some(other) => detail::describe(other),
         // message_id == the payload's oneof field number, so it names the type
         // even for messages we don't decode.
         None => message_name(m.message_id).to_string(),
@@ -265,6 +287,14 @@ fn describe(m: &ModemSvcMessage) -> String {
 
 /// Map a ModemSvcMessage message_id (== payload oneof field number) to its type
 /// name, for logging messages we don't decode.
+/// Name a ModemSvcMessageType, or show the raw value if the CP invents one.
+fn type_name(t: i32) -> String {
+    match ModemSvcMessageType::try_from(t) {
+        Ok(k) => format!("{:?}", k),
+        Err(_) => format!("type{}", t),
+    }
+}
+
 fn message_name(id: u32) -> &'static str {
     match id {
         5 => "modemstat_message",
@@ -309,7 +339,45 @@ fn uecap_chunk(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pb::{PropertyMessage, PropertyWriteRequest, UecapFileReadRequest};
+    use crate::pb::{
+        file_message, FileMessage, FileWriteRequest, PropertyMessage, PropertyWriteRequest,
+        UecapFileReadRequest,
+    };
+
+    /// The reason every schema is compiled in: an unhandled message has to say
+    /// what it wanted. This is the shape seen on the first hardware boot --
+    /// `oem: unhandled file_message (message_id 9, token Some(11))` and nothing
+    /// else -- rendered the way it will read now.
+    #[test]
+    fn an_unhandled_file_write_names_its_path_and_elides_its_bytes() {
+        let m = ModemSvcMessage {
+            r#type: ModemSvcMessageType::Request as i32,
+            message_id: 9,
+            token: Some(11),
+            result: None,
+            payload: Some(Payload::FileMessage(FileMessage {
+                file_operation: Some(file_message::FileOperation::WriteRequest(
+                    FileWriteRequest {
+                        path: "/data/vendor/radio/".into(),
+                        size: 196274,
+                        offset: 0,
+                        data: vec![0u8; 4096],
+                        file_dir: Some(FileDirectory::MdsLogPath as i32),
+                        file_name: Some("modem_log.bin".into()),
+                    },
+                )),
+            })),
+        };
+        let Some(payload) = &m.payload else {
+            panic!("no payload")
+        };
+        let text = detail::describe(payload);
+        assert!(text.contains("/data/vendor/radio/"), "{}", text);
+        assert!(text.contains("modem_log.bin"), "{}", text);
+        assert!(text.contains("196274"), "{}", text);
+        assert!(text.contains("<4096 bytes>"), "{}", text);
+        assert_eq!(type_name(m.r#type), "Request");
+    }
 
     // A real 0x0c15 request captured from the stock daemon (O2_DE.binarypb).
     const O2_DE_REQ: &[u8] = &[

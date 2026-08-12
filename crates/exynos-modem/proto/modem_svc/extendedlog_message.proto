@@ -1,0 +1,27 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: extendedlog_message.proto
+// Descriptor offset: 0x22d34, size: 377 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+message ExtendedLogRequest {
+}
+
+message ExtendedLogResponse {
+}
+
+message ExtendedLogIndication {
+  required string subsys = 1;
+  required string msg = 2;
+}
+
+message ExtendedLogMessage {
+  oneof ExtendedLog {
+    ExtendedLogRequest log_request = 1;
+    ExtendedLogResponse log_response = 2;
+    ExtendedLogIndication log_indication = 3;
+  }
+}

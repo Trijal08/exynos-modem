@@ -1,0 +1,28 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x37ab8, size 321 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message PingRequest {
+  required string ping = 1;
+}
+
+message PingResponse {
+  required string pong = 1;
+}
+
+message PingIndication {
+  required string pong = 1;
+}
+
+message PingMessage {
+  oneof ipc {
+    sit_ipc_message.PingRequest ping_request = 1;
+    sit_ipc_message.PingResponse ping_response = 2;
+    sit_ipc_message.PingIndication ping_indication = 3;
+  }
+}

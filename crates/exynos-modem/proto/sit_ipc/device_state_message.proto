@@ -1,0 +1,121 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x345d8, size 2819 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+enum DeviceState {
+  STATE_NONE = 0;
+  STATE_OFF = 1;
+  STATE_ON = 2;
+}
+
+enum ProtectiveCaseState {
+  STATE_PROTECTIVE_CASE_ON = 1;
+  STATE_PROTECTIVE_CASE_OFF = 2;
+  STATE_PROTECTIVE_CASE_UNAVAILABLE = 128;
+}
+
+enum GripState {
+  STATE_NO_HAND_GRIP = 1;
+  STATE_HAND_LEFT = 2;
+  STATE_HAND_RIGHT = 4;
+  STATE_DOUBLE_HAND_LEFT = 8;
+  STATE_DOUBLE_HAND_RIGHT = 16;
+  STATE_GRIP_UNAVAILABLE = 128;
+}
+
+enum DozeState {
+  STATE_DOZE_NONE = 0;
+  STATE_DOZE_ACTIVE = 1;
+  STATE_DOZE_IDLE = 2;
+}
+
+enum AppClassState {
+  APP_CLASS_NONE = 0;
+}
+
+enum WiFiBandType {
+  BAND_UNKNOWN = 0;
+  BAND_2GHZ = 1;
+  BAND_5GHZ = 2;
+  BAND_6GHZ = 4;
+  BAND_60GHZ = 8;
+}
+
+enum BhhxState {
+  STATE_BHH_NONE = 0;
+  STATE_BHH_L = 1;
+  STATE_BHH_R = 2;
+}
+
+enum HallSensorKey {
+  FOLD_SENSOR_0 = 0;
+  PROTECTIVE_CASE_SENSOR_0 = 1;
+  HALL_SENSOR_UNKNOWN = 8;
+}
+
+enum CapSensorKey {
+  ANT1 = 0;
+  ANT4 = 1;
+  CAP_SENSOR_UNKNOWN = 8;
+}
+
+enum DisplayPortState {
+  STATE_DISPLAY_PORT_NONE = 0;
+  STATE_DISPLAY_PORT_OFF = 1;
+  STATE_DISPLAY_PORT_RBR = 2;
+  STATE_DISPLAY_PORT_HBR = 4;
+  STATE_DISPLAY_PORT_HBR2 = 8;
+  STATE_DISPLAY_PORT_UNKNOWN = 128;
+}
+
+message HallSensorMap {
+  optional sit_ipc_message.HallSensorKey key = 1;
+  optional sit_ipc_message.DeviceState state = 2;
+}
+
+message CapSensorMap {
+  optional sit_ipc_message.CapSensorKey key = 1;
+  optional sit_ipc_message.DeviceState state = 2;
+}
+
+message DeviceStateUpdateRequest {
+  optional sit_ipc_message.DeviceState usb_status = 1;
+  optional sit_ipc_message.DeviceState wifi_status = 2;
+  optional sit_ipc_message.DeviceState wifi_ap_status = 3;
+  optional sit_ipc_message.DeviceState earpiece_status = 4;
+  optional sit_ipc_message.DeviceState bluetooth_status = 5;
+  optional sit_ipc_message.DeviceState wireless_charging_status = 6;
+  optional sit_ipc_message.DeviceState screen_status = 7;
+  repeated sit_ipc_message.DeviceState camera_status = 8;
+  optional sit_ipc_message.DeviceState motion_status = 9;
+  optional sit_ipc_message.DeviceState bluetooth_tethering_status = 10;
+  optional int32 wifi_band_status = 11;
+  optional int32 wifi_ap_band_status = 12;
+  optional sit_ipc_message.DeviceState hall_sensor_status = 13;
+  optional sit_ipc_message.DeviceState cap_sensor_status = 14;
+  optional sit_ipc_message.ProtectiveCaseState protective_case_status = 15;
+  optional sit_ipc_message.GripState grip_sensor_status = 16;
+  optional sit_ipc_message.DozeState doze_status = 17;
+  optional sit_ipc_message.AppClassState app_class_info = 18;
+  optional sit_ipc_message.BhhxState earpiece_on_bhhx_status = 19;
+  optional sit_ipc_message.DeviceState speaker_status = 20;
+  repeated sit_ipc_message.CapSensorMap cap_sensors_status = 21;
+  repeated sit_ipc_message.HallSensorMap hall_sensors_status = 22;
+  optional sit_ipc_message.DisplayPortState display_port_status = 23;
+  optional sit_ipc_message.DeviceState bluetooth_media_status = 24;
+}
+
+message DeviceStateUpdateResponse {
+}
+
+message DeviceStateMessage {
+  oneof ipc {
+    sit_ipc_message.DeviceStateUpdateRequest device_state_update_request = 1;
+    sit_ipc_message.DeviceStateUpdateResponse device_state_update_response = 2;
+  }
+}

@@ -1,0 +1,54 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x35f68, size 1061 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message StatsAtomGetAtomsRequest {
+}
+
+message StatsAtomGetAtomsResponse {
+  repeated int32 atom_ids = 1;
+}
+
+message StatsAtomGetDataRequest {
+  required int32 atom_id = 1;
+  optional bool keep_data = 2;
+}
+
+message StatsAtomGetDataResponse {
+  required int32 atom_id = 1;
+  required bytes atom_data = 2;
+}
+
+message MetricsDataRequest {
+  required bool keep_data = 1;
+}
+
+message MetricsDataResponse {
+  required bytes metrics_data = 1;
+}
+
+message InsightDataRequest {
+  required bool keep_data = 1;
+}
+
+message InsightDataResponse {
+  required bytes insight_data = 1;
+}
+
+message MetricsDataMessage {
+  oneof ipc {
+    sit_ipc_message.MetricsDataRequest metrics_data_request = 1;
+    sit_ipc_message.MetricsDataResponse metrics_data_response = 2;
+    sit_ipc_message.StatsAtomGetAtomsRequest stats_atom_get_atoms_request = 3;
+    sit_ipc_message.StatsAtomGetAtomsResponse stats_atom_get_atoms_response = 4;
+    sit_ipc_message.StatsAtomGetDataRequest stats_atom_get_data_request = 5;
+    sit_ipc_message.StatsAtomGetDataResponse stats_atom_get_data_response = 6;
+    sit_ipc_message.InsightDataRequest insight_data_request = 7;
+    sit_ipc_message.InsightDataResponse insight_data_response = 8;
+  }
+}

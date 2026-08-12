@@ -1,0 +1,52 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x37cc8, size 787 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+enum SconeMobility {
+  MOBILITY_DEFAULT = 0;
+  MOBILITY_HIGH = 1;
+  MOBILITY_LOW = 2;
+  MOBILITY_STATIONARY = 3;
+}
+
+enum SconeThermal {
+  THERMAL_DEFAULT = 0;
+  THERMAL_HIGH = 1;
+  THERMAL_NORMAL = 2;
+}
+
+enum SconeBattery {
+  BATTERY_DEFAULT = 0;
+  BATTERY_NORMAL = 1;
+  BATTERY_CHARGING = 2;
+  BATTERY_LOW = 3;
+  BATTERY_SAVER = 4;
+}
+
+enum SconeScreen {
+  SCREEN_DEFAULT = 0;
+  SCREEN_ON = 1;
+  SCREEN_OFF = 2;
+}
+
+message SconeRequest {
+  optional sit_ipc_message.SconeMobility mobility = 1;
+  optional sit_ipc_message.SconeBattery battery = 2;
+  optional sit_ipc_message.SconeScreen screen = 3;
+  optional sit_ipc_message.SconeThermal thermal = 4;
+}
+
+message SconeResponse {
+}
+
+message SconeActivityInputMessage {
+  oneof ipc {
+    sit_ipc_message.SconeRequest scone_request = 1;
+    sit_ipc_message.SconeResponse scone_response = 2;
+  }
+}

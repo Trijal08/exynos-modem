@@ -1,0 +1,29 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x36498, size 401 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+enum CongestionType {
+  APN_CONGESTION = 0;
+  CS_CONGESTION = 1;
+  PS_CONGESTION = 2;
+}
+
+message NwCongestionStatusInd {
+  required uint32 slot_id = 1;
+  required sit_ipc_message.CongestionType congestion_type = 2;
+  required bool is_congested = 3;
+  optional uint32 backoff_time_sec = 4;
+  optional string apn = 5;
+  optional string plmn = 6;
+}
+
+message NwCongestionMessage {
+  oneof ipc {
+    sit_ipc_message.NwCongestionStatusInd nwcongestionstatus_ind = 1;
+  }
+}

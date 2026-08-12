@@ -1,0 +1,65 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x351e8, size 1781 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+import "ping_message.proto";
+import "thermal_message.proto";
+import "scone_activity_input_message.proto";
+import "metrics_data_message.proto";
+import "config_message.proto";
+import "debug_message.proto";
+import "device_state_message.proto";
+import "data_validation_message.proto";
+import "data_flow_message.proto";
+import "txas_message.proto";
+import "coex_message.proto";
+import "mch_message.proto";
+import "marginal_coverage_message.proto";
+import "nwcongestion_message.proto";
+import "percallstatskpi_message.proto";
+
+enum IpcMessageType {
+  UNKNOWN = 0;
+  REQUEST = 1;
+  RESPONSE = 2;
+  INDICATION = 3;
+}
+
+enum IpcResult {
+  SUCCESS = 0;
+  INVALID_MESSAGE_TYPE = 1;
+  INVALID_MESSAGE_ID = 2;
+  INVALID_PAYLOAD = 3;
+  OUT_OF_MEMORY = 4;
+  INTERNAL_ERROR = 5;
+  MESSAGE_FORWARDING_FAILURE = 6;
+}
+
+message IpcMessage {
+  required sit_ipc_message.IpcMessageType type = 1;
+  required fixed32 message_id = 2;
+  optional fixed32 token = 3;
+  optional sit_ipc_message.IpcResult result = 4;
+  oneof payload {
+    sit_ipc_message.PingMessage ping_message = 5;
+    sit_ipc_message.ThermalMessage thermal_message = 6;
+    sit_ipc_message.SconeActivityInputMessage scone_activity_input_message = 7;
+    sit_ipc_message.MetricsDataMessage metrics_data_message = 8;
+    sit_ipc_message.ConfigMessage config_message = 9;
+    sit_ipc_message.DebugMessage debug_message = 10;
+    sit_ipc_message.DeviceStateMessage device_state_message = 11;
+    sit_ipc_message.DataValidationMessage data_validation_message = 12;
+    sit_ipc_message.DataFlowMessage data_flow_message = 13;
+    sit_ipc_message.CoexMessage coex_message = 14;
+    sit_ipc_message.TxasMessage txas_message = 15;
+    sit_ipc_message.MchMessage mch_message = 16;
+    sit_ipc_message.MarginalCoverageMessage marginal_coverage_message = 17;
+    sit_ipc_message.NwCongestionMessage nwcongestion_message = 18;
+    sit_ipc_message.PerCallStatsKpiMessage percallstatskpi_message = 19;
+  }
+}

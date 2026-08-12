@@ -1,0 +1,34 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: userspacelog_message.proto
+// Descriptor offset: 0x24ed4, size: 489 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+enum UserspaceLogLevel {
+  ERROR = 0;
+  INFORMATION = 1;
+  DEBUG = 2;
+}
+
+message UserspaceLogEnableRequest {
+  required string name = 1;
+}
+
+message UserspaceLogEnableResponse {
+}
+
+message UserspaceLogIndication {
+  required uint32 level = 1;
+  required string log = 2;
+}
+
+message UserspaceLogMessage {
+  oneof UserspaceLog {
+    UserspaceLogEnableRequest enable_request = 1;
+    UserspaceLogEnableResponse enable_response = 2;
+    UserspaceLogIndication log_indication = 3;
+  }
+}

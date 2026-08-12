@@ -1,0 +1,28 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: modem_temperature_message.proto
+// Descriptor offset: 0x23de0, size: 477 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+message ModemTemperatureSensor {
+  required uint64 index = 1;
+  required int64 temperature = 2;
+  required bool window_changed = 3;
+}
+
+message ModemTemperatureSetRequest {
+  repeated ModemTemperatureSensor sensors = 1;
+}
+
+message ModemTemperatureSetResponse {
+}
+
+message ModemTemperatureMessage {
+  oneof ModemTemperature {
+    ModemTemperatureSetRequest modem_temperature_request = 1;
+    ModemTemperatureSetResponse modem_temperature_response = 2;
+  }
+}

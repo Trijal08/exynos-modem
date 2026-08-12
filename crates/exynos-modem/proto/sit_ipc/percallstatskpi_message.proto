@@ -1,0 +1,172 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x36a5c, size 3747 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+enum SignalLevel {
+  SIGNAL_VERY_POOR = 0;
+  SIGNAL_POOR = 1;
+  SIGNAL_MODERATE = 2;
+  SIGNAL_GOOD = 3;
+  SIGNAL_GREAT = 4;
+}
+
+enum HandoverType {
+  HO_INVALID = 0;
+  HO_INTRA = 1;
+  HO_IRAT = 2;
+  HO_SRVCC = 3;
+  HO_3GPP_TO_WIFI = 4;
+  HO_WIFI_TO_3GPP = 5;
+  HO_OTHERS = 6;
+}
+
+enum Rat {
+  RAT_INVALID = 0;
+  RAT_GSM = 1;
+  RAT_1X = 2;
+  RAT_UMTS = 3;
+  RAT_LTE = 4;
+  RAT_NR5G = 5;
+}
+
+enum AudioInterruptCause {
+  AUDIO_INTERRUPT_CAUSE_UNKNOWN = 0;
+  AUDIO_INTERRUPT_CAUSE_INTRA_RAT_HO = 1;
+  AUDIO_INTERRUPT_CAUSE_INTER_RAT_HO = 2;
+  AUDIO_INTERRUPT_CAUSE_CODEC_CHANGE = 3;
+}
+
+enum TimerStatus {
+  TIMER_STATUS_UNKNOWN = 0;
+  TIMER_STATUS_NOT_APPLICABLE = 1;
+  TIMER_STATUS_STARTED = 2;
+  TIMER_STATUS_STOPPED = 3;
+  TIMER_STATUS_EXPIRED = 4;
+}
+
+enum EmergencyLocationStatus {
+  EMERGENCY_LOCATION_STATUS_UNKNOWN = 0;
+  EMERGENCY_LOCATION_STATUS_NOT_APPLICABLE = 1;
+  EMERGENCY_LOCATION_STATUS_INCLUDED = 2;
+  EMERGENCY_LOCATION_STATUS_NOT_INCLUDED = 3;
+}
+
+message RatDurationInfo {
+  required uint32 num_of_rat_duration = 1;
+  repeated sit_ipc_message.RatDurationInfo.RatDuration rat_duration = 2;
+
+  message RatDuration {
+    optional sit_ipc_message.Rat rat = 1;
+    optional uint32 duration_sec = 2;
+  }
+}
+
+message BandDurationInfo {
+  required uint32 num_of_band_duration = 1;
+  repeated sit_ipc_message.BandDurationInfo.BandDuration band_duration = 2;
+
+  message BandDuration {
+    optional uint32 band = 1;
+    optional uint32 duration_sec = 2;
+  }
+}
+
+message SignalDurationInfo {
+  required uint32 num_of_signal_duration = 1;
+  repeated sit_ipc_message.SignalDurationInfo.SignalDuration signal_duration = 2;
+
+  message SignalDuration {
+    optional sit_ipc_message.SignalLevel signal_level = 1;
+    optional uint32 duration_sec = 2;
+  }
+}
+
+message CallDropInfo {
+  optional sit_ipc_message.Rat rat = 1;
+  optional uint32 band = 2;
+  optional uint32 channel = 3;
+  optional uint32 rsrp_rscp = 4;
+  optional uint32 rsrq_ecno = 5;
+  optional uint32 rsrp_mean1 = 6;
+  optional uint32 rsrq_mean1 = 7;
+  optional uint32 rsrp_mean2 = 8;
+  optional uint32 rsrq_mean2 = 9;
+  optional string hplmn = 10;
+  optional string splmn = 11;
+}
+
+message RlfRecoveryInfo {
+  required uint32 num_of_rlf_recovery = 1;
+  required uint32 num_of_rlf_recovery_success = 2;
+  repeated sit_ipc_message.RlfRecoveryInfo.RlfRecoverySuccess rlf_recovery_success = 3;
+
+  message RlfRecoverySuccess {
+    optional uint32 latency_ms = 1;
+  }
+}
+
+message HandoverInfo {
+  required uint32 num_of_handover = 1;
+  required uint32 num_of_handover_success = 2;
+  repeated sit_ipc_message.HandoverInfo.HandoverSuccess handover_success = 3;
+
+  message HandoverSuccess {
+    optional sit_ipc_message.HandoverType ho_type = 1;
+    optional uint32 latency_ms = 2;
+  }
+}
+
+message AudioInfo {
+  required bool is_mt = 1;
+  optional uint32 setup_latency_ms = 2;
+  optional uint32 ims_setup_to_1st_tx_pkt_latency_ms = 3;
+  repeated sit_ipc_message.AudioInfo.AudioInterrupt interrupt = 4;
+  optional uint32 ims_connect_to_first_rx_pkt_latency_ms = 5;
+
+  message AudioInterrupt {
+    required uint32 duration_ms = 1;
+    optional sit_ipc_message.AudioInterruptCause cause = 2;
+  }
+}
+
+message CallMetricsInfo {
+  required uint32 call_end_reason = 1;
+  required bool was_call_active = 2;
+  optional sit_ipc_message.TimerStatus tcall_timer_status = 3;
+  optional sit_ipc_message.TimerStatus timerb_timer_status = 4;
+  optional sit_ipc_message.TimerStatus qos_timer_status = 5;
+  optional sit_ipc_message.TimerStatus ringback_timer_status = 6;
+  optional sit_ipc_message.TimerStatus emc_timer_status = 7;
+  optional sit_ipc_message.TimerStatus emc_answer_timer_status = 8;
+}
+
+message EmergencyCallInfo {
+  optional int32 cs_scan_time_ms = 1;
+  optional int32 lte_scan_time_ms = 2;
+  optional int32 nr_scan_time_ms = 3;
+  optional sit_ipc_message.EmergencyLocationStatus emergency_location_status = 4;
+}
+
+message PerCallStatsKpiInd {
+  required uint32 slot_id = 1;
+  optional sit_ipc_message.RatDurationInfo rat_duration_info = 2;
+  optional sit_ipc_message.BandDurationInfo band_duration_info = 3;
+  optional sit_ipc_message.SignalDurationInfo signal_duration_info = 4;
+  optional sit_ipc_message.CallDropInfo call_drop_info = 5;
+  optional sit_ipc_message.RlfRecoveryInfo rlf_recovery_info = 6;
+  optional sit_ipc_message.HandoverInfo handover_info = 7;
+  optional sit_ipc_message.AudioInfo audio_info = 8;
+  optional sit_ipc_message.CallMetricsInfo call_metrics_info = 9;
+  optional sit_ipc_message.EmergencyCallInfo emergency_call_info = 10;
+}
+
+message PerCallStatsKpiMessage {
+  oneof ipc {
+    sit_ipc_message.PerCallStatsKpiInd percallstatskpi_ind = 1;
+  }
+}

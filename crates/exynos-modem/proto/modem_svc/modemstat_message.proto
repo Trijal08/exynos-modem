@@ -1,0 +1,47 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: modemstat_message.proto
+// Descriptor offset: 0x243bc, size: 872 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+message ModemStatEnableRequest {
+  required string module = 1;
+  optional uint32 verbose_level = 2;
+  optional uint32 timer = 3;
+}
+
+message ModemStatEnableResponse {
+}
+
+message ModemStatDisableRequest {
+  required string module = 1;
+}
+
+message ModemStatDisableResponse {
+}
+
+message ModemStatReportRequest {
+}
+
+message ModemStatReportResponse {
+}
+
+message ModemStatReportIndication {
+  optional uint32 offset = 1;
+  optional string debug_msg = 2;
+}
+
+message ModemStatMessage {
+  oneof ModemStat {
+    ModemStatEnableRequest enable_request = 1;
+    ModemStatEnableResponse enable_response = 2;
+    ModemStatDisableRequest disable_request = 3;
+    ModemStatDisableResponse disable_response = 4;
+    ModemStatReportRequest report_request = 5;
+    ModemStatReportResponse report_response = 6;
+    ModemStatReportIndication report_indication = 7;
+  }
+}

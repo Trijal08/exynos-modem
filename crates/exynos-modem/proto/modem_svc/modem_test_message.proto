@@ -1,0 +1,31 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: modem_test_message.proto
+// Descriptor offset: 0x2409c, size: 412 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+enum ModemSvcTest {
+  TPUT_CP2AP = 0;
+}
+
+message ModemTestTputRequest {
+  required bool is_dl = 1;
+  required bool is_finish = 2;
+  required uint32 data_blk_size = 3;
+  required uint32 pkt_num = 4;
+  optional uint32 list_len = 5;
+}
+
+message ModemTestTputResponse {
+  optional uint64 result = 1;
+}
+
+message ModemTestMessage {
+  oneof ModemTest {
+    ModemTestTputRequest modem_tput_request = 1;
+    ModemTestTputResponse modem_tput_response = 2;
+  }
+}

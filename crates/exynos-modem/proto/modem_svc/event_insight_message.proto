@@ -1,0 +1,34 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: event_insight_message.proto
+// Descriptor offset: 0x229f4, size: 622 bytes
+
+syntax = "proto3";
+
+package modem_svc_message;
+
+message EventEntry {
+  bytes encoded_message = 1;
+  int32 drop_count_pre_sink = 4;
+  int32 drop_count_slow_drain = 5;
+
+  oneof time {
+    int64 timestamp_in_ms = 2;
+    int64 time_in_ms_since_last_entry = 3;
+  }
+}
+
+message PushEventsRequest {
+  repeated EventEntry events = 1;
+  int64 first_event_sequence_no = 2;
+  int64 request_timestamp_in_ms = 3;
+  int64 elapse_since_last_sending_in_ms = 4;
+  int64 drain_and_encode_pb_elapse_in_ms = 5;
+  optional bool is_ap_awake_while_sending = 6;
+}
+
+message PushEventsMessage {
+  oneof PushEvents {
+    PushEventsRequest push_events_request = 1;
+  }
+}

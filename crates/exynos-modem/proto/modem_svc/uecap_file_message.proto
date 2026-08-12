@@ -1,0 +1,38 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: uecap_file_message.proto
+// Descriptor offset: 0x24b70, size: 651 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+import "file_directory.proto";
+
+enum UecapFileMessageResult {
+  UFM_SUCCESS = 0;
+  UFM_INTERNAL_ERROR = 1;
+  UFM_INVALID_FILE_DIR = 2;
+  UFM_INVALID_FILE_PAYLOAD = 3;
+}
+
+message UecapFileReadRequest {
+  required uint32 size = 1;
+  required uint32 block_size = 2;
+  required FileDirectory file_dir = 3;
+  required string file_name = 4;
+}
+
+message UecapFileReadResponse {
+  required uint32 offset = 1;
+  required bytes data = 2;
+  optional UecapFileMessageResult result = 3;
+  required bool last_block = 4;
+}
+
+message UecapFileMessage {
+  oneof UecapFileOperation {
+    UecapFileReadRequest uecap_file_read_request = 1;
+    UecapFileReadResponse uecap_file_read_response = 2;
+  }
+}

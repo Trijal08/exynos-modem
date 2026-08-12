@@ -1,0 +1,57 @@
+// Reconstructed from embedded FileDescriptorProto data.
+// Source binary: libmodem_svc_proto_legacy_soong.so
+// Original descriptor name: modem_svc.proto
+// Descriptor offset: 0x237d0, size: 1364 bytes
+
+syntax = "proto2";
+
+package modem_svc_message;
+
+import "modemstat_message.proto";
+import "extendedlog_message.proto";
+import "userspacelog_message.proto";
+import "property_message.proto";
+import "file_directory.proto";
+import "file_message.proto";
+import "modem_temperature_message.proto";
+import "modem_test_message.proto";
+import "uecap_file_message.proto";
+import "event_insight_message.proto";
+
+enum ModemSvcMessageType {
+  UNKNOWN = 0;
+  REQUEST = 1;
+  RESPONSE = 2;
+  INDICATION = 3;
+}
+
+enum ModemSvcResult {
+  SUCCESS = 0;
+  INVALID_MESSAGE_TYPE = 1;
+  INVALID_MESSAGE_ID = 2;
+  INVALID_PAYLOAD = 3;
+  OUT_OF_MEMORY = 4;
+  INTERNAL_ERROR = 5;
+  MESSAGE_FORWARDING_FAILURE = 6;
+  ACCESS_DENIED = 7;
+  TIMEOUT = 8;
+}
+
+message ModemSvcMessage {
+  required ModemSvcMessageType type = 1;
+  required fixed32 message_id = 2;
+  optional fixed32 token = 3;
+  optional ModemSvcResult result = 4;
+
+  oneof payload {
+    ModemStatMessage modemstat_message = 5;
+    ExtendedLogMessage extendedlog_message = 6;
+    PropertyMessage property_message = 7;
+    UserspaceLogMessage userspacelog_message = 8;
+    FileMessage file_message = 9;
+    ModemTemperatureMessage modem_temperature_message = 10;
+    ModemTestMessage modem_test_message = 11;
+    UecapFileMessage uecap_file_message = 12;
+    PushEventsMessage push_events_message = 13;
+  }
+}

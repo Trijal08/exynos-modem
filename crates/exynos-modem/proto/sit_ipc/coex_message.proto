@@ -1,0 +1,18 @@
+// Recovered from an embedded FileDescriptorProto by
+// scripts/extract-protos.py.  Descriptor offset 0x323a8, size 166 bytes.
+// Comments and field ordering are not in the descriptor; everything
+// that affects the wire format is.
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+message BluetoothCoexInd {
+  optional bytes channel_mask = 1;
+}
+
+message CoexMessage {
+  oneof ipc {
+    sit_ipc_message.BluetoothCoexInd bluetooth_coex_ind = 1;
+  }
+}
