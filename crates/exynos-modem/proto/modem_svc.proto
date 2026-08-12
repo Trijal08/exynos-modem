@@ -1,6 +1,6 @@
 // The modem-service ("GEMS") wire schema for the channels this daemon answers
 // on /dev/umts_oem1.  Trimmed, self-contained subset of the descriptor-derived
-// reconstruction in research/exynos-modem/*.proto (modem_svc.proto,
+// reconstruction in research/exynos-modem/modem_svc/ (modem_svc.proto,
 // uecap_file_message.proto, property_message.proto, userspacelog_message.proto,
 // file_directory.proto); field numbers, types and labels are kept exact so the
 // generated codec is byte-compatible with the stock shared_modem_platform.

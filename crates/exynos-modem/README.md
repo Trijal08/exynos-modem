@@ -21,7 +21,7 @@ modem asserts (`PAL_QUEUE_FULL`) mid-traffic. The daemon:
 Each message is a `ModemSvcMessage` protobuf. The types are generated at build
 time by `prost`/`protox` (a pure-Rust `protoc`, so no system `protoc` is needed)
 from `proto/modem_svc.proto` — a trimmed subset of the descriptor-derived
-schema in `research/exynos-modem/*.proto`. Using the real schema means proto2
+schema in `research/exynos-modem/modem_svc/`. Using the real schema means proto2
 `required` fields (e.g. the file response's `last_block`) are enforced by the
 type system. The tests pin the encoding byte-for-byte against frames captured
 from the stock `shared_modem_platform`.

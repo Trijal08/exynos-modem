@@ -18,12 +18,13 @@
 // the 32-bit service/method hashes where a generated RPC would carry names.
 //
 // Note the payloads DO have descriptors (gems.gtemperature and the rest, in
-// research/exynos-modem/) -- it is only this wrapper that is bespoke. Do not
+// research/exynos-modem/shared_modem_platform/) -- only this wrapper is
+// bespoke. Do not
 // re-search for it; a decompiler would add field names, not behaviour, and the
 // ack this file encodes is byte-identical to the stock daemon's.
 //
 // The service payloads are the opposite: those ARE descriptor-derived, from
-// research/exynos-modem/gtemperature.proto (package gems.gtemperature), kept
+// research/exynos-modem/shared_modem_platform/gtemperature.proto (package gems.gtemperature), kept
 // field-exact.
 
 syntax = "proto2";
