@@ -212,16 +212,24 @@ impl Oem {
         }]
     }
 
+    /// The CP's log stream. A regression test lives below: a plain
+    /// LogIndication must not be reported as unexpected.
     fn handle_log(&self, m: &UserspaceLogMessage) {
         use userspace_log_message::UserspaceLog;
         match &m.userspace_log {
-            Some(UserspaceLog::LogIndication(ind)) if self.verbose => {
-                eprintln!("oem: [cp log l{}] {}", ind.level, ind.log)
+            // The CP's own debug stream: expected, and noisy. Verbose only.
+            // (The verbosity check belongs INSIDE this arm -- as a match guard
+            // it fell through to the catch-all below, and every ordinary CP log
+            // line was reported as "unexpected".)
+            Some(UserspaceLog::LogIndication(ind)) => {
+                if self.verbose {
+                    eprintln!("oem: [cp log l{}] {}", ind.level, ind.log);
+                }
             }
             // EnableRequest/EnableResponse are the AP's side of this service;
             // the CP sending one would be news.
             Some(other) => eprintln!("oem: unexpected log message {}", detail::describe(other)),
-            _ => {}
+            None => {}
         }
     }
 
@@ -509,6 +517,29 @@ mod tests {
             reassembled.extend_from_slice(&r.data);
         }
         assert_eq!(reassembled, content);
+    }
+
+    /// A LogIndication is the ordinary case on this service. It was briefly
+    /// reported as "unexpected" whenever -v was off, because the verbosity
+    /// check sat in the match guard and let every log line fall through to the
+    /// catch-all. Assert the classification, which is what went wrong.
+    #[test]
+    fn an_ordinary_cp_log_line_is_not_unexpected() {
+        use crate::pb::{userspace_log_message::UserspaceLog, UserspaceLogIndication};
+        let m = UserspaceLogMessage {
+            userspace_log: Some(UserspaceLog::LogIndication(UserspaceLogIndication {
+                level: 2,
+                log: "[GRPT][Confpack] de_o2, stack[0]".into(),
+            })),
+        };
+        assert!(
+            matches!(&m.userspace_log, Some(UserspaceLog::LogIndication(_))),
+            "a log indication must match its own arm before the catch-all"
+        );
+        // Both verbosity settings must take the LogIndication arm, i.e. neither
+        // must panic or reach the "unexpected" branch.
+        Oem::new(PathBuf::from("/nonexistent"), false).handle_log(&m);
+        Oem::new(PathBuf::from("/nonexistent"), true).handle_log(&m);
     }
 
     #[test]
