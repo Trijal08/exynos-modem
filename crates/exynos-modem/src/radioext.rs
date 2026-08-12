@@ -19,7 +19,9 @@
 //! externally supplied AFH map, so this logs it. Wiring it into hci0 would be a
 //! separate piece of work.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Mutex;
 
 use prost::Message;
 
@@ -41,6 +43,9 @@ pub fn run(dev: &Path, verbose: bool) {
 
 pub struct RadioExt {
     verbose: bool,
+    /// Payload ids already reported, so an indication we do not decode is named
+    /// once rather than every time it arrives.
+    seen: Mutex<HashSet<u32>>,
 }
 
 impl Handler for RadioExt {
@@ -55,7 +60,10 @@ impl Handler for RadioExt {
 
 impl RadioExt {
     pub fn new(verbose: bool) -> RadioExt {
-        RadioExt { verbose }
+        RadioExt {
+            verbose,
+            seen: Mutex::new(HashSet::new()),
+        }
     }
 
     /// Decode one frame and return the encoded replies (0 or 1).
@@ -145,13 +153,28 @@ impl RadioExt {
                 }
             }
             // Everything else on this channel is telemetry we do not decode
-            // (radio-link condition, congestion, per-call KPIs, metrics).
-            None if self.verbose => eprintln!(
-                "radioext: {}({}) indication, not decoded",
-                message_name(req.message_id),
-                req.message_id
-            ),
-            None => {}
+            // (radio-link condition, congestion, per-call KPIs, metrics). Name
+            // it once anyway, without needing -v: a payload id appearing here
+            // for the first time is how a CP-side change announces itself.
+            None => {
+                let first = self
+                    .seen
+                    .lock()
+                    .map(|mut s| s.insert(req.message_id))
+                    .unwrap_or(true);
+                if first || self.verbose {
+                    eprintln!(
+                        "radioext: {}({}) indication, not decoded{}",
+                        message_name(req.message_id),
+                        req.message_id,
+                        if first && !self.verbose {
+                            " (further ones need -v)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
         }
     }
 }

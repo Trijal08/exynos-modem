@@ -11,7 +11,9 @@
 //! the type flipped to 1 and the payload dropped. So this handler answers
 //! everything and decodes only what it can usefully log.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::Mutex;
 
 use prost::Message;
 
@@ -40,6 +42,9 @@ pub fn run(dev: &Path, verbose: bool) {
 
 pub struct Gipc {
     verbose: bool,
+    /// (service, method) pairs already reported, so a service we do not decode
+    /// is named once rather than every time it arrives.
+    seen: Mutex<HashSet<(u32, u32)>>,
 }
 
 impl Handler for Gipc {
@@ -54,7 +59,10 @@ impl Handler for Gipc {
 
 impl Gipc {
     pub fn new(verbose: bool) -> Gipc {
-        Gipc { verbose }
+        Gipc {
+            verbose,
+            seen: Mutex::new(HashSet::new()),
+        }
     }
 
     /// Decode one frame and return the encoded replies (0 or 1).
@@ -127,18 +135,35 @@ impl Gipc {
             }
             return;
         }
-        if self.verbose {
-            let name = match svc {
-                SVC_MODEM_STAT => "modem_stat",
-                _ => "unknown",
-            };
+        // Everything else is acked without being understood, so say so -- once
+        // per service, unconditionally. This is the detection path for the CP
+        // moving a service onto GIPC (see the legacy/GIPC split in
+        // docs/subsystems/modem/reference/cpif-channels.md): a new service
+        // appearing here is exactly what that would look like, and it must not
+        // need -v to be visible.
+        let method = req.method.unwrap_or(0);
+        let first = self
+            .seen
+            .lock()
+            .map(|mut s| s.insert((svc, method)))
+            .unwrap_or(true);
+        if first || self.verbose {
             eprintln!(
-                "gipc <= {} service {:#010x} method {:#010x} seq {:?} [{}]",
-                name,
+                "gipc <= {} service {:#010x} method {:#010x} seq {:?} [{}]{}",
+                if svc == SVC_MODEM_STAT {
+                    "modem_stat"
+                } else {
+                    "UNKNOWN service, acked but not understood:"
+                },
                 svc,
-                req.method.unwrap_or(0),
+                method,
                 req.sequence,
-                chan::hex(payload)
+                chan::hex(payload),
+                if first && !self.verbose {
+                    " (further ones need -v)"
+                } else {
+                    ""
+                }
             );
         }
     }
