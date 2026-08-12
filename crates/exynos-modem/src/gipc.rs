@@ -22,8 +22,30 @@ use crate::pb::gipc::{GipcMessage, ModemTemperatureSetRequest};
 
 /// `service` of gems.gtemperature, whose payload we decode for the log line.
 const SVC_GTEMPERATURE: u32 = 0x4b10_e343;
-/// `service` of gems.modem_stat -- named for the log; payload not decoded.
-const SVC_MODEM_STAT: u32 = 0x51dd_d8d6;
+/// Every service the stock daemon dispatches, recovered by walking its GIPC
+/// tables in /vendor/bin/shared_modem_platform (see
+/// docs/subsystems/modem/reference/cpif-channels.md). The names are compiled
+/// away -- the tables map hash to handler function, nothing else -- so only the
+/// two we identified from captured traffic can be named. The rest still earn
+/// their place: a hash in this list is a service the stock daemon also knows,
+/// while a hash absent from it is behaviour no stock build had.
+const STOCK_SERVICES: &[(u32, u32, &str)] = &[
+    (0x1d2d_a839, 2, ""),
+    (0x7f07_7c92, 4, ""),
+    (0x4b10_e343, 1, "gtemperature"),
+    (0x51dd_d8d6, 4, "modem_stat"),
+    (0x0730_0417, 2, ""),
+    (0x4e39_c4ae, 5, ""),
+];
+
+/// How to describe a service hash in the log.
+fn service_name(hash: u32) -> String {
+    match STOCK_SERVICES.iter().find(|(h, _, _)| *h == hash) {
+        Some((_, _, name)) if !name.is_empty() => (*name).to_string(),
+        Some((_, n, _)) => format!("unnamed stock service ({} methods)", n),
+        None => "NOT IN THE STOCK TABLE".to_string(),
+    }
+}
 
 /// A CP -> AP request or indication; the AP answers with type 1.
 const TYPE_REQUEST: u32 = 0;
@@ -149,16 +171,12 @@ impl Gipc {
             .unwrap_or(true);
         if first || self.verbose {
             eprintln!(
-                "gipc <= {} service {:#010x} method {:#010x} seq {:?} [{}]{}",
-                if svc == SVC_MODEM_STAT {
-                    "modem_stat"
-                } else {
-                    "UNKNOWN service, acked but not understood:"
-                },
+                "gipc <= {} service {:#010x} method {:#010x} seq {:?}: {}{}",
+                service_name(svc),
                 svc,
                 method,
                 req.sequence,
-                chan::hex(payload),
+                crate::detail::describe_raw(payload),
                 if first && !self.verbose {
                     " (further ones need -v)"
                 } else {
