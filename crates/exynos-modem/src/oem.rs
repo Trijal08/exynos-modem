@@ -20,17 +20,11 @@ use crate::pb::{
     ModemSvcResult, PropertyMessage, PropertyReadResponse, PropertyWriteResponse, UecapFileMessage,
     UecapFileMessageResult, UecapFileReadResponse, UserspaceLogMessage,
 };
-
-/// Where the CP's file writes are sunk. Same reasoning as the RFS server's
-/// /tmp/rfs-*.bin: there is no writable vendor mount, and nothing here yet knows
-/// whether this data must outlive a boot. Accepting it unblocks the CP -- which
-/// is the point -- and keeps the bytes available for the session so their
-/// meaning can be worked out.
-const DEFAULT_SPOOL: &str = "/tmp";
+use crate::store::{Kind, Store};
 
 /// Serve the oem/GEMS channel forever (see [`chan::run`]).
-pub fn run(dev: &Path, uecap_dir: PathBuf, verbose: bool) {
-    let oem = Oem::new(uecap_dir.clone(), verbose);
+pub fn run(dev: &Path, uecap_dir: PathBuf, state_dir: PathBuf, verbose: bool) {
+    let oem = Oem::new(uecap_dir.clone(), verbose).with_store(Store::new(state_dir));
     eprintln!(
         "oem: serving {} on {}{}",
         uecap_dir.display(),
@@ -42,7 +36,7 @@ pub fn run(dev: &Path, uecap_dir: PathBuf, verbose: bool) {
 
 pub struct Oem {
     uecap_dir: PathBuf,
-    spool_dir: PathBuf,
+    store: Store,
     verbose: bool,
 }
 
@@ -60,15 +54,14 @@ impl Oem {
     pub fn new(uecap_dir: PathBuf, verbose: bool) -> Oem {
         Oem {
             uecap_dir,
-            spool_dir: PathBuf::from(DEFAULT_SPOOL),
+            store: Store::new(PathBuf::from(crate::store::DEFAULT_ROOT)),
             verbose,
         }
     }
 
-    /// Redirect CP file writes (tests; the daemon uses [`DEFAULT_SPOOL`]).
-    #[cfg(test)]
-    pub fn with_spool_dir(mut self, dir: PathBuf) -> Oem {
-        self.spool_dir = dir;
+    /// Where the CP's files are kept and looked up.
+    pub fn with_store(mut self, store: Store) -> Oem {
+        self.store = store;
         self
     }
 
@@ -261,9 +254,10 @@ impl Oem {
                 let _ = self.spool(&w);
                 return Vec::new();
             }
+            Some(FileOperation::ReadRequest(r)) => return self.serve_read(req, r),
             other => {
-                // Reads and appends have never been observed; say so loudly
-                // rather than answering something invented.
+                // Appends have never been observed; say so loudly rather than
+                // answering something invented.
                 eprintln!(
                     "oem: unimplemented file operation {}",
                     other.as_ref().map(detail::describe).unwrap_or_default()
@@ -312,21 +306,92 @@ impl Oem {
         }]
     }
 
-    /// Write one chunk into the spool directory; returns the file written.
+    /// Write one chunk, and publish the file once the last one lands.
+    ///
+    /// The CP sends a file as offset/length chunks and says how big the whole
+    /// thing is, so the final chunk is the one whose end reaches `size`. Until
+    /// then the bytes sit in a `.part` that nothing will serve back.
     fn spool(&self, w: &crate::pb::FileWriteRequest) -> std::io::Result<PathBuf> {
         if !w.path.is_empty() && self.verbose {
             eprintln!("oem: ignoring CP-supplied path {:?}", w.path);
         }
-        let path = self.spool_dir.join(spool_name(w));
+        let kind = file_kind(w.file_dir).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("unknown file_dir {:?}", w.file_dir),
+            )
+        })?;
+        let name = safe_name(w.file_name.as_deref().unwrap_or(""));
+        let part = self.store.part(kind, &name)?;
         let mut f = OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
             .truncate(w.offset == 0)
-            .open(&path)?;
+            .open(&part)?;
         f.seek(SeekFrom::Start(w.offset as u64))?;
         f.write_all(&w.data)?;
-        Ok(path)
+        drop(f);
+
+        if w.offset as usize + w.data.len() >= w.size as usize {
+            return self.store.commit(kind, &name);
+        }
+        Ok(part)
+    }
+
+    /// The CP asking for a file back -- how a GDDS restore begins.
+    fn serve_read(
+        &self,
+        req: &ModemSvcMessage,
+        r: &crate::pb::FileReadRequest,
+    ) -> Vec<ModemSvcMessage> {
+        use file_message::FileOperation;
+        // FileReadRequest's dir and name are `required`, unlike the write's.
+        let name = safe_name(&r.file_name);
+        let (result, data) = match file_kind(Some(r.file_dir)) {
+            None => (FileMessageResult::FmInvalidFileDir, Vec::new()),
+            Some(kind) => match self.store.read_path(kind, &name) {
+                None => {
+                    eprintln!("oem: CP asked for {} and we have none", name);
+                    (FileMessageResult::FmInvalidFilePayload, Vec::new())
+                }
+                Some(path) => match fs::read(&path) {
+                    Err(e) => {
+                        eprintln!("oem: read {}: {}", path.display(), e);
+                        (FileMessageResult::FmInternalError, Vec::new())
+                    }
+                    Ok(all) => {
+                        let start = (r.offset as usize).min(all.len());
+                        let end = (start + r.size as usize).min(all.len());
+                        eprintln!(
+                            "oem: serving {} bytes of {} at {} from {}{}",
+                            end - start,
+                            name,
+                            start,
+                            path.display(),
+                            if self.store.is_vendor(kind, &name) {
+                                " (vendor original)"
+                            } else {
+                                ""
+                            }
+                        );
+                        (FileMessageResult::FmSuccess, all[start..end].to_vec())
+                    }
+                },
+            },
+        };
+        vec![ModemSvcMessage {
+            r#type: ModemSvcMessageType::Response as i32,
+            message_id: req.message_id,
+            token: req.token,
+            result: Some(ModemSvcResult::Success as i32),
+            payload: Some(Payload::FileMessage(FileMessage {
+                file_operation: Some(FileOperation::ReadResponse(crate::pb::FileReadResponse {
+                    result: Some(result as i32),
+                    data,
+                })),
+            })),
+        }]
     }
 
     /// The CP's log stream. A regression test lives below: a plain
@@ -413,29 +478,32 @@ fn describe(m: &ModemSvcMessage) -> String {
 
 /// Map a ModemSvcMessage message_id (== payload oneof field number) to its type
 /// name, for logging messages we don't decode.
-/// A filesystem-safe name for a CP file write: the directory it named plus the
-/// basename it asked for, with anything that could escape the spool directory
-/// removed. An empty or hostile name still yields a usable, contained path.
-fn spool_name(w: &crate::pb::FileWriteRequest) -> String {
-    let dir = match w.file_dir.and_then(|d| FileDirectory::try_from(d).ok()) {
-        Some(FileDirectory::MdsLogPath) => "mdslog",
-        Some(FileDirectory::ReplayPath) => "replay",
-        Some(FileDirectory::UecapPath) => "uecap",
-        Some(FileDirectory::SimLogPath) => "simlog",
-        _ => "unknown",
-    };
-    let raw = w.file_name.as_deref().unwrap_or("");
+/// The store class a CP `FileDirectory` names, or None if it names one we do
+/// not keep -- which the schema lets us refuse with FM_INVALID_FILE_DIR.
+fn file_kind(dir: Option<i32>) -> Option<Kind> {
+    match dir.and_then(|d| FileDirectory::try_from(d).ok()) {
+        Some(FileDirectory::MdsLogPath) => Some(Kind::MdsLog),
+        Some(FileDirectory::ReplayPath) => Some(Kind::Replay),
+        Some(FileDirectory::UecapPath) => Some(Kind::Uecap),
+        Some(FileDirectory::SimLogPath) => Some(Kind::SimLog),
+        _ => None,
+    }
+}
+
+/// The basename the CP asked for, stripped of anything that could leave its
+/// directory. An empty or hostile name still yields a usable, contained one.
+fn safe_name(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
     let safe: String = base
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
         .collect();
     let safe = safe.trim_start_matches('.');
-    format!(
-        "oem-{}-{}",
-        dir,
-        if safe.is_empty() { "unnamed.bin" } else { safe }
-    )
+    if safe.is_empty() {
+        "unnamed.bin".to_string()
+    } else {
+        safe.to_string()
+    }
 }
 
 /// Name a ModemSvcMessageType, or show the raw value if the CP invents one.
@@ -692,7 +760,8 @@ mod tests {
         use crate::pb::{file_message::FileOperation, FileWriteRequest};
         let dir = std::env::temp_dir().join(format!("oemtest{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
-        let oem = Oem::new(PathBuf::from("/nonexistent"), false).with_spool_dir(dir.clone());
+        let oem = Oem::new(PathBuf::from("/nonexistent"), false)
+            .with_store(crate::store::Store::new(dir.clone()));
 
         for (offset, byte) in [(0u32, 0xAAu8), (16384, 0xBB)] {
             let req = ModemSvcMessage {
@@ -728,34 +797,87 @@ mod tests {
         }
 
         // Both chunks landed at their offsets, so the file assembles in order.
-        let got = fs::read(dir.join("oem-replay-dds.bin")).expect("spooled file");
+        // 32768 of 65536 arrived, so it is still a .part -- nothing incomplete
+        // is ever served back.
+        let store = crate::store::Store::new(dir.clone());
+        assert!(store.read_path(Kind::Replay, "dds.bin").is_none());
+        let got = fs::read(store.part(Kind::Replay, "dds.bin").unwrap()).expect("part file");
         assert_eq!(got.len(), 32768);
         assert!(got[..16384].iter().all(|b| *b == 0xAA));
         assert!(got[16384..].iter().all(|b| *b == 0xBB));
         fs::remove_dir_all(&dir).ok();
     }
 
-    /// The CP names the file; nothing it can say may escape the spool dir.
+    /// The CP names the file; nothing it can say may leave its directory.
     #[test]
-    fn spool_names_are_contained() {
-        use crate::pb::FileWriteRequest;
-        let mk = |name: &str, dir: Option<i32>| {
-            spool_name(&FileWriteRequest {
-                path: String::new(),
-                size: 0,
-                offset: 0,
-                data: vec![],
-                file_dir: dir,
-                file_name: Some(name.into()),
-            })
-        };
-        let evil = mk("../../etc/passwd", Some(FileDirectory::ReplayPath as i32));
-        assert!(!evil.contains('/') && !evil.contains(".."), "{}", evil);
+    fn names_from_the_modem_are_contained() {
+        assert!(!safe_name("../../etc/passwd").contains('/'));
+        assert!(!safe_name("../../etc/passwd").contains(".."));
+        assert_eq!(safe_name("dds.bin"), "dds.bin");
+        assert_eq!(safe_name(""), "unnamed.bin");
+        assert_eq!(safe_name("/abs/path/x.bin"), "x.bin");
+        // An unknown directory is refused rather than guessed at.
+        assert!(file_kind(Some(99)).is_none());
         assert_eq!(
-            mk("dds.bin", Some(FileDirectory::ReplayPath as i32)),
-            "oem-replay-dds.bin"
+            file_kind(Some(FileDirectory::ReplayPath as i32)),
+            Some(Kind::Replay)
         );
-        assert_eq!(mk("", None), "oem-unknown-unnamed.bin");
+    }
+
+    /// The whole point of persisting: the CP can ask for it back.
+    #[test]
+    fn a_completed_file_is_served_back() {
+        use crate::pb::{file_message::FileOperation, FileReadRequest, FileWriteRequest};
+        let dir = std::env::temp_dir().join(format!("oemread{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let oem = Oem::new(PathBuf::from("/nonexistent"), false)
+            .with_store(crate::store::Store::new(dir.clone()));
+
+        let w = ModemSvcMessage {
+            r#type: ModemSvcMessageType::Request as i32,
+            message_id: 9,
+            token: Some(1),
+            result: None,
+            payload: Some(Payload::FileMessage(FileMessage {
+                file_operation: Some(FileOperation::WriteRequest(FileWriteRequest {
+                    path: String::new(),
+                    size: 8,
+                    offset: 0,
+                    data: b"gddsblob".to_vec(),
+                    file_dir: Some(FileDirectory::ReplayPath as i32),
+                    file_name: Some("dds.bin".into()),
+                })),
+            })),
+        };
+        assert_eq!(oem.handle(&w.encode_to_vec()).len(), 1);
+
+        let r = ModemSvcMessage {
+            r#type: ModemSvcMessageType::Request as i32,
+            message_id: 9,
+            token: Some(2),
+            result: None,
+            payload: Some(Payload::FileMessage(FileMessage {
+                file_operation: Some(FileOperation::ReadRequest(FileReadRequest {
+                    size: 64,
+                    offset: 0,
+                    file_dir: FileDirectory::ReplayPath as i32,
+                    file_name: "dds.bin".into(),
+                })),
+            })),
+        };
+        let replies = oem.handle(&r.encode_to_vec());
+        assert_eq!(replies.len(), 1);
+        let m = ModemSvcMessage::decode(&replies[0][..]).expect("decode");
+        assert_eq!(m.token, Some(2));
+        let Some(Payload::FileMessage(fm)) = &m.payload else {
+            panic!("no file payload")
+        };
+        let Some(FileOperation::ReadResponse(rr)) = &fm.file_operation else {
+            panic!("not a read response")
+        };
+        assert_eq!(rr.result, Some(FileMessageResult::FmSuccess as i32));
+        assert_eq!(rr.data, b"gddsblob");
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

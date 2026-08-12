@@ -1,0 +1,175 @@
+//! Where the modem's files live.
+//!
+//! The CP both reads and writes files through us, and until now the two halves
+//! disagreed: reads came from the vendor partitions and writes went to tmpfs, so
+//! every boot the modem re-read the factory copy and its own updates evaporated.
+//! Both `nv_*.bin` (RFS) and `dds.bin` (the GDDS NV backup, which the CP
+//! explicitly restores from) worked that way.
+//!
+//! So: **our copy wins, the vendor partition is the fallback.** A file the CP
+//! has written is served back to it; one it has never written comes from the
+//! read-only factory image, which is also what happens on a fresh install. The
+//! vendor partitions are mounted `ro` (both `/mnt/vendor/efs` and
+//! `/mnt/vendor/modem_userdata` are f2fs, read-only), so our copy has to live
+//! elsewhere regardless.
+//!
+//! Writing to our own root rather than to the vendor partitions is also a
+//! deliberate safety margin, not only a consequence of the `ro` mounts. These
+//! files are the modem's calibration and NV state; a bug here that corrupted
+//! `/mnt/vendor/efs` would take the factory copy with it and leave nothing to
+//! fall back to. **Once this code has proven itself, mounting those partitions
+//! `rw` and writing in place is a reasonable next step** -- it would give
+//! parity with downstream and let the two stacks share one state. Until then
+//! the fallback is genuinely a fallback: the factory image stays pristine and
+//! deleting our root restores the original behaviour exactly.
+//!
+//! Writes land in a `.part` file and are renamed into place only when the CP
+//! says the transfer is done. A rename is atomic, so an interrupted write --
+//! a crash, a reboot, a truncated transfer -- can never become the file we serve
+//! back. That is the discipline downstream's own efs directory shows, where
+//! `nv_normal.bin` sits beside a `.tmp` and an `.md5`.
+
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The default writable root. `/var/lib` is on the (writable) rootfs; the
+/// vendor partitions this mirrors are not writable by us.
+pub const DEFAULT_ROOT: &str = "/var/lib/exynos-modem";
+
+/// A class of modem file, which fixes both our subdirectory and the read-only
+/// vendor directory we fall back to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// NV images served over RFS.
+    Efs,
+    /// The GDDS backup (`replay/dds.bin`) the CP writes over oem_ipc1.
+    Replay,
+    /// Modem log dumps; no vendor original.
+    MdsLog,
+    /// SIM log dumps; no vendor original.
+    SimLog,
+    /// UE capability config -- served from firmware, never written here.
+    Uecap,
+}
+
+impl Kind {
+    fn subdir(self) -> &'static str {
+        match self {
+            Kind::Efs => "efs",
+            Kind::Replay => "replay",
+            Kind::MdsLog => "mdslog",
+            Kind::SimLog => "simlog",
+            Kind::Uecap => "uecap",
+        }
+    }
+
+    /// The read-only vendor directory holding the factory original, if any.
+    fn vendor(self) -> Option<&'static str> {
+        match self {
+            Kind::Efs => Some("/mnt/vendor/efs"),
+            Kind::Replay => Some("/mnt/vendor/modem_userdata/replay"),
+            _ => None,
+        }
+    }
+}
+
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn new(root: PathBuf) -> Store {
+        Store { root }
+    }
+
+    /// Our directory for @kind, created on demand.
+    fn dir(&self, kind: Kind) -> io::Result<PathBuf> {
+        let d = self.root.join(kind.subdir());
+        fs::create_dir_all(&d)?;
+        Ok(d)
+    }
+
+    /// Our copy of @name, whether or not it exists yet.
+    pub fn own(&self, kind: Kind, name: &str) -> PathBuf {
+        self.root.join(kind.subdir()).join(name)
+    }
+
+    /// The file to serve the CP: our copy if we have one, else the vendor
+    /// original. None when neither exists.
+    pub fn read_path(&self, kind: Kind, name: &str) -> Option<PathBuf> {
+        let own = self.own(kind, name);
+        if own.is_file() {
+            return Some(own);
+        }
+        let vendor = Path::new(kind.vendor()?).join(name);
+        vendor.is_file().then_some(vendor)
+    }
+
+    /// True if the path we would serve is the read-only vendor original --
+    /// worth saying once in the log, since it means the CP's own updates have
+    /// not been seen yet.
+    pub fn is_vendor(&self, kind: Kind, name: &str) -> bool {
+        !self.own(kind, name).is_file()
+    }
+
+    /// The in-progress file for a write. Renamed over the real one by
+    /// [`Store::commit`]; left behind (and ignored by readers) otherwise.
+    pub fn part(&self, kind: Kind, name: &str) -> io::Result<PathBuf> {
+        Ok(self.dir(kind)?.join(format!("{}.part", name)))
+    }
+
+    /// Publish a completed write. Atomic: readers see the old file or the new
+    /// one, never a half-written mixture.
+    pub fn commit(&self, kind: Kind, name: &str) -> io::Result<PathBuf> {
+        let dest = self.dir(kind)?.join(name);
+        fs::rename(self.part(kind, name)?, &dest)?;
+        Ok(dest)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("store{}{}", std::process::id(), tag));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn our_copy_wins_over_the_vendor_original() {
+        let root = tmp("own");
+        let s = Store::new(root.clone());
+        // Nothing written yet: the vendor original is what would be served,
+        // and on this host there is none, so nothing at all.
+        assert!(s.is_vendor(Kind::Efs, "nv_normal.bin"));
+
+        fs::create_dir_all(root.join("efs")).unwrap();
+        fs::write(s.own(Kind::Efs, "nv_normal.bin"), b"ours").unwrap();
+        assert!(!s.is_vendor(Kind::Efs, "nv_normal.bin"));
+        assert_eq!(
+            s.read_path(Kind::Efs, "nv_normal.bin"),
+            Some(s.own(Kind::Efs, "nv_normal.bin"))
+        );
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn a_partial_write_is_never_served() {
+        let root = tmp("part");
+        let s = Store::new(root.clone());
+        let part = s.part(Kind::Replay, "dds.bin").unwrap();
+        fs::write(&part, b"half").unwrap();
+        // A .part on disk must not become the file we hand back.
+        assert!(s.read_path(Kind::Replay, "dds.bin").is_none());
+        s.commit(Kind::Replay, "dds.bin").unwrap();
+        assert_eq!(
+            fs::read(s.read_path(Kind::Replay, "dds.bin").unwrap()).unwrap(),
+            b"half"
+        );
+        assert!(!part.exists(), "the .part is consumed by the rename");
+        fs::remove_dir_all(&root).ok();
+    }
+}

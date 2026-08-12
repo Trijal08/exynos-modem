@@ -33,6 +33,7 @@ mod oem;
 mod pb;
 mod radioext;
 mod rfs;
+mod store;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -75,6 +76,7 @@ fn parse_dev(v: OsString) -> Dev {
 
 struct Config {
     model: boot::Model,
+    state_dir: PathBuf,
     boot: Dev,
     rfs: Dev,
     oem: Dev,
@@ -98,6 +100,8 @@ CP and serves rfs + oem on their default nodes.
       --oem-radioext-dev PATH  radioext/coex node   (default /dev/umts_oem0)
       --oem-gipc-dev PATH      GEMS GIPC node       (default /dev/umts_oem3)
       --uecap-dir PATH    UE-cap config directory   (default /vendor/firmware/uecapconfig)
+      --state-dir PATH    where the modem's own files are kept, preferred over
+                          the read-only vendor partitions (default /var/lib/exynos-modem)
   -h, --help              show this help
 
 Pass `none` to a --*-dev option to disable that channel, e.g. `--boot-dev none`
@@ -108,6 +112,7 @@ fn parse_args() -> Config {
 
     let mut cfg = Config {
         model: boot::Model::S5300,
+        state_dir: PathBuf::from(store::DEFAULT_ROOT),
         boot: Dev::Default,
         rfs: Dev::Default,
         oem: Dev::Default,
@@ -158,6 +163,7 @@ fn parse_args() -> Config {
             Long("oem-radioext-dev") => parser.value().map(|v| cfg.radioext = parse_dev(v)),
             Long("oem-gipc-dev") => parser.value().map(|v| cfg.gipc = parse_dev(v)),
             Long("uecap-dir") => parser.value().map(|v| cfg.uecap_dir = PathBuf::from(v)),
+            Long("state-dir") => parser.value().map(|v| cfg.state_dir = PathBuf::from(v)),
             _ => Err(arg.unexpected()),
         };
         if let Err(e) = r {
@@ -172,6 +178,7 @@ fn main() {
     let cfg = parse_args();
     let verbose = cfg.verbose;
     let uecap_dir = cfg.uecap_dir;
+    let state_dir = cfg.state_dir;
     let model = cfg.model;
 
     let mut handles = Vec::new();
@@ -179,7 +186,10 @@ fn main() {
     // Readers first: they open + block on read before boot drives the CP online,
     // so no early request is lost.
     if let Some(dev) = cfg.oem.resolve(DEFAULT_OEM_DEV) {
-        handles.push(thread::spawn(move || oem::run(&dev, uecap_dir, verbose)));
+        let sd = state_dir.clone();
+        handles.push(thread::spawn(move || {
+            oem::run(&dev, uecap_dir, sd, verbose)
+        }));
     }
     if let Some(dev) = cfg.gipc.resolve(DEFAULT_GIPC_DEV) {
         handles.push(thread::spawn(move || gipc::run(&dev, verbose)));
@@ -188,7 +198,8 @@ fn main() {
         handles.push(thread::spawn(move || radioext::run(&dev, verbose)));
     }
     if let Some(dev) = cfg.rfs.resolve(DEFAULT_RFS_DEV) {
-        handles.push(thread::spawn(move || rfs::run(&dev, verbose)));
+        let sd = state_dir.clone();
+        handles.push(thread::spawn(move || rfs::run(&dev, sd, verbose)));
     }
     if let Some(dev) = cfg.boot.resolve(DEFAULT_BOOT_DEV) {
         handles.push(thread::spawn(move || boot::run(model, &dev)));

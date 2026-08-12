@@ -3,10 +3,15 @@
 //! Answers the modem's file requests: it read-serves the carrier config the CP
 //! pulls after attach (/vendor/firmware/carrierconfig, path-whitelisted like
 //! downstream rfsd) so SETUP_DATA_CALL stops failing with "no carrier config",
-//! and it sinks the modem's NV writes to tmpfs (a re-derivable cache -- the CP
-//! recompiles NV every cold boot, so a volatile sink is functionally correct and
-//! keeps us off the device's flash).  NV reads come from the factory nv_*.bin
-//! the init mounts read-only under /mnt/vendor/efs.
+//! and it serves the NV images.
+//!
+//! NV writes used to go to tmpfs on the reasoning that the CP recompiles NV
+//! every cold boot, so a volatile sink was "functionally correct". Hardware says
+//! otherwise: the image the CP writes back is not the one it read -- 482,808
+//! bytes against the factory 524,288, a declared-length field 22 bytes shorter,
+//! and whole regions rewritten including one where the factory copy holds
+//! readable APN strings. That is state, not a re-emission. So writes persist
+//! now, and reads prefer our copy over the factory original (see store.rs).
 //!
 //! Wire framing (docs/subsystems/modem/reference/rfs-protocol.md, RE'd from downstream rfsd):
 //!   u16 cmd @0, u16 token @2, u32 len @4 (payload bytes), then payload.
@@ -16,8 +21,10 @@
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
+
+use crate::store::{Kind, Store};
 
 const RFS_READ: u16 = 0x0001;
 const RFS_WRITE: u16 = 0x0002;
@@ -42,21 +49,13 @@ fn le32(b: &[u8]) -> u32 {
 }
 
 /// NV files served read-only from the factory efs mount (init mounts it ro).
-fn nv_path(fid: u32) -> Option<&'static str> {
+/// The NV image an RFS file id names.
+fn nv_name(fid: u32) -> Option<&'static str> {
     match fid {
-        1 => Some("/mnt/vendor/efs/nv_normal.bin"),
-        2 => Some("/mnt/vendor/efs/nv_protected.bin"),
-        3 => Some("/mnt/vendor/efs/nv_user.bin"),
+        1 => Some("nv_normal.bin"),
+        2 => Some("nv_protected.bin"),
+        3 => Some("nv_user.bin"),
         _ => None,
-    }
-}
-
-fn nv_sink(fid: u32) -> &'static str {
-    match fid {
-        1 => "/tmp/rfs-nv_normal.bin",
-        2 => "/tmp/rfs-nv_protected.bin",
-        3 => "/tmp/rfs-nv_user.bin",
-        _ => "/tmp/rfs-nv-x.bin",
     }
 }
 
@@ -93,17 +92,19 @@ struct Fent {
 
 struct Rfs {
     dev: File,
+    store: Store,
     verbose: bool,
     files: Vec<Fent>,
     txbuf: Vec<u8>,
 }
 
 impl Rfs {
-    fn new(dev: File, verbose: bool) -> Rfs {
+    fn new(dev: File, store: Store, verbose: bool) -> Rfs {
         let mut files = Vec::with_capacity(MAXFID);
         files.resize_with(MAXFID, Fent::default);
         Rfs {
             dev,
+            store,
             verbose,
             files,
             txbuf: vec![0u8; 0x14 + CHUNK + 8],
@@ -184,7 +185,10 @@ impl Rfs {
     }
 
     fn open_fid(&mut self, fid: u32) {
-        let src = nv_path(fid).and_then(|p| File::open(p).ok());
+        // Our copy if the CP has ever written one, else the factory image.
+        let src = nv_name(fid)
+            .and_then(|n| self.store.read_path(Kind::Efs, n))
+            .and_then(|p| File::open(p).ok());
         let size = file_size(&src);
         let e = &mut self.files[fid as usize];
         *e = Fent {
@@ -271,7 +275,7 @@ impl Rfs {
                 // on demand (read source = factory RO nv_*.bin).
                 if (fid as usize) < MAXFID
                     && !self.files[fid as usize].used
-                    && nv_path(fid).is_some()
+                    && nv_name(fid).is_some()
                 {
                     self.open_fid(fid);
                 }
@@ -293,19 +297,26 @@ impl Rfs {
                     }
                     self.read_step(fid);
                 } else if iotype == IO_WRITE {
-                    // tmpfs sink -- no rw vendor mount (see module header).
-                    let sink = OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(true)
-                        .open(nv_sink(fid))
-                        .ok();
+                    // Into a .part; RFS_CLOSE renames it over our copy, so an
+                    // interrupted write is never served back to the CP.
+                    let part = nv_name(fid).and_then(|n| self.store.part(Kind::Efs, n).ok());
+                    let sink = part.as_ref().and_then(|p| {
+                        OpenOptions::new()
+                            .write(true)
+                            .create(true)
+                            .truncate(true)
+                            .open(p)
+                            .ok()
+                    });
+                    if sink.is_none() {
+                        eprintln!("rfs: cannot open a write sink for fid={}", fid);
+                    }
                     let e = &mut self.files[fid as usize];
                     e.wfd = sink;
                     e.woff = off as i64;
                     e.wremain = iolen as i64;
                     if self.verbose {
-                        eprintln!("rfs: IO write fid={} len={} -> tmpfs", fid, iolen);
+                        eprintln!("rfs: IO write fid={} len={}", fid, iolen);
                     }
                     self.write_req(fid);
                 } else {
@@ -364,7 +375,18 @@ impl Rfs {
                 }
                 let fid = le32(&f[8..]);
                 if (fid as usize) < MAXFID && self.files[fid as usize].used {
+                    // Publish a completed write before dropping the entry: the
+                    // rename is what makes the CP's image ours to serve back.
+                    let wrote = self.files[fid as usize].wfd.is_some();
                     self.files[fid as usize] = Fent::default();
+                    if wrote {
+                        if let Some(name) = nv_name(fid) {
+                            match self.store.commit(Kind::Efs, name) {
+                                Ok(p) => eprintln!("rfs: stored {} -> {}", name, p.display()),
+                                Err(e) => eprintln!("rfs: commit {}: {}", name, e),
+                            }
+                        }
+                    }
                 }
                 self.op_status(token, fid, 0);
             }
@@ -399,11 +421,11 @@ fn poll_in(fd: std::os::unix::io::RawFd, ms: i32) -> i32 {
 }
 
 /// Serve the RFS port forever, reopening on error (fresh CP => fresh fid table).
-pub fn run(dev: &Path, verbose: bool) {
+pub fn run(dev: &Path, state_dir: PathBuf, verbose: bool) {
     eprintln!("rfs: serving on {}", dev.display());
     loop {
         match OpenOptions::new().read(true).write(true).open(dev) {
-            Ok(f) => serve(Rfs::new(f, verbose)),
+            Ok(f) => serve(Rfs::new(f, Store::new(state_dir.clone()), verbose)),
             Err(e) => eprintln!("rfs: {}: {}, retrying", dev.display(), e),
         }
         std::thread::sleep(Duration::from_secs(1));
