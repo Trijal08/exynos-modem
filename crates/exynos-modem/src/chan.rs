@@ -1,0 +1,82 @@
+//! The shared serve loop for the CP's message-per-frame chardev channels.
+//!
+//! Each of the OEM channels is the same shape at the transport level: one
+//! `read()` returns exactly one application message (the kernel strips the
+//! EXYNOS link header and reassembles any multi-frame packet), and one
+//! `write()` sends exactly one. Only the schema on top differs, so the loop
+//! lives here and each channel supplies a [`Handler`].
+
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::path::Path;
+use std::time::Duration;
+
+/// The kernel reassembles one EXYNOS multi-frame packet per read().  Its link
+/// header has an 8-bit fragment countdown, so the largest possible message is
+/// 256 full 2036-byte payload fragments (a 2048-byte FMT frame minus header).
+pub const MAX_MSG: usize = 256 * (2048 - 12);
+
+pub trait Handler {
+    /// Short channel name for log lines.
+    fn name(&self) -> &str;
+
+    /// Decode one received message and return the encoded replies (0 or more).
+    fn handle(&self, frame: &[u8]) -> Vec<Vec<u8>>;
+}
+
+/// Serve a channel forever, reopening on error.  The device node exists from
+/// s5300 probe but only carries traffic once the CP is ONLINE; a read/write
+/// error (e.g. a CP crash+reboot cycle) just reopens and resumes.
+pub fn run(dev: &Path, handler: &dyn Handler) {
+    loop {
+        match serve(dev, handler) {
+            Ok(()) => eprintln!("{}: {} closed, reopening", handler.name(), dev.display()),
+            Err(e) => eprintln!("{}: {}: {}, retrying", handler.name(), dev.display(), e),
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn serve(dev: &Path, handler: &dyn Handler) -> io::Result<()> {
+    let mut f = OpenOptions::new().read(true).write(true).open(dev)?;
+    let mut buf = vec![0u8; MAX_MSG];
+    loop {
+        let n = match f.read(&mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        for out in handler.handle(&buf[..n]) {
+            write_frame(&mut f, &out)?;
+        }
+    }
+}
+
+/// Write one message as exactly one frame.  The kernel wraps the whole buffer in
+/// one link frame and returns the full count or an error -- never a short write
+/// -- so this is a single write() per message; loop only for EINTR.
+fn write_frame(f: &mut impl Write, msg: &[u8]) -> io::Result<()> {
+    loop {
+        match f.write(msg) {
+            Ok(n) if n == msg.len() => return Ok(()),
+            Ok(n) => return Err(io::Error::other(format!("short write {}/{}", n, msg.len()))),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Hex for a log line, truncated so a stray large message cannot flood the
+/// console.
+pub fn hex(bytes: &[u8]) -> String {
+    const MAX: usize = 64;
+    let mut s = String::with_capacity(2 * bytes.len().min(MAX) + 8);
+    for b in bytes.iter().take(MAX) {
+        s.push_str(&format!("{:02x}", b));
+    }
+    if bytes.len() > MAX {
+        s.push_str(&format!("... ({} bytes)", bytes.len()));
+    }
+    s
+}

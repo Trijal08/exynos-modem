@@ -1,0 +1,201 @@
+//! The oem_ipc3 channel (`/dev/umts_oem3`), the GEMS "GIPC" services.
+//!
+//! The same `shared_modem_platform` that owns oem_ipc1 owns this one, but the
+//! envelope is different (proto/gipc.proto) and so is the traffic: the CP's own
+//! temperature sensors and its modem statistics. Unlike the coex indications on
+//! oem_ipc0, **these want an answer** -- downstream acks every one, and on
+//! mainline the CP sent a single temperature report and then stopped, which is
+//! what an unacked service looks like from the outside.
+//!
+//! The ack needs no knowledge of the service: it is the request's envelope with
+//! the type flipped to 1 and the payload dropped. So this handler answers
+//! everything and decodes only what it can usefully log.
+
+use std::path::Path;
+
+use prost::Message;
+
+use crate::chan::{self, Handler};
+use crate::pb::gipc::{GipcMessage, ModemTemperatureSetRequest};
+
+/// `service` of gems.gtemperature, whose payload we decode for the log line.
+const SVC_GTEMPERATURE: u32 = 0x4b10_e343;
+/// `service` of gems.modem_stat -- named for the log; payload not decoded.
+const SVC_MODEM_STAT: u32 = 0x51dd_d8d6;
+
+/// A CP -> AP request or indication; the AP answers with type 1.
+const TYPE_REQUEST: u32 = 0;
+const TYPE_RESPONSE: u32 = 1;
+
+/// Serve the GIPC channel forever (see [`chan::run`]).
+pub fn run(dev: &Path, verbose: bool) {
+    let g = Gipc::new(verbose);
+    eprintln!(
+        "gipc: serving {}{}",
+        dev.display(),
+        if verbose { " (verbose)" } else { "" }
+    );
+    chan::run(dev, &g);
+}
+
+pub struct Gipc {
+    verbose: bool,
+}
+
+impl Handler for Gipc {
+    fn name(&self) -> &str {
+        "gipc"
+    }
+
+    fn handle(&self, frame: &[u8]) -> Vec<Vec<u8>> {
+        Gipc::handle(self, frame)
+    }
+}
+
+impl Gipc {
+    pub fn new(verbose: bool) -> Gipc {
+        Gipc { verbose }
+    }
+
+    /// Decode one frame and return the encoded replies (0 or 1).
+    pub fn handle(&self, frame: &[u8]) -> Vec<Vec<u8>> {
+        let req = match GipcMessage::decode(frame) {
+            Ok(m) => m,
+            Err(e) => {
+                eprintln!(
+                    "gipc: decode failed ({} bytes): {} [{}]",
+                    frame.len(),
+                    e,
+                    chan::hex(frame)
+                );
+                return Vec::new();
+            }
+        };
+
+        // Anything already carrying type 1 is an answer to something we sent;
+        // we send nothing, so it is unexpected. Never ack an ack.
+        if req.r#type != Some(TYPE_REQUEST) {
+            eprintln!(
+                "gipc: unexpected type {:?} from service {:#010x} seq {:?}",
+                req.r#type,
+                req.service.unwrap_or(0),
+                req.sequence
+            );
+            return Vec::new();
+        }
+
+        self.log(&req);
+
+        vec![GipcMessage {
+            r#type: Some(TYPE_RESPONSE),
+            endpoint: req.endpoint,
+            service: req.service,
+            method: req.method,
+            payload: None,
+            sequence: req.sequence,
+        }
+        .encode_to_vec()]
+    }
+
+    /// One line per request. Temperature is decoded because it is the reason
+    /// this channel is interesting: it is the only path by which the CP's own
+    /// sensors reach the AP.
+    fn log(&self, req: &GipcMessage) {
+        let svc = req.service.unwrap_or(0);
+        let payload = req.payload.as_deref().unwrap_or(&[]);
+        if svc == SVC_GTEMPERATURE {
+            match ModemTemperatureSetRequest::decode(payload) {
+                Ok(t) => {
+                    let temps: Vec<String> = t
+                        .sensors
+                        .iter()
+                        .map(|s| {
+                            format!(
+                                "{}:{:.1}C",
+                                s.index.unwrap_or(-1),
+                                s.temperature.unwrap_or(0) as f64 / 1000.0
+                            )
+                        })
+                        .collect();
+                    eprintln!("gipc: cp temperature {}", temps.join(" "));
+                }
+                Err(e) => eprintln!(
+                    "gipc: temperature decode failed: {} [{}]",
+                    e,
+                    chan::hex(payload)
+                ),
+            }
+            return;
+        }
+        if self.verbose {
+            let name = match svc {
+                SVC_MODEM_STAT => "modem_stat",
+                _ => "unknown",
+            };
+            eprintln!(
+                "gipc <= {} service {:#010x} method {:#010x} seq {:?} [{}]",
+                name,
+                svc,
+                req.method.unwrap_or(0),
+                req.sequence,
+                chan::hex(payload)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A temperature report the stock daemon read on /dev/oem_ipc3, verbatim
+    /// (research/re/smp_boot.strace, fd 11).  Byte-for-byte what mainline was
+    /// dropping as `fmt rxq drop unhandled ch 0x84 payload 79 first 0x2a`.
+    const TEMP_REPORT: &[u8] = &[
+        0x2a, 0x3c, 0x0a, 0x08, 0x08, 0x00, 0x10, 0xc0, 0xb8, 0x02, 0x18, 0x01, 0x0a, 0x08, 0x08,
+        0x01, 0x10, 0xa8, 0xc0, 0x02, 0x18, 0x01, 0x0a, 0x08, 0x08, 0x02, 0x10, 0xc0, 0xb8, 0x02,
+        0x18, 0x01, 0x0a, 0x08, 0x08, 0x03, 0x10, 0xd8, 0xb0, 0x02, 0x18, 0x01, 0x0a, 0x08, 0x08,
+        0x04, 0x10, 0xd0, 0x89, 0x02, 0x18, 0x01, 0x0a, 0x08, 0x08, 0x05, 0x10, 0xe8, 0x81, 0x02,
+        0x18, 0x01, 0x08, 0x00, 0x10, 0x84, 0x01, 0x1d, 0x43, 0xe3, 0x10, 0x4b, 0x25, 0x57, 0x02,
+        0x4d, 0x59, 0x38, 0x02,
+    ];
+
+    /// The ack the stock daemon wrote back to it, verbatim (same capture).
+    const TEMP_ACK: &[u8] = &[
+        0x08, 0x01, 0x10, 0x84, 0x01, 0x1d, 0x43, 0xe3, 0x10, 0x4b, 0x25, 0x57, 0x02, 0x4d, 0x59,
+        0x38, 0x02,
+    ];
+
+    #[test]
+    fn decodes_the_stock_temperature_report() {
+        let m = GipcMessage::decode(TEMP_REPORT).expect("decode");
+        assert_eq!(m.r#type, Some(TYPE_REQUEST));
+        assert_eq!(m.endpoint, Some(132)); // == channel 0x84
+        assert_eq!(m.service, Some(SVC_GTEMPERATURE));
+        assert_eq!(m.sequence, Some(2));
+
+        let t = ModemTemperatureSetRequest::decode(m.payload.expect("payload").as_slice())
+            .expect("decode sensors");
+        let temps: Vec<i64> = t.sensors.iter().map(|s| s.temperature.unwrap()).collect();
+        assert_eq!(temps, vec![40000, 41000, 40000, 39000, 34000, 33000]);
+        assert!(t.sensors.iter().all(|s| s.window_changed == Some(true)));
+    }
+
+    /// The point of the handler: our ack must be the stock daemon's ack.
+    #[test]
+    fn acks_byte_for_byte_like_stock() {
+        let replies = Gipc::new(false).handle(TEMP_REPORT);
+        assert_eq!(replies.len(), 1);
+        assert_eq!(replies[0], TEMP_ACK);
+    }
+
+    #[test]
+    fn responses_are_not_acked() {
+        assert!(Gipc::new(false).handle(TEMP_ACK).is_empty());
+    }
+
+    #[test]
+    fn garbage_is_dropped_not_answered() {
+        assert!(Gipc::new(false).handle(&[0xff, 0xff, 0xff]).is_empty());
+    }
+}

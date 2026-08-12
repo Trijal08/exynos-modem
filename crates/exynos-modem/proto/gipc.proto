@@ -1,0 +1,50 @@
+// The GEMS "GIPC" wire schema for oem_ipc3 (channel 0x84), the second protobuf
+// protocol the CP speaks on the OEM channels. It is NOT the ModemSvcMessage
+// envelope of oem_ipc1/oem_ipc0: the payload rides an explicit bytes field and
+// the service is named by a pair of hashes rather than by a message id.
+//
+// The envelope below is reconstructed from the wire -- the stock daemon's own
+// traffic in research/re/smp_boot.strace (fd 11) -- not from an embedded
+// descriptor, so the field names are ours. The field numbers, wire types and
+// semantics are what stock sends and accepts.
+//
+// The service payloads are the opposite: those ARE descriptor-derived, from
+// research/exynos-modem/gtemperature.proto (package gems.gtemperature), kept
+// field-exact.
+
+syntax = "proto2";
+
+package gipc;
+
+// One message in either direction. On the wire the CP emits field 5 first and
+// the rest after it; protobuf is order-independent, so the encoder here writing
+// them in tag order is equivalent.
+message GipcMessage {
+  // 0 = request/indication (CP -> AP), 1 = response (AP -> CP).
+  optional uint32 type = 1;
+  // The channel id, i.e. 132 for oem_ipc3. Echoed back rather than assumed.
+  optional uint32 endpoint = 2;
+  // Service and method identifiers, constant per service. Observed:
+  //   0x4b10e343 / 0x594d0257  gems.gtemperature
+  //   0x51ddd8d6 / 0xa935501b  gems.modem_stat
+  //   0x52ad37c9 / 0x179f1afd  the boot handshake
+  optional fixed32 service = 3;
+  optional fixed32 method = 4;
+  // The service message, absent when empty (an ack carries no payload).
+  optional bytes payload = 5;
+  // Transaction id; a response echoes the request's.
+  optional uint32 sequence = 7;
+}
+
+// --- gems.gtemperature (descriptor-derived) ---
+
+message ModemTemperatureSensor {
+  optional int64 index = 1;
+  // Milli-degrees Celsius.
+  optional int64 temperature = 2;
+  optional bool window_changed = 3;
+}
+
+message ModemTemperatureSetRequest {
+  repeated ModemTemperatureSensor sensors = 1;
+}

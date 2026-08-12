@@ -73,7 +73,8 @@ fn verify_modem_is_s5300(img: &mut File, toc: &[u8]) -> io::Result<String> {
         toc_find(toc, "INFO").ok_or_else(|| err("no INFO section -- unrecognised modem image"))?;
     let mut buf = vec![0u8; info.size as usize];
     img.seek(SeekFrom::Start(info.offset as u64))?;
-    img.read_exact(&mut buf).map_err(|_| err("INFO read fail"))?;
+    img.read_exact(&mut buf)
+        .map_err(|_| err("INFO read fail"))?;
     let version = parse_info_version(&buf)
         .ok_or_else(|| err("INFO unparseable -- unrecognised modem image"))?;
     if !version_is_s5300(&version) {
@@ -142,18 +143,18 @@ fn assemble_handover(ids: &PlatIds, imei1: &[u8], imei2: &[u8], cpsha: &[u8]) ->
     let mut b = vec![0u8; HANDOVER_SIZE];
     put_u32(&mut b, 0, 1); // version (constant)
     put_u32(&mut b, 4, ids.platform); // project_id
-    // revision @8 = 0 (no chosen/plat node on tegu)
+                                      // revision @8 = 0 (no chosen/plat node on tegu)
     put_u32(&mut b, 12, ids.major); // major_id
     put_u32(&mut b, 16, ids.minor); // minor_id
     put_u32(&mut b, 20, ids.modem_sku); // modem_sku
     put_u32(&mut b, 24, ids.modem_hw); // modem_hw
-    // cpinfo @28,32,36 = 0
+                                       // cpinfo @28,32,36 = 0
     put_u32(&mut b, 40, ids.rf_sub); // rf_sub
     put_u32(&mut b, 44, ids.rfid); // rf_config
     put_u32(&mut b, 48, ids.product); // reserved[0]
     put_u32(&mut b, 52, ids.stage); // reserved[1]
     put_u32(&mut b, 56, ids.variant); // reserved[2]
-    // reserved[3] @60 = 0 (production; the userdebug 0x6816544d marker is dropped)
+                                      // reserved[3] @60 = 0 (production; the userdebug 0x6816544d marker is dropped)
     put_cstr(&mut b, 64, 16, imei1); // cpid[0]
     put_cstr(&mut b, 80, 16, imei2); // cpid[1]
     let n = cpsha.len().min(64);
@@ -171,7 +172,9 @@ fn check_handover_against_baked(built: &[u8]) {
     if baked.len() < HANDOVER_SIZE {
         return;
     }
-    let diffs: Vec<usize> = (0..HANDOVER_SIZE).filter(|&i| built[i] != baked[i]).collect();
+    let diffs: Vec<usize> = (0..HANDOVER_SIZE)
+        .filter(|&i| built[i] != baked[i])
+        .collect();
     if diffs.is_empty() {
         eprintln!("boot: dynamic handover byte-identical to baked blob");
     } else if diffs.iter().all(|&i| (60..64).contains(&i)) {
@@ -296,8 +299,12 @@ fn boot(dev_path: &Path, reset: Option<ResetMode>, dump_reason: bool) -> io::Res
     }
     let mut pbl = vec![0u8; boot.size as usize];
     img.seek(SeekFrom::Start(boot.offset as u64))?;
-    img.read_exact(&mut pbl).map_err(|_| err("BOOT read fail"))?;
-    eprintln!("boot: BOOT {:#x} bytes @ file {:#x}", boot.size, boot.offset);
+    img.read_exact(&mut pbl)
+        .map_err(|_| err("BOOT read fail"))?;
+    eprintln!(
+        "boot: BOOT {:#x} bytes @ file {:#x}",
+        boot.size, boot.offset
+    );
 
     let mut dev = open_boot_dev(dev_path)?;
     let fd = dev.as_raw_fd();
@@ -310,7 +317,10 @@ fn boot(dev_path: &Path, reset: Option<ResetMode>, dump_reason: bool) -> io::Res
         // Best-effort -- on failure we still recover below.
         if dump_reason {
             if let Err(e) = dump_crash_reason(fd, &pbl, boot.load) {
-                eprintln!("boot: crash-reason dump-boot failed: {} (recovering anyway)", e);
+                eprintln!(
+                    "boot: crash-reason dump-boot failed: {} (recovering anyway)",
+                    e
+                );
             }
         }
         // A re-boot without a CP reset stalls the PBL download at boot_stage 0
@@ -330,17 +340,44 @@ fn boot(dev_path: &Path, reset: Option<ResetMode>, dump_reason: bool) -> io::Res
     // VSS(3)/APM(4) from modem.bin, then NV_NORM(5)/NV_PROT(6)/REPLAY(7).
     let mut frame = vec![0u8; 12 + MSS];
     let toc0 = toc_entry(&toc, 0).1;
-    dl_section(&mut dev, fd, &mut img, toc0.offset, toc0.size, 1, 0, &mut frame)?;
+    dl_section(
+        &mut dev,
+        fd,
+        &mut img,
+        toc0.offset,
+        toc0.size,
+        1,
+        0,
+        &mut frame,
+    )?;
     for (s, name) in IMAGE_SECS.iter().enumerate() {
         let e = toc_find(&toc, name).ok_or_else(|| err(format!("missing TOC section {}", name)))?;
         let crc = if s == 0 { e.crc } else { 0 }; // CRC-verify MAIN only
-        dl_section(&mut dev, fd, &mut img, e.offset, e.size, 2 + s as u32, crc, &mut frame)?;
+        dl_section(
+            &mut dev,
+            fd,
+            &mut img,
+            e.offset,
+            e.size,
+            2 + s as u32,
+            crc,
+            &mut frame,
+        )?;
     }
     for (s, (toc_name, path)) in NV_SECS.iter().enumerate() {
         let e = toc_find(&toc, toc_name)
             .ok_or_else(|| err(format!("missing TOC section {}", toc_name)))?;
         let mut nv = File::open(path).map_err(|e| err(format!("cannot open {}: {}", path, e)))?;
-        dl_section(&mut dev, fd, &mut nv, 0, e.size, 5 + s as u32, 0, &mut frame)?;
+        dl_section(
+            &mut dev,
+            fd,
+            &mut nv,
+            0,
+            e.size,
+            5 + s as u32,
+            0,
+            &mut frame,
+        )?;
     }
 
     // REPLAY (stage 7): the anti-rollback archive, rebuilt in-process from the RO
@@ -479,14 +516,14 @@ mod tests {
         let b = assemble_handover(&IDS, imei1, imei2, &cpsha);
 
         assert_eq!(b.len(), HANDOVER_SIZE); // 161
-        // Constants.
+                                            // Constants.
         assert_eq!(le32_at(&b, 0), 1); // version
         assert_eq!(le32_at(&b, 8), 0); // revision (no plat node)
         assert_eq!(le32_at(&b, 28), 0); // cpinfo[0]
         assert_eq!(le32_at(&b, 32), 0); // cpinfo[1]
         assert_eq!(le32_at(&b, 36), 0); // cpinfo[2]
         assert_eq!(le32_at(&b, 60), 0); // reserved[3] (production, not the userdebug marker)
-        // Each chosen/plat identifier lands at its handover offset (§5b).
+                                        // Each chosen/plat identifier lands at its handover offset (§5b).
         assert_eq!(le32_at(&b, 4), IDS.platform); // project_id
         assert_eq!(le32_at(&b, 12), IDS.major); // major_id
         assert_eq!(le32_at(&b, 16), IDS.minor); // minor_id
@@ -497,7 +534,7 @@ mod tests {
         assert_eq!(le32_at(&b, 48), IDS.product); // reserved[0]
         assert_eq!(le32_at(&b, 52), IDS.stage); // reserved[1]
         assert_eq!(le32_at(&b, 56), IDS.variant); // reserved[2]
-        // cpid[0]/cpid[1]: 15-digit IMEI, null-padded in a 16-byte field.
+                                                  // cpid[0]/cpid[1]: 15-digit IMEI, null-padded in a 16-byte field.
         assert_eq!(&b[64..79], imei1);
         assert_eq!(b[79], 0);
         assert_eq!(&b[80..95], imei2);

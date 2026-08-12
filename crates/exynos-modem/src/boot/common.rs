@@ -170,7 +170,11 @@ pub(crate) fn get_srinfo(fd: RawFd, out: &mut [u8]) -> io::Result<usize> {
         len: out.len() as u32,
         reserved: 0,
     };
-    let r = ioctl_ptr(fd, IOCTL_GET_SRINFO, &mut req as *mut SrinfoReq as *mut libc::c_void);
+    let r = ioctl_ptr(
+        fd,
+        IOCTL_GET_SRINFO,
+        &mut req as *mut SrinfoReq as *mut libc::c_void,
+    );
     if r < 0 {
         return Err(err(format!("IOCTL_GET_SRINFO FAILED ret {}", r)));
     }
@@ -272,7 +276,11 @@ pub(crate) fn start_bootloader(fd: RawFd, mode: i32) -> io::Result<()> {
 }
 
 pub(crate) fn complete_bootup(fd: RawFd) -> io::Result<()> {
-    step_none(fd, IOCTL_COMPLETE_NORMAL_BOOTUP, "IOCTL_COMPLETE_NORMAL_BOOTUP")
+    step_none(
+        fd,
+        IOCTL_COMPLETE_NORMAL_BOOTUP,
+        "IOCTL_COMPLETE_NORMAL_BOOTUP",
+    )
 }
 
 /// std_udl_req_resp: write req (if nonzero), poll+read the 4-byte ack (== exp).

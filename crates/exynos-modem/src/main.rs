@@ -26,8 +26,11 @@
 //!   CP itself, keeping only the rfs+oem handlers).
 
 mod boot;
+mod chan;
+mod gipc;
 mod oem;
 mod pb;
+mod radioext;
 mod rfs;
 
 use std::ffi::OsString;
@@ -37,6 +40,8 @@ use std::thread;
 const DEFAULT_BOOT_DEV: &str = "/dev/umts_boot0";
 const DEFAULT_RFS_DEV: &str = "/dev/umts_rfs0";
 const DEFAULT_OEM_DEV: &str = "/dev/umts_oem1";
+const DEFAULT_RADIOEXT_DEV: &str = "/dev/umts_oem0";
+const DEFAULT_GIPC_DEV: &str = "/dev/umts_oem3";
 const DEFAULT_UECAP_DIR: &str = "/vendor/firmware/uecapconfig";
 
 /// A per-channel device selection: the built-in default, an explicit path, or
@@ -72,6 +77,8 @@ struct Config {
     boot: Dev,
     rfs: Dev,
     oem: Dev,
+    radioext: Dev,
+    gipc: Dev,
     uecap_dir: PathBuf,
     verbose: bool,
 }
@@ -87,6 +94,8 @@ CP and serves rfs + oem on their default nodes.
       --boot-dev PATH     boot device node          (default /dev/umts_boot0)
       --rfs-dev PATH      RFS file channel node     (default /dev/umts_rfs0)
       --oem-gems-dev PATH oem/GEMS node             (default /dev/umts_oem1)
+      --oem-radioext-dev PATH  radioext/coex node   (default /dev/umts_oem0)
+      --oem-gipc-dev PATH      GEMS GIPC node       (default /dev/umts_oem3)
       --uecap-dir PATH    UE-cap config directory   (default /vendor/firmware/uecapconfig)
   -h, --help              show this help
 
@@ -101,6 +110,8 @@ fn parse_args() -> Config {
         boot: Dev::Default,
         rfs: Dev::Default,
         oem: Dev::Default,
+        radioext: Dev::Default,
+        gipc: Dev::Default,
         uecap_dir: PathBuf::from(DEFAULT_UECAP_DIR),
         verbose: false,
     };
@@ -143,6 +154,8 @@ fn parse_args() -> Config {
             Long("boot-dev") => parser.value().map(|v| cfg.boot = parse_dev(v)),
             Long("rfs-dev") => parser.value().map(|v| cfg.rfs = parse_dev(v)),
             Long("oem-gems-dev") => parser.value().map(|v| cfg.oem = parse_dev(v)),
+            Long("oem-radioext-dev") => parser.value().map(|v| cfg.radioext = parse_dev(v)),
+            Long("oem-gipc-dev") => parser.value().map(|v| cfg.gipc = parse_dev(v)),
             Long("uecap-dir") => parser.value().map(|v| cfg.uecap_dir = PathBuf::from(v)),
             _ => Err(arg.unexpected()),
         };
@@ -166,6 +179,12 @@ fn main() {
     // so no early request is lost.
     if let Some(dev) = cfg.oem.resolve(DEFAULT_OEM_DEV) {
         handles.push(thread::spawn(move || oem::run(&dev, uecap_dir, verbose)));
+    }
+    if let Some(dev) = cfg.gipc.resolve(DEFAULT_GIPC_DEV) {
+        handles.push(thread::spawn(move || gipc::run(&dev, verbose)));
+    }
+    if let Some(dev) = cfg.radioext.resolve(DEFAULT_RADIOEXT_DEV) {
+        handles.push(thread::spawn(move || radioext::run(&dev, verbose)));
     }
     if let Some(dev) = cfg.rfs.resolve(DEFAULT_RFS_DEV) {
         handles.push(thread::spawn(move || rfs::run(&dev, verbose)));

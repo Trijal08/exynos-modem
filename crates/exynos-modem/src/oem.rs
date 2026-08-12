@@ -5,13 +5,12 @@
 //! log.  The uecap fetch is the one that matters: unanswered, the CP's internal
 //! LTE-RRC message queue overflows and the modem asserts (PAL_QUEUE_FULL).
 
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use prost::Message;
 
+use crate::chan::{self, Handler};
 use crate::pb::modem_svc_message::Payload;
 use crate::pb::{
     property_message, uecap_file_message, userspace_log_message, FileDirectory, ModemSvcMessage,
@@ -20,14 +19,7 @@ use crate::pb::{
     UserspaceLogMessage,
 };
 
-// The kernel reassembles one EXYNOS multi-frame packet per read().  Its link
-// header has an 8-bit fragment countdown, so the largest possible message is
-// 256 full 2036-byte payload fragments (a 2048-byte FMT frame minus header).
-const MAX_MSG: usize = 256 * (2048 - 12);
-
-/// Serve the oem/GEMS channel forever, reopening on error.  The device node
-/// exists from s5300 probe but only carries traffic once the CP is ONLINE; a
-/// read/write error (e.g. a CP crash+reboot cycle) just reopens and resumes.
+/// Serve the oem/GEMS channel forever (see [`chan::run`]).
 pub fn run(dev: &Path, uecap_dir: PathBuf, verbose: bool) {
     let oem = Oem::new(uecap_dir.clone(), verbose);
     eprintln!(
@@ -36,48 +28,22 @@ pub fn run(dev: &Path, uecap_dir: PathBuf, verbose: bool) {
         dev.display(),
         if verbose { " (verbose)" } else { "" }
     );
-    loop {
-        match serve(dev, &oem) {
-            Ok(()) => eprintln!("oem: {} closed, reopening", dev.display()),
-            Err(e) => eprintln!("oem: {}: {}, retrying", dev.display(), e),
-        }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
-fn serve(dev: &Path, oem: &Oem) -> io::Result<()> {
-    let mut f = OpenOptions::new().read(true).write(true).open(dev)?;
-    let mut buf = vec![0u8; MAX_MSG];
-    loop {
-        let n = match f.read(&mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        };
-        for out in oem.handle(&buf[..n]) {
-            write_frame(&mut f, &out)?;
-        }
-    }
-}
-
-/// Write one message as exactly one frame.  The kernel wraps the whole buffer in
-/// one FMT frame and returns the full count or an error -- never a short write --
-/// so this is a single write() per message; loop only for EINTR.
-fn write_frame(f: &mut impl Write, msg: &[u8]) -> io::Result<()> {
-    loop {
-        match f.write(msg) {
-            Ok(n) if n == msg.len() => return Ok(()),
-            Ok(n) => return Err(io::Error::other(format!("short write {}/{}", n, msg.len()))),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
+    chan::run(dev, &oem);
 }
 
 pub struct Oem {
     uecap_dir: PathBuf,
     verbose: bool,
+}
+
+impl Handler for Oem {
+    fn name(&self) -> &str {
+        "oem"
+    }
+
+    fn handle(&self, frame: &[u8]) -> Vec<Vec<u8>> {
+        Oem::handle(self, frame)
+    }
 }
 
 impl Oem {
@@ -404,10 +370,12 @@ mod tests {
             token: Some(4),
             result: None,
             payload: Some(Payload::PropertyMessage(PropertyMessage {
-                property: Some(property_message::Property::WriteRequest(PropertyWriteRequest {
-                    property: "persist.vendor.modem.experiment.volte_mif_off".into(),
-                    value: "1".into(),
-                })),
+                property: Some(property_message::Property::WriteRequest(
+                    PropertyWriteRequest {
+                        property: "persist.vendor.modem.experiment.volte_mif_off".into(),
+                        value: "1".into(),
+                    },
+                )),
             })),
         };
         let Some(Payload::PropertyMessage(pm)) = &req.payload else {

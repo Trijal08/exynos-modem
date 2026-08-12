@@ -269,7 +269,9 @@ impl Rfs {
                 // NV files (1/2/3) are implicitly open in downstream rfsd, so
                 // the CP may IO_REQUEST them without a preceding OPEN_FID.  Open
                 // on demand (read source = factory RO nv_*.bin).
-                if (fid as usize) < MAXFID && !self.files[fid as usize].used && nv_path(fid).is_some()
+                if (fid as usize) < MAXFID
+                    && !self.files[fid as usize].used
+                    && nv_path(fid).is_some()
                 {
                     self.open_fid(fid);
                 }

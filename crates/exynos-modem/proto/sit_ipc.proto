@@ -1,0 +1,95 @@
+// The wire schema for oem_ipc0 (channel 0x81), downstream's RadioExt channel.
+//
+// Recovered from the FileDescriptorProto blobs embedded in the stock
+// /vendor/lib64/libsit_oem_proto.so -- see research/exynos-modem/sit_ipc/ for
+// all sixteen files verbatim, and scripts/extract-protos.py for how. This is a
+// trimmed, self-contained subset: the envelope plus the two payloads we act on.
+// Field numbers, types and labels are kept exact.
+//
+// IpcMessage looks like modem_svc_message.ModemSvcMessage (oem_ipc1) in its
+// first four fields and is a DIFFERENT schema: the payload id spaces do not
+// agree, so 6 is `thermal_message` here and `extendedlog_message` there. The
+// two channels must not share a decoder.
+//
+// Payload ids, from ipc.proto (kept here as a comment because the daemon only
+// links the ones it decodes):
+//    5 ping          10 debug             15 txas
+//    6 thermal       11 device_state      16 mch
+//    7 scone         12 data_validation   17 marginal_coverage
+//    8 metrics_data  13 data_flow         18 nwcongestion
+//    9 config        14 coex              19 percallstatskpi
+
+syntax = "proto2";
+
+package sit_ipc_message;
+
+enum IpcMessageType {
+  UNKNOWN = 0;
+  REQUEST = 1;
+  RESPONSE = 2;
+  INDICATION = 3;
+}
+
+enum IpcResult {
+  SUCCESS = 0;
+  INVALID_MESSAGE_TYPE = 1;
+  INVALID_MESSAGE_ID = 2;
+  INVALID_PAYLOAD = 3;
+  OUT_OF_MEMORY = 4;
+  INTERNAL_ERROR = 5;
+  MESSAGE_FORWARDING_FAILURE = 6;
+}
+
+// --- ping_message.proto ---
+//
+// The request direction is AP -> CP (the stock HAL exports
+// SitOemHandler::sitSendPingReq); the CP's own direction is the indication.
+
+message PingRequest {
+  required string ping = 1;
+}
+
+message PingResponse {
+  required string pong = 1;
+}
+
+message PingIndication {
+  required string pong = 1;
+}
+
+message PingMessage {
+  oneof ipc {
+    PingRequest ping_request = 1;
+    PingResponse ping_response = 2;
+    PingIndication ping_indication = 3;
+  }
+}
+
+// --- coex_message.proto ---
+//
+// The Bluetooth adaptive-frequency-hopping channel map: one bit per 1 MHz
+// Bluetooth channel, set when the CP's own transmissions leave it usable.
+
+message BluetoothCoexInd {
+  optional bytes channel_mask = 1;
+}
+
+message CoexMessage {
+  oneof ipc {
+    BluetoothCoexInd bluetooth_coex_ind = 1;
+  }
+}
+
+// --- ipc.proto (only the payloads this daemon decodes) ---
+
+message IpcMessage {
+  required IpcMessageType type = 1;
+  required fixed32 message_id = 2;
+  optional fixed32 token = 3;
+  optional IpcResult result = 4;
+
+  oneof payload {
+    PingMessage ping_message = 5;
+    CoexMessage coex_message = 14;
+  }
+}
