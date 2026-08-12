@@ -5,7 +5,8 @@
 //! log.  The uecap fetch is the one that matters: unanswered, the CP's internal
 //! LTE-RRC message queue overflows and the modem asserts (PAL_QUEUE_FULL).
 
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::{Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use prost::Message;
@@ -14,11 +15,18 @@ use crate::chan::{self, Handler};
 use crate::detail;
 use crate::pb::modem_svc_message::Payload;
 use crate::pb::{
-    property_message, uecap_file_message, userspace_log_message, FileDirectory, ModemSvcMessage,
-    ModemSvcMessageType, ModemSvcResult, PropertyMessage, PropertyReadResponse,
-    PropertyWriteResponse, UecapFileMessage, UecapFileMessageResult, UecapFileReadResponse,
-    UserspaceLogMessage,
+    file_message, property_message, uecap_file_message, userspace_log_message, FileDirectory,
+    FileMessage, FileMessageResult, FileWriteResponse, ModemSvcMessage, ModemSvcMessageType,
+    ModemSvcResult, PropertyMessage, PropertyReadResponse, PropertyWriteResponse, UecapFileMessage,
+    UecapFileMessageResult, UecapFileReadResponse, UserspaceLogMessage,
 };
+
+/// Where the CP's file writes are sunk. Same reasoning as the RFS server's
+/// /tmp/rfs-*.bin: there is no writable vendor mount, and nothing here yet knows
+/// whether this data must outlive a boot. Accepting it unblocks the CP -- which
+/// is the point -- and keeps the bytes available for the session so their
+/// meaning can be worked out.
+const DEFAULT_SPOOL: &str = "/tmp";
 
 /// Serve the oem/GEMS channel forever (see [`chan::run`]).
 pub fn run(dev: &Path, uecap_dir: PathBuf, verbose: bool) {
@@ -34,6 +42,7 @@ pub fn run(dev: &Path, uecap_dir: PathBuf, verbose: bool) {
 
 pub struct Oem {
     uecap_dir: PathBuf,
+    spool_dir: PathBuf,
     verbose: bool,
 }
 
@@ -49,7 +58,18 @@ impl Handler for Oem {
 
 impl Oem {
     pub fn new(uecap_dir: PathBuf, verbose: bool) -> Oem {
-        Oem { uecap_dir, verbose }
+        Oem {
+            uecap_dir,
+            spool_dir: PathBuf::from(DEFAULT_SPOOL),
+            verbose,
+        }
+    }
+
+    /// Redirect CP file writes (tests; the daemon uses [`DEFAULT_SPOOL`]).
+    #[cfg(test)]
+    pub fn with_spool_dir(mut self, dir: PathBuf) -> Oem {
+        self.spool_dir = dir;
+        self
     }
 
     /// Decode one frame, dispatch, and return the encoded reply frames (0+).
@@ -68,6 +88,7 @@ impl Oem {
         let replies = match &req.payload {
             Some(Payload::UecapFileMessage(m)) => self.handle_uecap(&req, m),
             Some(Payload::PropertyMessage(m)) => self.handle_property(&req, m),
+            Some(Payload::FileMessage(m)) => self.handle_file(&req, m),
             Some(Payload::UserspacelogMessage(m)) => {
                 self.handle_log(m);
                 Vec::new()
@@ -212,6 +233,102 @@ impl Oem {
         }]
     }
 
+    /// The CP writing a file to the AP.
+    ///
+    /// Seen on hardware as a chunked write: `size` is the whole file, `offset`
+    /// places this chunk, and `data` is up to 16 KiB of it. Unanswered, the CP
+    /// stops after chunk zero -- the same stall the temperature service showed
+    /// -- so the response matters more than the storage.
+    ///
+    /// `path` and `file_name` come from the CP. The path is logged and
+    /// otherwise ignored: nothing here writes where the modem points. The name
+    /// is reduced to a sanitised basename under the spool directory, so the
+    /// worst a hostile or corrupt request can do is pick a filename there.
+    fn handle_file(&self, req: &ModemSvcMessage, m: &FileMessage) -> Vec<ModemSvcMessage> {
+        use file_message::FileOperation;
+        let (w, reply) = match &m.file_operation {
+            Some(FileOperation::WriteRequest(w)) => (w, true),
+            // Same payload, fire-and-forget: store it, answer nothing.
+            Some(FileOperation::WriteIndication(i)) => {
+                let w = crate::pb::FileWriteRequest {
+                    path: i.path.clone(),
+                    size: i.size,
+                    offset: i.offset,
+                    data: i.data.clone(),
+                    file_dir: i.file_dir,
+                    file_name: i.file_name.clone(),
+                };
+                let _ = self.spool(&w);
+                return Vec::new();
+            }
+            other => {
+                // Reads and appends have never been observed; say so loudly
+                // rather than answering something invented.
+                eprintln!(
+                    "oem: unimplemented file operation {}",
+                    other.as_ref().map(detail::describe).unwrap_or_default()
+                );
+                return Vec::new();
+            }
+        };
+
+        let result = match self.spool(w) {
+            Ok(path) => {
+                eprintln!(
+                    "oem: file {} += {} bytes at {} of {} -> {}",
+                    w.file_name.as_deref().unwrap_or("(unnamed)"),
+                    w.data.len(),
+                    w.offset,
+                    w.size,
+                    path.display(),
+                );
+                FileMessageResult::FmSuccess
+            }
+            Err(e) => {
+                eprintln!(
+                    "oem: file write {:?} ({:?}) failed: {}",
+                    w.file_name, w.file_dir, e
+                );
+                FileMessageResult::FmInternalError
+            }
+        };
+        if !reply {
+            return Vec::new();
+        }
+        vec![ModemSvcMessage {
+            r#type: ModemSvcMessageType::Response as i32,
+            message_id: req.message_id,
+            token: req.token,
+            result: Some(if result == FileMessageResult::FmSuccess {
+                ModemSvcResult::Success as i32
+            } else {
+                ModemSvcResult::InternalError as i32
+            }),
+            payload: Some(Payload::FileMessage(FileMessage {
+                file_operation: Some(FileOperation::WriteResponse(FileWriteResponse {
+                    result: Some(result as i32),
+                })),
+            })),
+        }]
+    }
+
+    /// Write one chunk into the spool directory; returns the file written.
+    fn spool(&self, w: &crate::pb::FileWriteRequest) -> std::io::Result<PathBuf> {
+        if !w.path.is_empty() && self.verbose {
+            eprintln!("oem: ignoring CP-supplied path {:?}", w.path);
+        }
+        let path = self.spool_dir.join(spool_name(w));
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(w.offset == 0)
+            .open(&path)?;
+        f.seek(SeekFrom::Start(w.offset as u64))?;
+        f.write_all(&w.data)?;
+        Ok(path)
+    }
+
     /// The CP's log stream. A regression test lives below: a plain
     /// LogIndication must not be reported as unexpected.
     fn handle_log(&self, m: &UserspaceLogMessage) {
@@ -221,10 +338,11 @@ impl Oem {
             // (The verbosity check belongs INSIDE this arm -- as a match guard
             // it fell through to the catch-all below, and every ordinary CP log
             // line was reported as "unexpected".)
+            // The CP's own words about what it is doing -- Confpack selection,
+            // NV flushes, subsystem errors. Low rate and pure text, and the
+            // only narration of the modem's internals we get, so keep it.
             Some(UserspaceLog::LogIndication(ind)) => {
-                if self.verbose {
-                    eprintln!("oem: [cp log l{}] {}", ind.level, ind.log);
-                }
+                eprintln!("oem: [cp l{}] {}", ind.level, ind.log)
             }
             // EnableRequest/EnableResponse are the AP's side of this service;
             // the CP sending one would be news.
@@ -295,6 +413,31 @@ fn describe(m: &ModemSvcMessage) -> String {
 
 /// Map a ModemSvcMessage message_id (== payload oneof field number) to its type
 /// name, for logging messages we don't decode.
+/// A filesystem-safe name for a CP file write: the directory it named plus the
+/// basename it asked for, with anything that could escape the spool directory
+/// removed. An empty or hostile name still yields a usable, contained path.
+fn spool_name(w: &crate::pb::FileWriteRequest) -> String {
+    let dir = match w.file_dir.and_then(|d| FileDirectory::try_from(d).ok()) {
+        Some(FileDirectory::MdsLogPath) => "mdslog",
+        Some(FileDirectory::ReplayPath) => "replay",
+        Some(FileDirectory::UecapPath) => "uecap",
+        Some(FileDirectory::SimLogPath) => "simlog",
+        _ => "unknown",
+    };
+    let raw = w.file_name.as_deref().unwrap_or("");
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let safe: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        .collect();
+    let safe = safe.trim_start_matches('.');
+    format!(
+        "oem-{}-{}",
+        dir,
+        if safe.is_empty() { "unnamed.bin" } else { safe }
+    )
+}
+
 /// Name a ModemSvcMessageType, or show the raw value if the CP invents one.
 fn type_name(t: i32) -> String {
     match ModemSvcMessageType::try_from(t) {
@@ -540,6 +683,79 @@ mod tests {
         // must panic or reach the "unexpected" branch.
         Oem::new(PathBuf::from("/nonexistent"), false).handle_log(&m);
         Oem::new(PathBuf::from("/nonexistent"), true).handle_log(&m);
+    }
+
+    /// The hardware case: a 64 KiB chunked write of dds.bin into ReplayPath,
+    /// which the CP stalls on until answered.
+    #[test]
+    fn a_chunked_file_write_is_stored_and_acknowledged() {
+        use crate::pb::{file_message::FileOperation, FileWriteRequest};
+        let dir = std::env::temp_dir().join(format!("oemtest{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let oem = Oem::new(PathBuf::from("/nonexistent"), false).with_spool_dir(dir.clone());
+
+        for (offset, byte) in [(0u32, 0xAAu8), (16384, 0xBB)] {
+            let req = ModemSvcMessage {
+                r#type: ModemSvcMessageType::Request as i32,
+                message_id: 9,
+                token: Some(11 + offset),
+                result: None,
+                payload: Some(Payload::FileMessage(FileMessage {
+                    file_operation: Some(FileOperation::WriteRequest(FileWriteRequest {
+                        path: String::new(),
+                        size: 65536,
+                        offset,
+                        data: vec![byte; 16384],
+                        file_dir: Some(FileDirectory::ReplayPath as i32),
+                        file_name: Some("dds.bin".into()),
+                    })),
+                })),
+            };
+            let replies = oem.handle(&req.encode_to_vec());
+            assert_eq!(replies.len(), 1, "the CP is waiting for exactly one reply");
+            let r = ModemSvcMessage::decode(&replies[0][..]).expect("decode reply");
+            assert_eq!(r.r#type, ModemSvcMessageType::Response as i32);
+            assert_eq!(r.message_id, 9);
+            assert_eq!(r.token, Some(11 + offset));
+            assert_eq!(r.result, Some(ModemSvcResult::Success as i32));
+            let Some(Payload::FileMessage(fm)) = &r.payload else {
+                panic!("no file payload")
+            };
+            let Some(FileOperation::WriteResponse(wr)) = &fm.file_operation else {
+                panic!("not a write response")
+            };
+            assert_eq!(wr.result, Some(FileMessageResult::FmSuccess as i32));
+        }
+
+        // Both chunks landed at their offsets, so the file assembles in order.
+        let got = fs::read(dir.join("oem-replay-dds.bin")).expect("spooled file");
+        assert_eq!(got.len(), 32768);
+        assert!(got[..16384].iter().all(|b| *b == 0xAA));
+        assert!(got[16384..].iter().all(|b| *b == 0xBB));
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The CP names the file; nothing it can say may escape the spool dir.
+    #[test]
+    fn spool_names_are_contained() {
+        use crate::pb::FileWriteRequest;
+        let mk = |name: &str, dir: Option<i32>| {
+            spool_name(&FileWriteRequest {
+                path: String::new(),
+                size: 0,
+                offset: 0,
+                data: vec![],
+                file_dir: dir,
+                file_name: Some(name.into()),
+            })
+        };
+        let evil = mk("../../etc/passwd", Some(FileDirectory::ReplayPath as i32));
+        assert!(!evil.contains('/') && !evil.contains(".."), "{}", evil);
+        assert_eq!(
+            mk("dds.bin", Some(FileDirectory::ReplayPath as i32)),
+            "oem-replay-dds.bin"
+        );
+        assert_eq!(mk("", None), "oem-unknown-unnamed.bin");
     }
 
     #[test]
