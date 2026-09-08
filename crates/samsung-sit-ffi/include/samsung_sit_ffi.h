@@ -916,6 +916,14 @@ SamsungSitStatus samsung_sit_build_set_initial_attach_apn(uint16_t token,
                                                           uint8_t **out,
                                                           size_t *out_len);
 
+SamsungSitStatus samsung_sit_build_set_initial_attach_apn_for_stack(uint16_t token,
+                                                                    uint8_t stack,
+                                                                    const char *apn,
+                                                                    SamsungSitPdpType pdp,
+                                                                    const SamsungSitApnAuth *auth,
+                                                                    uint8_t **out,
+                                                                    size_t *out_len);
+
 SamsungSitStatus samsung_sit_build_setup_data_call(uint16_t token,
                                                    uint8_t cid,
                                                    const char *apn,
@@ -995,6 +1003,11 @@ SamsungSitStatus samsung_sit_build_set_manual_band_mode(uint16_t token,
                                                         size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_set_modem_config(uint16_t token, uint8_t **out, size_t *out_len);
+
+SamsungSitStatus samsung_sit_build_set_modem_config_count(uint16_t token,
+                                                          uint8_t count,
+                                                          uint8_t **out,
+                                                          size_t *out_len);
 
 SamsungSitStatus samsung_sit_build_device_info(uint16_t token,
                                                const char *model,

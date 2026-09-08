@@ -179,6 +179,31 @@ pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn_for_stack(
+    token: u16,
+    stack: u8,
+    apn: *const c_char,
+    pdp: SamsungSitPdpType,
+    auth: *const SamsungSitApnAuth,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let apn = match cstr(apn) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    let auth = match apn_auth(auth) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    emit_result(
+        sit::build_set_initial_attach_apn_for_stack(token, stack, apn, pdp.into(), &auth),
+        out,
+        out_len,
+    )
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
     token: u16,
     cid: u8,
@@ -360,6 +385,16 @@ pub unsafe extern "C" fn samsung_sit_build_set_modem_config(
     out_len: *mut usize,
 ) -> SamsungSitStatus {
     emit_bytes(sit::build_set_modem_config(token), out, out_len)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_set_modem_config_count(
+    token: u16,
+    count: u8,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    emit_result(sit::build_set_modem_config_count(token, count), out, out_len)
 }
 
 #[no_mangle]

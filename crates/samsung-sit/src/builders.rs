@@ -330,8 +330,22 @@ pub fn build_set_initial_attach_apn(
     pdp: PdpType,
     auth: &ApnAuth,
 ) -> Result<Vec<u8>, SitError> {
+    build_set_initial_attach_apn_for_stack(token, 0, apn, pdp, auth)
+}
+
+/// Each logical stack owns fifteen contexts: attach uses CID 1 or 16.
+pub fn build_set_initial_attach_apn_for_stack(
+    token: u16,
+    stack: u8,
+    apn: &str,
+    pdp: PdpType,
+    auth: &ApnAuth,
+) -> Result<Vec<u8>, SitError> {
+    if stack > 1 {
+        return Err(SitError::ArgOutOfRange("logical stack"));
+    }
     let request = SetInitialAttachApnRequest {
-        cid: ATTACH_CID,
+        cid: ATTACH_CID + 15 * stack,
         rat: RAT_LTE,
         tethered_profile: 0,
         sit_apn_type: SIT_APN_TYPE_NORMAL,
@@ -587,6 +601,15 @@ pub fn build_set_modem_config(token: u16) -> Vec<u8> {
     frame_header(msg_id::SET_MODEM_CONFIG, token, &[0u8; 5])
 }
 
+/// SET_MODEM_CONFIG encodes one/two live logical modems as 0/1, respectively.
+/// The July 14 Android DSDS capture sends 1 through stack 0.
+pub fn build_set_modem_config_count(token: u16, count: u8) -> Result<Vec<u8>, SitError> {
+    if !(1..=2).contains(&count) {
+        return Err(SitError::ArgOutOfRange("live modem count"));
+    }
+    Ok(frame_header(msg_id::SET_MODEM_CONFIG, token, &[0, 0, 0, 0, count - 1]))
+}
+
 /// `SET_DEVICE_INFO` (0x0922): what the *AP* is, told to the CP.
 ///
 /// Three 32-byte NUL-padded fields, confirmed against the corpus: the model at
@@ -652,6 +675,22 @@ pub fn build_set_logical_slot_mapping(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dsds_attach_and_modem_count() {
+        let auth = ApnAuth::default();
+        let first = build_set_initial_attach_apn_for_stack(1, 0, "wbdata", PdpType::Ipv4v6, &auth).unwrap();
+        let second = build_set_initial_attach_apn_for_stack(1, 1, "wbdata", PdpType::Ipv4v6, &auth).unwrap();
+        assert_eq!(second[12], 16);
+        assert_eq!(&first[13..], &second[13..]);
+        assert_eq!(second[218], 3);
+        assert_eq!(second[248], 3);
+        assert!(build_set_initial_attach_apn_for_stack(1, 2, "wbdata", PdpType::Ipv4v6, &auth).is_err());
+        assert_eq!(build_set_modem_config_count(1, 1).unwrap(), build_set_modem_config(1));
+        assert_eq!(build_set_modem_config_count(1, 2).unwrap()[12], 1);
+        assert!(build_set_modem_config_count(1, 0).is_err());
+        assert!(build_set_modem_config_count(1, 3).is_err());
+    }
 
     #[test]
     fn data_requests() {
@@ -877,4 +916,3 @@ mod tests {
         }
     }
 }
-
