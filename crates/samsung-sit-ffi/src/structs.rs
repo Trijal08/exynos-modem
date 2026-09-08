@@ -14,7 +14,7 @@ use samsung_sit::{
 };
 
 use crate::{
-    SamsungSitNetworkSelectionMode, SamsungSitRadioState, MAX_APPS, MAX_PORTS,
+    SamsungSitNetworkSelectionMode, SamsungSitRadioState, SamsungSitVopsSupport, MAX_APPS, MAX_PORTS,
     MAX_BANDS, MAX_BAND_PAYLOAD, MAX_SIM_IO_DATA, MAX_SLOTS, MAX_SMS_PDU, MAX_VERSION_FIELD,
 };
 
@@ -311,6 +311,7 @@ pub struct SamsungSitRegistration {
     pub state: u8,
     pub radio_technology: u8,
     pub registered: u8,
+    pub vops_support: SamsungSitVopsSupport,
 }
 
 impl From<Registration> for SamsungSitRegistration {
@@ -319,6 +320,7 @@ impl From<Registration> for SamsungSitRegistration {
             state: r.state,
             radio_technology: r.radio_technology,
             registered: r.registered as u8,
+            vops_support: r.vops_supported.into(),
         }
     }
 }

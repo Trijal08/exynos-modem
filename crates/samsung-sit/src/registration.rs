@@ -10,6 +10,9 @@ pub struct Registration {
     pub state: u8,
     pub radio_technology: u8,
     pub registered: bool,
+    /// LTE voice-over-PS support, when explicitly reported for a registered
+    /// packet service. Unknown for other RATs, voice replies and older frames.
+    pub vops_supported: Option<bool>,
 }
 
 /// Parse a `GET_VOICE_REGISTRATION` (0x0700) or `GET_DATA_REGISTRATION` (0x0701)
@@ -31,10 +34,29 @@ pub fn parse_registration(frame: &[u8]) -> Result<Registration, SitError> {
         15
     };
     let state = *frame.get(12).ok_or(SitError::Truncated)?;
+    let radio_technology = *frame.get(rat_off).ok_or(SitError::Truncated)?;
+    let registered = state == 1 || state == 5;
+    // ProtocolNetDataRegStateAdapter::GetImsVops reads @0x2d (stream.so
+    // vaddr 0x4b640). The base.so toRadioTech table maps SIT 14 and 20 to
+    // Android LTE (14); SIT 20 is not Android NR. Registered captures agree:
+    // o2 reports 1, Saily reports 0, on Android and mainline alike.
+    let vops_supported = if hdr.id == msg_id::GET_DATA_REGISTRATION
+        && registered
+        && matches!(radio_technology, 14 | 20)
+    {
+        match frame.get(0x2d) {
+            Some(0) => Some(false),
+            Some(1) => Some(true),
+            _ => None,
+        }
+    } else {
+        None
+    };
     Ok(Registration {
         state,
-        radio_technology: *frame.get(rat_off).ok_or(SitError::Truncated)?,
-        registered: state == 1 || state == 5,
+        radio_technology,
+        registered,
+        vops_supported,
     })
 }
 
@@ -195,6 +217,35 @@ mod tests {
         assert!(r.registered);
         assert_eq!(r.state, 5);
         assert_eq!(r.radio_technology, 14);
+        assert_eq!(r.vops_supported, None);
+    }
+
+    #[test]
+    fn registration_vops_is_optional_and_lte_only() {
+        let mut frame = [0u8; 86];
+        frame[..8].copy_from_slice(&[1, 0, 1, 7, 86, 0, 2, 0]);
+        for rat in [14, 20] {
+            frame[15] = rat;
+            for state in [1, 5] {
+                frame[12] = state;
+                for (wire, expected) in [(0, Some(false)), (1, Some(true)), (0xff, None)] {
+                    frame[0x2d] = wire;
+                    assert_eq!(parse_registration(&frame).unwrap().vops_supported, expected);
+                }
+            }
+        }
+        frame[0x2d] = 1;
+        frame[12] = 0;
+        assert_eq!(parse_registration(&frame).unwrap().vops_supported, None);
+        frame[12] = 1;
+        // Unknown/non-LTE RATs must not interpret an unrelated or stale byte.
+        for rat in [0, 3, 21] {
+            frame[15] = rat;
+            assert_eq!(parse_registration(&frame).unwrap().vops_supported, None);
+        }
+        frame[15] = 14;
+        frame[4] = 16;
+        assert_eq!(parse_registration(&frame[..16]).unwrap().vops_supported, None);
     }
 
     #[test]

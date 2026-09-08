@@ -628,6 +628,31 @@ mod tests {
     use core::mem::MaybeUninit;
 
     #[test]
+    fn registration_reports_vops() {
+        use crate::SamsungSitVopsSupport;
+
+        let mut frame = [0u8; 86];
+        frame[..8].copy_from_slice(&[1, 0, 1, 7, 86, 0, 2, 0]);
+        frame[12] = 5;
+        frame[15] = 20;
+        for (wire, expected) in [
+            (0, SamsungSitVopsSupport::Unsupported),
+            (1, SamsungSitVopsSupport::Supported),
+            (0xff, SamsungSitVopsSupport::Unknown),
+        ] {
+            frame[0x2d] = wire;
+            let mut result = MaybeUninit::<SamsungSitRegistration>::uninit();
+            assert_eq!(unsafe {
+                samsung_sit_parse_registration(frame.as_ptr(), frame.len(), result.as_mut_ptr())
+            }, SamsungSitStatus::Ok);
+            let result = unsafe { result.assume_init() };
+            assert_eq!(result.state, 5);
+            assert_eq!(result.registered, 1);
+            assert_eq!(result.vops_support, expected);
+        }
+    }
+
+    #[test]
     fn build_query_roundtrip() {
         let mut ptr: *mut u8 = core::ptr::null_mut();
         let mut len = 0usize;

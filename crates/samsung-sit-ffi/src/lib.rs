@@ -123,6 +123,25 @@ pub enum SamsungSitRadioState {
     On = 2,
 }
 
+/// LTE voice-over-PS capability. Unknown is not an explicit network refusal.
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SamsungSitVopsSupport {
+    Unknown = 0,
+    Unsupported = 1,
+    Supported = 2,
+}
+
+impl From<Option<bool>> for SamsungSitVopsSupport {
+    fn from(value: Option<bool>) -> Self {
+        match value {
+            None => Self::Unknown,
+            Some(false) => Self::Unsupported,
+            Some(true) => Self::Supported,
+        }
+    }
+}
+
 /// How the CP is choosing a network: the CP's own numbering.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

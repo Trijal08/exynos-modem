@@ -223,6 +223,15 @@ typedef enum {
 } SamsungSitEfStructure;
 
 /*
+ LTE voice-over-PS capability. Unknown is not an explicit network refusal.
+ */
+typedef enum {
+    SAMSUNG_SIT_VOPS_SUPPORT_UNKNOWN = 0,
+    SAMSUNG_SIT_VOPS_SUPPORT_UNSUPPORTED = 1,
+    SAMSUNG_SIT_VOPS_SUPPORT_SUPPORTED = 2,
+} SamsungSitVopsSupport;
+
+/*
  One hidden-menu configuration entry.
 
  Only the field named by `value_type` is read. `str_value` must be a
@@ -503,6 +512,7 @@ typedef struct {
     uint8_t state;
     uint8_t radio_technology;
     uint8_t registered;
+    SamsungSitVopsSupport vops_support;
 } SamsungSitRegistration;
 
 /*
