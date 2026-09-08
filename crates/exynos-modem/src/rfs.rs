@@ -18,6 +18,7 @@
 //! The kernel wraps/strips the 12-byte EXYNOS link header; we speak bare frames.
 //! Ported from modem/rfs-server.c (freestanding C).
 
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::io::AsRawFd;
@@ -36,7 +37,6 @@ const RFS_OPEN_FID: u16 = 0x0007;
 
 const CHUNK: usize = 2012; // downstream rfsd's chunk size
 const FRAME_MAX: usize = 4096;
-const MAXFID: usize = 32;
 const IO_READ: u32 = 1;
 const IO_WRITE: u32 = 2;
 
@@ -79,7 +79,6 @@ fn open_path(path: &str) -> Option<File> {
 
 #[derive(Default)]
 struct Fent {
-    used: bool,
     fd: Option<File>,  // open file (read source)
     wfd: Option<File>, // tmpfs write sink
     size: i64,         // file size reported at OPEN
@@ -94,19 +93,20 @@ struct Rfs {
     dev: File,
     store: Store,
     verbose: bool,
-    files: Vec<Fent>,
+    // FIDs are CP-assigned handles, not bounded slot numbers. They continue
+    // increasing across carrier reloads; Saily requested fid 40 on hardware.
+    // Track only open handles so a large/sparse ID does not allocate a vector.
+    files: HashMap<u32, Fent>,
     txbuf: Vec<u8>,
 }
 
 impl Rfs {
     fn new(dev: File, store: Store, verbose: bool) -> Rfs {
-        let mut files = Vec::with_capacity(MAXFID);
-        files.resize_with(MAXFID, Fent::default);
         Rfs {
             dev,
             store,
             verbose,
-            files,
+            files: HashMap::new(),
             txbuf: vec![0u8; 0x14 + CHUNK + 8],
         }
     }
@@ -131,7 +131,7 @@ impl Rfs {
 
     /// Send the next READ_RESP chunk for fid, or an OP_STATUS when done.
     fn read_step(&mut self, fid: u32) {
-        let e = &mut self.files[fid as usize];
+        let e = self.files.get_mut(&fid).unwrap();
         let clen = e.rremain.min(CHUNK as i64);
         if clen <= 0 || e.fd.is_none() {
             let token = e.token;
@@ -163,14 +163,14 @@ impl Rfs {
         if self.verbose {
             eprintln!("rfs:   >> READ_RESP off={} clen={}", roff, n);
         }
-        let e = &mut self.files[fid as usize];
+        let e = self.files.get_mut(&fid).unwrap();
         e.roff += n as i64;
         e.rremain -= n as i64;
     }
 
     /// Ask the modem for the next write chunk for fid.
     fn write_req(&mut self, fid: u32) {
-        let e = &self.files[fid as usize];
+        let e = &self.files[&fid];
         let clen = e.wremain.min(CHUNK as i64) as u32;
         let token = e.token;
         let woff = e.woff as u32;
@@ -190,13 +190,14 @@ impl Rfs {
             .and_then(|n| self.store.read_path(Kind::Efs, n))
             .and_then(|p| File::open(p).ok());
         let size = file_size(&src);
-        let e = &mut self.files[fid as usize];
-        *e = Fent {
-            used: true,
-            fd: src,
-            size,
-            ..Fent::default()
-        };
+        self.files.insert(
+            fid,
+            Fent {
+                fd: src,
+                size,
+                ..Fent::default()
+            },
+        );
     }
 
     fn handle(&mut self, f: &[u8]) {
@@ -215,9 +216,6 @@ impl Rfs {
                 }
                 let fid = le32(&f[8..]);
                 let mut plen = le32(&f[0xc..]) as usize;
-                if fid as usize >= MAXFID {
-                    return;
-                }
                 if 0x10 + plen > n {
                     plen = n - 0x10;
                 }
@@ -225,12 +223,14 @@ impl Rfs {
                 let src = open_path(&path);
                 let size = file_size(&src);
                 let served = src.is_some();
-                self.files[fid as usize] = Fent {
-                    used: true,
-                    fd: src,
-                    size,
-                    ..Fent::default()
-                };
+                self.files.insert(
+                    fid,
+                    Fent {
+                        fd: src,
+                        size,
+                        ..Fent::default()
+                    },
+                );
                 eprintln!(
                     "rfs: OPEN fid={} size={} {}",
                     fid,
@@ -245,11 +245,8 @@ impl Rfs {
                     return;
                 }
                 let fid = le32(&f[8..]);
-                if fid as usize >= MAXFID {
-                    return;
-                }
                 self.open_fid(fid);
-                let size = self.files[fid as usize].size;
+                let size = self.files[&fid].size;
                 if self.verbose {
                     eprintln!("rfs: OPEN_FID fid={} size={}", fid, size);
                 }
@@ -273,23 +270,20 @@ impl Rfs {
                 // NV files (1/2/3) are implicitly open in downstream rfsd, so
                 // the CP may IO_REQUEST them without a preceding OPEN_FID.  Open
                 // on demand (read source = factory RO nv_*.bin).
-                if (fid as usize) < MAXFID
-                    && !self.files[fid as usize].used
-                    && nv_name(fid).is_some()
-                {
+                if !self.files.contains_key(&fid) && nv_name(fid).is_some() {
                     self.open_fid(fid);
                 }
                 // Never leave a CP request unanswered: a silently dropped
                 // IO_REQUEST makes the CP wait/time out and can stall its IPC
                 // (seen blocking the SIT control channel).
-                if fid as usize >= MAXFID || !self.files[fid as usize].used {
+                if !self.files.contains_key(&fid) {
                     eprintln!("rfs:   unopened fid -> OP_STATUS");
                     self.op_status(token, fid, 0);
                     return;
                 }
-                self.files[fid as usize].token = token;
+                self.files.get_mut(&fid).unwrap().token = token;
                 if iotype == IO_READ {
-                    let e = &mut self.files[fid as usize];
+                    let e = self.files.get_mut(&fid).unwrap();
                     e.roff = off as i64;
                     e.rremain = iolen as i64;
                     if self.verbose {
@@ -311,7 +305,7 @@ impl Rfs {
                     if sink.is_none() {
                         eprintln!("rfs: cannot open a write sink for fid={}", fid);
                     }
-                    let e = &mut self.files[fid as usize];
+                    let e = self.files.get_mut(&fid).unwrap();
                     e.wfd = sink;
                     e.woff = off as i64;
                     e.wremain = iolen as i64;
@@ -329,13 +323,13 @@ impl Rfs {
                     return;
                 }
                 let fid = le32(&f[0xc..]);
-                if fid as usize >= MAXFID || !self.files[fid as usize].used {
+                if !self.files.contains_key(&fid) {
                     return;
                 }
-                if self.files[fid as usize].rremain > 0 {
+                if self.files[&fid].rremain > 0 {
                     self.read_step(fid);
                 } else {
-                    let token = self.files[fid as usize].token;
+                    let token = self.files[&fid].token;
                     self.op_status(token, fid, 0);
                 }
             }
@@ -345,14 +339,14 @@ impl Rfs {
                     return;
                 }
                 let fid = le32(&f[0xc..]);
-                if fid as usize >= MAXFID || !self.files[fid as usize].used {
+                if !self.files.contains_key(&fid) {
                     return;
                 }
                 let mut clen = le32(&f[0x10..]) as usize;
                 if 0x14 + clen > n {
                     clen = n - 0x14;
                 }
-                let e = &mut self.files[fid as usize];
+                let e = self.files.get_mut(&fid).unwrap();
                 if let Some(w) = e.wfd.as_mut() {
                     let _ = w.write_all(&f[0x14..0x14 + clen]);
                 }
@@ -394,9 +388,7 @@ impl Rfs {
                     return;
                 }
                 let fid = le32(&f[8..]);
-                if (fid as usize) < MAXFID && self.files[fid as usize].used {
-                    self.files[fid as usize] = Fent::default();
-                }
+                self.files.remove(&fid);
                 self.op_status(token, fid, 0);
             }
             RFS_OP_STATUS => {} // 3: modem ack -- consume
@@ -474,6 +466,92 @@ mod tests {
         f.extend((body.len() as u32).to_le_bytes());
         f.extend(body);
         f
+    }
+
+    #[test]
+    fn carrier_reads_accept_large_fids_and_close_them() {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+
+        fn receive(peer: &mut UnixStream) -> Vec<u8> {
+            let mut header = [0; 8];
+            peer.read_exact(&mut header).unwrap();
+            let mut response = header.to_vec();
+            response.resize(8 + le32(&header[4..]) as usize, 0);
+            peer.read_exact(&mut response[8..]).unwrap();
+            response
+        }
+
+        let root = std::env::temp_dir().join(format!("rfs-large-fids-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("carrierconfig")).unwrap();
+        let path = root.join("carrierconfig/fixture");
+        let contents: Vec<u8> = (0..CHUNK + 37).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &contents).unwrap();
+        let (local, mut peer) = UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let dev: OwnedFd = local.into();
+        let mut rfs = Rfs::new(dev.into(), Store::new(root.clone()), false);
+
+        // Include the old boundary, the observed failure, and a sparse u32 ID.
+        for fid in [31u32, 32, 40, u32::MAX] {
+            let path_bytes = path.to_str().unwrap().as_bytes();
+            let mut body = fid.to_le_bytes().to_vec();
+            body.extend((path_bytes.len() as u32).to_le_bytes());
+            body.extend(path_bytes);
+            rfs.handle(&frame(RFS_OPEN, 1, &body));
+            let opened = receive(&mut peer);
+            assert_eq!(
+                opened,
+                frame(
+                    RFS_OP_STATUS,
+                    1,
+                    &[
+                        0u32.to_le_bytes(),
+                        fid.to_le_bytes(),
+                        (contents.len() as u32).to_le_bytes()
+                    ]
+                    .concat()
+                )
+            );
+
+            let request = [fid, 0, contents.len() as u32, IO_READ]
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            rfs.handle(&frame(RFS_IO_REQUEST, 2, &request));
+            let mut got: Vec<u8> = Vec::new();
+            loop {
+                let response = receive(&mut peer);
+                assert_eq!(le16(&response[2..]), 2);
+                if le16(&response) == RFS_OP_STATUS {
+                    assert_eq!(le32(&response[8..]), 0);
+                    assert_eq!(le32(&response[12..]), fid);
+                    break;
+                }
+                assert_eq!(le16(&response), RFS_READ);
+                assert_eq!(le32(&response[8..]), fid);
+                assert_eq!(le32(&response[12..]) as usize, got.len());
+                assert_eq!(le32(&response[16..]) as usize, response.len() - 20);
+                got.extend(&response[20..]);
+                rfs.handle(&frame(
+                    RFS_READ,
+                    2,
+                    &[0u32.to_le_bytes(), fid.to_le_bytes()].concat(),
+                ));
+            }
+            assert_eq!(got, contents);
+            rfs.handle(&frame(RFS_CLOSE, 3, &fid.to_le_bytes()));
+            assert_eq!(
+                receive(&mut peer),
+                frame(
+                    RFS_OP_STATUS,
+                    3,
+                    &[0u32.to_le_bytes(), fid.to_le_bytes(), 0u32.to_le_bytes()].concat()
+                )
+            );
+            assert!(rfs.files.is_empty());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     /// The CP never closes the NV files -- they are implicitly open in
