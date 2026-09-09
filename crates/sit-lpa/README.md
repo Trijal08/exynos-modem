@@ -107,9 +107,19 @@ paths or bridge options.
 ## Scope
 
 The bridge forwards lpac commands, including profile-changing commands.
-Initial validation uses `chip info` and `profile list` only. Enabling,
-disabling, deleting and downloading profiles require separate validation of
-SIM refresh and ModemManager identity/service recovery.
+For embedded modems, request SIM refresh explicitly when enabling or disabling
+profiles: lpac 2.3.0 defaults the optional argument to zero.
+
+```sh
+sit-lpa --authorize -- profile enable <ICCID> 1
+sit-lpa --authorize -- profile disable <ICCID> 1
+```
+
+The packaged lpa-gtk SIT backend supplies this argument. The helper transports
+the APDUs; ModemManager consumes the resulting SIM notifications and owns
+subscription identity and service recovery. The helper does not restart MM or
+change radio policy. Hardware results and remaining validation are tracked in
+the outer repository's `docs/subsystems/modem/reference/esim-lpa.md`.
 
 The current lpac ES10 engine uses short APDUs and its CLA encoder supports
 channels 1 through 3. The bridge rejects other channels, extended APDUs and
