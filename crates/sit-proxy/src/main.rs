@@ -30,8 +30,11 @@
 //!
 //! Usage: sit-proxy [-v] [--dev PATH]... [--socket-dir DIR] [--trace PATH]
 
+mod auth;
 mod log;
 mod mux;
+#[cfg(feature = "polkit")]
+mod polkit;
 mod port;
 
 use std::path::{Path, PathBuf};
@@ -52,6 +55,10 @@ Options:
                        Default: /dev/wwan0sit0 /dev/wwan0sit1
       --socket-dir DIR Directory for the per-port sockets, named by index.
                        Default: /run/sit-proxy  (so /run/sit-proxy/0, .../1)
+      --auth MODE      none (default) or polkit (requires the Cargo feature).
+                       SIT_PROXY_AUTH sets the default. No bus auto-detection.
+                       polkit keeps raw sockets root-only and adds N.auth
+                       sockets with an explicit authorization handshake.
       --trace PATH     Append every frame to a JSONL trace, one file per port:
                        the port index is inserted before the extension, so
                        --trace /tmp/sit-trace.jsonl writes /tmp/sit-trace.0.jsonl.
@@ -67,6 +74,7 @@ struct Args {
     socket_dir: PathBuf,
     trace: Option<PathBuf>,
     verbose: bool,
+    auth: auth::Mode,
 }
 
 fn parse_args() -> Result<Args, lexopt::Error> {
@@ -76,6 +84,11 @@ fn parse_args() -> Result<Args, lexopt::Error> {
     let mut socket_dir = PathBuf::from(DEFAULT_SOCKET_DIR);
     let mut trace = None;
     let mut verbose = false;
+    let mut auth_mode = match std::env::var("SIT_PROXY_AUTH") {
+        Ok(value) => value,
+        Err(std::env::VarError::NotPresent) => "none".into(),
+        Err(_) => return Err("SIT_PROXY_AUTH must be valid UTF-8".into()),
+    };
 
     let mut parser = lexopt::Parser::from_env();
     while let Some(arg) = parser.next()? {
@@ -84,6 +97,7 @@ fn parse_args() -> Result<Args, lexopt::Error> {
             Long("dev") => devs.push(PathBuf::from(parser.value()?)),
             Long("socket-dir") => socket_dir = PathBuf::from(parser.value()?),
             Long("trace") => trace = Some(PathBuf::from(parser.value()?)),
+            Long("auth") => auth_mode = parser.value()?.string()?,
             Short('h') | Long("help") => {
                 print!("{USAGE}");
                 exit(0);
@@ -100,13 +114,18 @@ fn parse_args() -> Result<Args, lexopt::Error> {
         socket_dir,
         trace,
         verbose,
+        auth: auth::Mode::parse(&auth_mode).map_err(lexopt::Error::from)?,
     })
 }
 
 /// Give each port its own trace file by inserting the index before the
 /// extension: `/tmp/sit-trace.jsonl` -> `/tmp/sit-trace.0.jsonl`.
 fn trace_path(base: &Path, index: usize) -> PathBuf {
-    let stem = base.file_stem().unwrap_or_default().to_string_lossy().to_string();
+    let stem = base
+        .file_stem()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .to_string();
     let name = match base.extension() {
         Some(ext) => format!("{stem}.{index}.{}", ext.to_string_lossy()),
         None => format!("{stem}.{index}"),
@@ -131,6 +150,7 @@ fn main() {
             sock: args.socket_dir.join(index.to_string()),
             trace: args.trace.as_deref().map(|b| trace_path(b, index)),
             verbose: args.verbose,
+            auth: args.auth,
         };
         // One thread per port: the two streams share no state, so this is the
         // same shape exynos-modem uses for its three channels.

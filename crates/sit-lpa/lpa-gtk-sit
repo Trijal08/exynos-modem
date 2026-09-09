@@ -1,0 +1,12 @@
+#!/bin/sh
+# Select the SIT bridge for lpa-gtk without replacing the system lpac binary.
+PATH="/usr/libexec/sit-lpa:$PATH"
+export PATH
+# Select the authorization transport when the proxy advertises it. A denial
+# never retries the raw socket; SIT_LPA_AUTH=none is an explicit override for
+# installations using filesystem permissions instead of polkit.
+if [ -z "${SIT_LPA_AUTH+x}" ] && [ -S /run/sit-proxy/0.auth ]; then
+    SIT_LPA_AUTH=polkit
+    export SIT_LPA_AUTH
+fi
+exec lpa-gtk "$@"

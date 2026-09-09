@@ -140,7 +140,81 @@ impl SitClient {
 
     /// Connect to a specific proxy socket.
     pub fn connect_proxy(path: &Path) -> Result<Self, Error> {
-        Ok(Self::new(Transport::Proxy(UnixStream::connect(path)?), true))
+        Ok(Self::new(
+            Transport::Proxy(UnixStream::connect(path)?),
+            true,
+        ))
+    }
+
+    /// Ask the optional polkit gate for access, then use ordinary SIT framing.
+    /// `path` is the raw socket path; the handshake runs on `path.auth`.
+    /// Authorization has a separate timeout and NEVER falls back to a raw
+    /// socket/device on denial or when the gate is absent. Set interaction
+    /// only for an explicit user action; discovery should normally pass false.
+    pub fn connect_proxy_authorized(
+        path: &Path,
+        interactive: bool,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        Self::authorize_proxy(path, interactive, timeout, 1)
+    }
+
+    /// Keep approval scoped to this process while at least one authorized
+    /// connection remains open. Other processes, including the same user's,
+    /// need their own approval. Requires authorization protocol version 2.
+    /// These LPA connections request responses only, so an idle helper does
+    /// not accumulate unsolicited indications intended for ModemManager.
+    pub fn connect_proxy_session(
+        path: &Path,
+        interactive: bool,
+        timeout: Duration,
+    ) -> Result<Self, Error> {
+        Self::authorize_proxy(path, interactive, timeout, 2)
+    }
+
+    fn authorize_proxy(
+        path: &Path,
+        interactive: bool,
+        timeout: Duration,
+        version: u8,
+    ) -> Result<Self, Error> {
+        let mut name = path.as_os_str().to_os_string();
+        name.push(".auth");
+        let mut sock = UnixStream::connect(Path::new(&name))?;
+        sock.set_read_timeout(Some(timeout))?;
+        sock.set_write_timeout(Some(timeout))?;
+        sock.write_all(&[
+            b'S',
+            b'I',
+            b'T',
+            b'A',
+            version,
+            u8::from(interactive),
+            u8::from(version == 2),
+            0,
+        ])?;
+        let mut reply = [0u8; 8];
+        sock.read_exact(&mut reply)?;
+        if reply[..4] != *b"SITA" || reply[4] != version || reply[6..] != [0, 0] {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid sit-proxy authorization reply",
+            )
+            .into());
+        }
+        let message = match reply[5] {
+            0 => None,
+            1 => Some("modem access was denied"),
+            2 => Some("modem access requires authentication; request interactive authorization"),
+            3 => Some("modem authorization failed or was cancelled"),
+            _ => Some("unknown modem authorization result"),
+        };
+        if let Some(message) = message {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, message).into());
+        }
+        sock.set_read_timeout(None)?;
+        sock.set_write_timeout(None)?;
+        Ok(Self::new(Transport::Proxy(sock), true))
     }
 
     /// Open a device node directly. See the module docs: this steals frames
@@ -307,6 +381,53 @@ pub fn open(explicit: Option<&PathBuf>, index: usize) -> Result<SitClient, Error
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream as Pair;
+
+    #[test]
+    fn authorization_consumes_only_handshake_and_never_falls_back() {
+        use std::os::unix::net::UnixListener;
+        let raw_path = std::env::temp_dir().join(format!("sit-auth-client-{}", std::process::id()));
+        let auth_path =
+            raw_path.with_file_name(format!("sit-auth-client-{}.auth", std::process::id()));
+        // A working raw endpoint is deliberately present throughout denials.
+        let raw = UnixListener::bind(&raw_path).unwrap();
+        raw.set_nonblocking(true).unwrap();
+        let listener = UnixListener::bind(&auth_path).unwrap();
+        let server = std::thread::spawn(move || {
+            for status in [0, 1, 2, 3, 255] {
+                let (mut sock, _) = listener.accept().unwrap();
+                sock.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let mut hello = [0; 8];
+                sock.read_exact(&mut hello).unwrap();
+                assert_eq!(hello, *b"SITA\x01\x00\x00\x00");
+                let mut reply = b"SITA\x01\x00\x00\x00".to_vec();
+                reply[5] = status;
+                if status == 0 {
+                    // One write contains the handshake and the first SIT frame.
+                    reply.extend(frame(0x024d, msg_type::INDICATION, 0, 4));
+                }
+                sock.write_all(&reply).unwrap();
+            }
+        });
+        let mut client =
+            SitClient::connect_proxy_authorized(&raw_path, false, Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            client.read_frame(Duration::from_secs(1)).unwrap(),
+            frame(0x024d, msg_type::INDICATION, 0, 4)
+        );
+        for _ in 0..4 {
+            assert!(
+                matches!(SitClient::connect_proxy_authorized(&raw_path, false,
+                Duration::from_secs(2)), Err(Error::Io(e)) if e.kind() == io::ErrorKind::PermissionDenied)
+            );
+        }
+        server.join().unwrap();
+        std::fs::remove_file(&auth_path).unwrap();
+        assert!(
+            SitClient::connect_proxy_authorized(&raw_path, true, Duration::from_secs(1)).is_err()
+        );
+        assert!(matches!(raw.accept(), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        std::fs::remove_file(raw_path).unwrap();
+    }
 
     fn frame(id: u16, ty: u8, token: u16, extra: usize) -> Vec<u8> {
         let len = (HEADER_SIZE + extra) as u16;

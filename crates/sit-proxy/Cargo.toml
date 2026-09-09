@@ -10,6 +10,10 @@ description = "Multiplexing owner for the Exynos SIT control ports, so ModemMana
 name = "sit-proxy"
 path = "src/main.rs"
 
+[features]
+default = []
+polkit = ["dep:zbus", "dep:async-io", "dep:futures-lite"]
+
 [dependencies]
 # Header framing only. The proxy routes on the 8-byte header and never parses a
 # payload; frame_length() is the codec's documented entry point for exactly this
@@ -22,3 +26,8 @@ libc = "0.2"
 # Tiny zero-dependency argument parser, as in exynos-modem (clap's derive would
 # dominate the image).
 lexopt = "0.3"
+# Optional: minimal/initramfs builds have no D-Bus dependency. The blocking
+# interface is used only in bounded authorization workers, never the modem loop.
+zbus = { version = "5.19", optional = true }
+async-io = { version = "2", optional = true }
+futures-lite = { version = "2", optional = true }

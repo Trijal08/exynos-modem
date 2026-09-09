@@ -1,0 +1,14 @@
+[package]
+name = "sit-lpa"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "lpac stdio APDU bridge for eUICC management through sit-proxy"
+
+[dependencies]
+samsung-sit = { path = "../samsung-sit" }
+sit-client = { path = "../sit-client" }
+serde_json = "1"
+lexopt = "0.3"
+libc = "0.2"

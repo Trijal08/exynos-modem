@@ -31,6 +31,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -72,6 +73,7 @@ pub struct Config {
     pub sock: PathBuf,
     pub trace: Option<PathBuf>,
     pub verbose: bool,
+    pub auth: crate::auth::Mode,
 }
 
 struct Peer {
@@ -81,6 +83,9 @@ struct Peer {
     outbuf: VecDeque<u8>,
     /// Set when the peer must go once its buffers are dealt with.
     doomed: bool,
+    indications: bool,
+    #[cfg(feature = "polkit")]
+    _authorization: Option<std::sync::Arc<crate::polkit::Grant>>,
 }
 
 /// Serve this port forever, reopening the device across CP restarts.
@@ -99,12 +104,43 @@ pub fn run(cfg: Config) {
             return;
         }
     };
+    // Authorization is an opt-in transport. Existing raw clients keep their
+    // framing; with polkit enabled they must be root regardless of chmod.
+    if cfg.auth == crate::auth::Mode::Polkit {
+        if let Err(e) = std::fs::set_permissions(&cfg.sock, std::fs::Permissions::from_mode(0o600))
+        {
+            eprintln!("sit-proxy: cannot secure raw socket: {e}");
+            return;
+        }
+    }
+    let auth_path = cfg.sock.with_file_name(format!("{}.auth", cfg.index));
+    // Remove a stale endpoint when authorization was explicitly disabled.
+    let _ = std::fs::remove_file(&auth_path);
+    #[cfg(feature = "polkit")]
+    let auth_listener = if cfg.auth == crate::auth::Mode::Polkit {
+        match bind(&auth_path).and_then(|l| {
+            std::fs::set_permissions(&auth_path, std::fs::Permissions::from_mode(0o666))?;
+            Ok(l)
+        }) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                eprintln!("sit-proxy: cannot create authorization socket: {e}");
+                return;
+            }
+        }
+    } else {
+        None
+    };
 
     let mut trace = match cfg.trace.as_deref() {
         Some(p) => match Trace::create(p, &dev_name, cfg.index) {
             Ok(t) => Some(t),
             Err(e) => {
-                eprintln!("sit-proxy: {}: {}, continuing without a trace", p.display(), e);
+                eprintln!(
+                    "sit-proxy: {}: {}, continuing without a trace",
+                    p.display(),
+                    e
+                );
                 None
             }
         },
@@ -121,7 +157,14 @@ pub fn run(cfg: Config) {
 
     let mut next_client: ClientId = 1;
     loop {
-        match serve(&cfg, &listener, &mut trace, &mut next_client) {
+        match serve(
+            &cfg,
+            &listener,
+            &mut trace,
+            &mut next_client,
+            #[cfg(feature = "polkit")]
+            auth_listener.as_ref(),
+        ) {
             Ok(()) => eprintln!("sit-proxy: {} closed, reopening", cfg.dev.display()),
             Err(e) => {
                 if cfg.verbose || e.kind() != io::ErrorKind::NotFound {
@@ -158,12 +201,17 @@ fn serve(
     listener: &UnixListener,
     trace: &mut Option<Trace>,
     next_client: &mut ClientId,
+    #[cfg(feature = "polkit")] auth_listener: Option<&UnixListener>,
 ) -> io::Result<()> {
     let mut dev = OpenOptions::new().read(true).write(true).open(&cfg.dev)?;
     let mut mux = Mux::new();
     let mut peers: Vec<Peer> = Vec::new();
     let mut devbuf: Vec<u8> = Vec::with_capacity(DEV_READ_BUF);
     let mut readbuf = vec![0u8; DEV_READ_BUF];
+    #[cfg(feature = "polkit")]
+    let mut gate = auth_listener
+        .map(|_| crate::polkit::Gate::new())
+        .transpose()?;
 
     if cfg.verbose {
         eprintln!("sit-proxy: opened {}", cfg.dev.display());
@@ -185,6 +233,11 @@ fn serve(
         // client arriving in the same wakeup would otherwise index past `fds`.
         // Reaping happens after the sweep, so indices 0..polled stay valid.
         let polled = peers.len();
+        #[cfg(feature = "polkit")]
+        if let (Some(listener), Some(gate)) = (auth_listener, gate.as_ref()) {
+            fds.push(pollfd(listener.as_raw_fd(), libc::POLLIN));
+            fds.push(pollfd(gate.wake_fd(), libc::POLLIN));
+        }
 
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, -1) };
         if rc < 0 {
@@ -237,6 +290,26 @@ fn serve(
             }
         }
 
+        #[cfg(feature = "polkit")]
+        if let (Some(listener), Some(gate)) = (auth_listener, gate.as_mut()) {
+            if fds[2 + polled].revents & libc::POLLIN != 0 {
+                gate.accept(listener);
+            }
+            if fds[3 + polled].revents & libc::POLLIN != 0 {
+                for authorized in gate.take_ready() {
+                    add_peer(
+                        cfg,
+                        authorized.sock,
+                        &mut mux,
+                        &mut peers,
+                        next_client,
+                        authorized.indications,
+                        authorized.grant,
+                    );
+                }
+            }
+        }
+
         // Reap after the sweep so the poll indices stay valid throughout it.
         let mut i = 0;
         while i < peers.len() {
@@ -281,25 +354,22 @@ fn accept_all(
     loop {
         match listener.accept() {
             Ok((sock, _)) => {
-                if let Err(e) = sock.set_nonblocking(true) {
-                    eprintln!("sit-proxy: client set_nonblocking: {e}");
+                if cfg.auth == crate::auth::Mode::Polkit
+                    && !crate::auth::peer_credentials(&sock).is_ok_and(|c| c.uid == 0)
+                {
+                    eprintln!("sit-proxy: non-root raw client denied; use the .auth endpoint");
                     continue;
                 }
-                let id = *next_client;
-                *next_client += 1;
-                let label = peer_label(&sock);
-                eprintln!(
-                    "sit-proxy: port {} client {} connected ({})",
-                    cfg.index, id, label
-                );
-                mux.add_client(id, label);
-                peers.push(Peer {
-                    id,
+                add_peer(
+                    cfg,
                     sock,
-                    inbuf: Vec::new(),
-                    outbuf: VecDeque::new(),
-                    doomed: false,
-                });
+                    mux,
+                    peers,
+                    next_client,
+                    true,
+                    #[cfg(feature = "polkit")]
+                    None,
+                );
             }
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => return,
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
@@ -309,6 +379,39 @@ fn accept_all(
             }
         }
     }
+}
+
+fn add_peer(
+    cfg: &Config,
+    sock: UnixStream,
+    mux: &mut Mux,
+    peers: &mut Vec<Peer>,
+    next_client: &mut ClientId,
+    indications: bool,
+    #[cfg(feature = "polkit")] authorization: Option<std::sync::Arc<crate::polkit::Grant>>,
+) {
+    if let Err(e) = sock.set_nonblocking(true) {
+        eprintln!("sit-proxy: client set_nonblocking: {e}");
+        return;
+    }
+    let id = *next_client;
+    *next_client += 1;
+    let label = peer_label(&sock);
+    eprintln!(
+        "sit-proxy: port {} client {} connected ({})",
+        cfg.index, id, label
+    );
+    mux.add_client(id, label);
+    peers.push(Peer {
+        id,
+        sock,
+        inbuf: Vec::new(),
+        outbuf: VecDeque::new(),
+        doomed: false,
+        indications,
+        #[cfg(feature = "polkit")]
+        _authorization: authorization,
+    });
 }
 
 /// Name a client for the trace log from its credentials. No hello message and
@@ -371,7 +474,7 @@ fn drain_device(
                 // No token, so nobody owns it: every client sees it and filters
                 // by id. That is the property the IMS work needs -- ModemManager
                 // can watch an AIMS indication with no coupling to the helper.
-                for p in peers.iter_mut() {
+                for p in peers.iter_mut().filter(|p| p.indications) {
                     queue_to_peer(p, &frame);
                 }
             }
@@ -402,7 +505,10 @@ fn drain_device(
                     let _ = t.record(Dir::Rx, "unrouted", &frame);
                 }
                 if cfg.verbose {
-                    eprintln!("sit-proxy: port {}: dropping unexpected frame from the CP", cfg.index);
+                    eprintln!(
+                        "sit-proxy: port {}: dropping unexpected frame from the CP",
+                        cfg.index
+                    );
                 }
             }
         }
@@ -656,6 +762,9 @@ mod tests {
                 inbuf: Vec::new(),
                 outbuf: VecDeque::new(),
                 doomed: false,
+                indications: true,
+                #[cfg(feature = "polkit")]
+                _authorization: None,
             },
             b,
         )
@@ -669,7 +778,10 @@ mod tests {
 
         queue_to_peer(&mut p, &ind);
         queue_to_peer(&mut p, &resp);
-        assert!(p.outbuf.is_empty(), "a small write fits in the socket buffer");
+        assert!(
+            p.outbuf.is_empty(),
+            "a small write fits in the socket buffer"
+        );
         assert!(!p.doomed);
 
         let mut got = vec![0u8; ind.len() + resp.len()];

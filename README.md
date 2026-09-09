@@ -17,6 +17,12 @@ bring-up of the Google Tensor G4 (Pixel 9a). A Cargo workspace of peer crates:
   The ABI is GLib-free (byte-buffer out-params, status codes); a thin C adapter
   re-wraps it into the `GByteArray`/`GError` shapes of the plugin's existing
   `mm-sit-protocol.h`, so the transport/orchestration C is left untouched.
+- **[`crates/sit-lpa`](crates/sit-lpa/README.md)** — lpac's stdio APDU backend
+  connected to `sit-proxy`, for eUICC chip information and profile management.
+  Exposes lpac's JSON CLI and a persistent session for patched lpa-gtk,
+  sharing one polkit approval across operations without a shared-library ABI.
+- **[`crates/sit-proxy`](crates/sit-proxy/README.md)** — modem-port multiplexer
+  with optional polkit authorization (`--features polkit`, `--auth polkit`).
 
 ## Build
 

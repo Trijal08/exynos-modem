@@ -26,6 +26,7 @@ mod radio;
 mod registration;
 mod signal;
 mod sim;
+mod sim_apdu;
 mod slot_status;
 mod sms;
 mod time;
@@ -79,6 +80,11 @@ pub use sim::{
     SimIoResponse, SimStatus, SIM_IO_MAX_AID, SIM_IO_MAX_DATA, SIM_IO_MAX_PATH,
 };
 pub use slot_status::{parse_sim_slot_status, SimPort, SimSlot, SimSlotStatus};
+pub use sim_apdu::{
+    build_sim_open_channel, build_sim_close_channel, build_sim_transmit_apdu,
+    parse_sim_open_channel, parse_sim_close_channel, parse_sim_transmit_apdu,
+    SimApduRequest, SimApduResponse, SimOpenChannelResponse,
+};
 pub use sms::{
     build_get_smsc_address, build_ims_send_sms, build_send_sms, build_sms_ack, parse_new_sms,
     parse_send_sms_result, parse_smsc_address, SmsDeliver, MAX_SMSC_LEN, MAX_TPDU_LEN,
@@ -136,6 +142,9 @@ pub mod msg_id {
     pub const GET_SIM_STATUS: u16 = 0x0200;
     pub const SIM_IO: u16 = 0x0208;
     pub const GET_FACILITY_LOCK: u16 = 0x0209;
+    pub const SIM_CLOSE_CHANNEL: u16 = 0x020e;
+    pub const SIM_TRANSMIT_APDU_CHANNEL: u16 = 0x020f;
+    pub const SIM_OPEN_CHANNEL_WITH_P2: u16 = 0x0247;
     pub const GET_SIM_SLOT_STATUS: u16 = 0x024d;
     pub const SIM_SLOT_STATUS_CHANGED: u16 = 0x024e;
     pub const SET_LOGICAL_SLOT_MAPPING: u16 = 0x0250;

@@ -75,6 +75,9 @@ fn parse(id: u16, frame: &[u8]) -> Option<Result<(), sit::SitError>> {
         m::GET_RADIO_POWER | m::RADIO_STATE_CHANGED => squash(sit::parse_radio_state(frame)),
         m::GET_SIM_STATUS => squash(sit::parse_sim_status(frame)),
         m::SIM_IO => squash(sit::parse_sim_io(frame)),
+        m::SIM_OPEN_CHANNEL_WITH_P2 => squash(sit::parse_sim_open_channel(frame)),
+        m::SIM_TRANSMIT_APDU_CHANNEL => squash(sit::parse_sim_transmit_apdu(frame)),
+        m::SIM_CLOSE_CHANNEL => squash(sit::parse_sim_close_channel(frame)),
         m::GET_FACILITY_LOCK => squash(sit::parse_facility_lock(frame)),
         m::GET_SIM_SLOT_STATUS | m::SIM_SLOT_STATUS_CHANGED => {
             squash(sit::parse_sim_slot_status(frame))
