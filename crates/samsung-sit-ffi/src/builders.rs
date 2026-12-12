@@ -843,12 +843,18 @@ pub unsafe extern "C" fn samsung_sit_build_get_broadcast_sms_config(
     emit_bytes(sit::build_get_broadcast_sms_config(token), out, out_len)
 }
 
-/// Build a `SET_BROADCAST_SMS_CONFIG` (0x0106) from `ranges`, which must hold
-/// `count` entries and at most SAMSUNG_SIT_MAX_BROADCAST_RANGES of them.
+/// Build a `SET_BROADCAST_SMS_CONFIG` (0x0106) accepting `ranges`, which must
+/// hold `count` entries and at most SAMSUNG_SIT_MAX_BROADCAST_RANGES of them.
 ///
 /// Pass NULL for `ranges` to send the config this device's own Android writes
 /// at boot -- ETWS and CMAS enabled with the test and exercise identifiers
 /// left off -- which is what `count == 0` means.
+///
+/// Any other list is spelled out the way stock spells one out: the given
+/// ranges selected, and every default range they do not cover named and
+/// refused. All nineteen captured Android frames carry their refusals, so a
+/// frame of accepts alone would be the only thing on the link shaped
+/// differently. `count` therefore bounds the input, not the frame.
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_set_broadcast_sms_config(
     token: u16,
@@ -864,10 +870,11 @@ pub unsafe extern "C" fn samsung_sit_build_set_broadcast_sms_config(
         if count > crate::MAX_BROADCAST_RANGES {
             return SamsungSitStatus::ArgTooLong;
         }
-        owned = core::slice::from_raw_parts(ranges, count)
+        let asked: Vec<sit::BroadcastRange> = core::slice::from_raw_parts(ranges, count)
             .iter()
             .map(|&r| r.into())
             .collect();
+        owned = sit::ranges_like_stock(&asked);
         &owned
     };
     match sit::build_set_broadcast_sms_config(token, list) {

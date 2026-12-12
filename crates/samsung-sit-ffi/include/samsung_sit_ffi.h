@@ -1475,12 +1475,18 @@ SamsungSitStatus samsung_sit_build_get_broadcast_sms_config(uint16_t token,
                                                             size_t *out_len);
 
 /*
- Build a `SET_BROADCAST_SMS_CONFIG` (0x0106) from `ranges`, which must hold
- `count` entries and at most SAMSUNG_SIT_MAX_BROADCAST_RANGES of them.
+ Build a `SET_BROADCAST_SMS_CONFIG` (0x0106) accepting `ranges`, which must
+ hold `count` entries and at most SAMSUNG_SIT_MAX_BROADCAST_RANGES of them.
 
  Pass NULL for `ranges` to send the config this device's own Android writes
  at boot -- ETWS and CMAS enabled with the test and exercise identifiers
  left off -- which is what `count == 0` means.
+
+ Any other list is spelled out the way stock spells one out: the given
+ ranges selected, and every default range they do not cover named and
+ refused. All nineteen captured Android frames carry their refusals, so a
+ frame of accepts alone would be the only thing on the link shaped
+ differently. `count` therefore bounds the input, not the frame.
  */
 SamsungSitStatus samsung_sit_build_set_broadcast_sms_config(uint16_t token,
                                                             const SamsungSitBroadcastRange *ranges,

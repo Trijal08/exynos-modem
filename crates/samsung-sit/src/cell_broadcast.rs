@@ -132,6 +132,40 @@ pub fn build_set_broadcast_sms_config(
     ))
 }
 
+/// The ranges stock would send to accept exactly `accepts`: those ranges
+/// selected, plus every [`ANDROID_BOOT_RANGES`] entry they do not overlap,
+/// left unselected.
+///
+/// Stock never writes a config of accepts alone. All nineteen captured
+/// Android frames spell out the refusals too -- 4355, 4380-4382 and
+/// 4393-4395 carry `selected = 0` in every one -- so a caller asking for a
+/// subset should still describe the rest of the ETWS/CMAS space rather than
+/// leave it unmentioned. Functionally the two are the same, because a range
+/// the CP was not told about is not accepted either; this is for parity with
+/// what the carrier's own stack puts on the wire.
+pub fn ranges_like_stock(accepts: &[BroadcastRange]) -> Vec<BroadcastRange> {
+    let overlaps = |a: &BroadcastRange, b: &BroadcastRange| {
+        a.from_service_id <= b.to_service_id && b.from_service_id <= a.to_service_id
+    };
+    let mut out: Vec<BroadcastRange> = accepts
+        .iter()
+        .map(|r| BroadcastRange {
+            selected: true,
+            ..*r
+        })
+        .collect();
+    for d in ANDROID_BOOT_RANGES {
+        if !accepts.iter().any(|a| overlaps(a, &d)) {
+            out.push(BroadcastRange {
+                selected: false,
+                ..d
+            });
+        }
+    }
+    out.sort_by_key(|r| r.from_service_id);
+    out
+}
+
 /// `SMS_BROADCAST_ACTIVATION` (0x0107).
 ///
 /// **Zero turns reception on.** That is the downstream RIL's polarity for
@@ -255,6 +289,39 @@ mod tests {
         frame.extend_from_slice(&(page.len() as u16).to_le_bytes());
         frame.extend_from_slice(&page);
         assert_eq!(parse_new_broadcast_sms(&frame).unwrap(), page);
+    }
+
+    #[test]
+    fn asking_for_a_subset_still_spells_out_the_refusals() {
+        // Just the presidential and extreme CMAS identifiers.
+        let got = ranges_like_stock(&[BroadcastRange::new(4370, 4379, true)]);
+        // That one accepted, and every stock range it does not cover refused.
+        assert_eq!(
+            got.iter().filter(|r| r.selected).count(),
+            1,
+            "only the asked-for range is accepted"
+        );
+        assert!(got.iter().any(|r| r.from_service_id == 4352 && !r.selected));
+        assert!(got.iter().any(|r| r.from_service_id == 4355 && !r.selected));
+        assert!(got.iter().any(|r| r.from_service_id == 4396 && !r.selected));
+        // 4370-4379 is covered by the request, so it is not also refused.
+        assert_eq!(
+            got.iter().filter(|r| r.from_service_id == 4370).count(),
+            1
+        );
+        assert!(got.windows(2).all(|w| w[0].from_service_id <= w[1].from_service_id));
+
+        // Asking for exactly stock's accepted set reproduces stock's own eight
+        // entries, which is the frame every captured boot ends on.
+        let stock_accepts: Vec<BroadcastRange> = ANDROID_BOOT_RANGES
+            .iter()
+            .copied()
+            .filter(|r| r.selected)
+            .collect();
+        assert_eq!(
+            ranges_like_stock(&stock_accepts).as_slice(),
+            &ANDROID_BOOT_RANGES
+        );
     }
 
     #[test]

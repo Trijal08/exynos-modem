@@ -93,6 +93,7 @@ pub use sim_apdu::{
 pub use cell_broadcast::{
     build_get_broadcast_sms_config, build_set_broadcast_sms_config,
     build_sms_broadcast_activation, parse_broadcast_sms_config, parse_new_broadcast_sms,
+    ranges_like_stock,
     BroadcastRange, ANDROID_BOOT_RANGES, MAX_RANGES,
 };
 pub use sms::{
