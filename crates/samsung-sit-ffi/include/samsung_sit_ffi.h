@@ -974,6 +974,21 @@ SamsungSitStatus samsung_sit_build_set_initial_attach_apn_for_stack(uint16_t tok
                                                                     uint8_t **out,
                                                                     size_t *out_len);
 
+/*
+ As `samsung_sit_build_set_initial_attach_apn_for_stack`, with the carrier's
+ roaming protocol named separately. The older symbol stays, so nothing that
+ links against it has to change.
+ */
+SamsungSitStatus samsung_sit_build_set_initial_attach_apn_roaming(uint16_t token,
+                                                                  uint8_t stack,
+                                                                  const char *apn,
+                                                                  SamsungSitPdpType pdp,
+                                                                  SamsungSitPdpType roaming_pdp,
+                                                                  uint8_t pcscf,
+                                                                  const SamsungSitApnAuth *auth,
+                                                                  uint8_t **out,
+                                                                  size_t *out_len);
+
 SamsungSitStatus samsung_sit_build_setup_data_call(uint16_t token,
                                                    uint8_t cid,
                                                    const char *apn,

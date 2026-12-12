@@ -244,6 +244,45 @@ pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn_for_stack(
     )
 }
 
+/// As `samsung_sit_build_set_initial_attach_apn_for_stack`, with the carrier's
+/// roaming protocol named separately. The older symbol stays, so nothing that
+/// links against it has to change.
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn_roaming(
+    token: u16,
+    stack: u8,
+    apn: *const c_char,
+    pdp: SamsungSitPdpType,
+    roaming_pdp: SamsungSitPdpType,
+    pcscf: u8,
+    auth: *const SamsungSitApnAuth,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let apn = match cstr(apn) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    let auth = match apn_auth(auth) {
+        Ok(a) => a,
+        Err(s) => return s,
+    };
+    emit_result(
+        sit::build_set_initial_attach_apn_roaming(
+            token,
+            stack,
+            apn,
+            pdp.into(),
+            roaming_pdp.into(),
+            pcscf,
+            &auth,
+        ),
+        out,
+        out_len,
+    )
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_setup_data_call(
     token: u16,

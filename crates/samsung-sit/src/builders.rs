@@ -422,6 +422,47 @@ pub fn build_set_initial_attach_apn_for_stack(
     pcscf: u8,
     auth: &ApnAuth,
 ) -> Result<Vec<u8>, SitError> {
+    build_set_initial_attach_apn_roaming(token, stack, apn, pdp, PdpType::Ipv4, pcscf, auth)
+}
+
+/// As above, with the carrier's roaming protocol given separately for `@0xf8`.
+///
+/// The form above hard-codes IPv4 there and says Android does the same whatever
+/// the home protocol is. That reading was wrong, and the reason it looked right
+/// is a bug that has since been fixed elsewhere. What stock actually sends,
+/// read off `@0xf8` of the attach in three captures:
+///
+/// ```text
+/// tokay  AT&T   enhancedphone   pdp 3   roaming 3
+/// komodo Telus  sp.telus.com    pdp 3   roaming 1
+/// komodo Fizz   mobile.bm       pdp 1   roaming 1
+/// ```
+///
+/// which is the carrier record's own roaming column in all three. The old note
+/// here claimed Telus's record says 3, so Android could not be reading it --
+/// but that 3 came from the ims.db generator, which used to substitute the home
+/// protocol when CarrierSettings omitted `roaming_protocol`. proto2 omits a
+/// field equal to its default and that default is IP, so Telus's genuine
+/// `roaming_protocol="IP"` decoded as absent and became 3. The factory
+/// protobufs settle it: `att5g_us` states `enhancedphone` protocol 2 roaming 2
+/// (SIT 3/3), `telus_ca` states `sp.telus.com` protocol 2 with roaming absent
+/// (SIT 3/1), `fizz_ca` states `mobile.bm` with both absent (SIT 1/1). Each
+/// matches the wire exactly.
+///
+/// It is not cosmetic on a SIM whose serving PLMN is not its home one -- tokay
+/// is a 310280 card served by 310410 -- because that is when the CP uses this
+/// field. An AT&T attach context asked for as IPv4 is not the IPv4v6 the
+/// carrier declares.
+#[allow(clippy::too_many_arguments)]
+pub fn build_set_initial_attach_apn_roaming(
+    token: u16,
+    stack: u8,
+    apn: &str,
+    pdp: PdpType,
+    roaming_pdp: PdpType,
+    pcscf: u8,
+    auth: &ApnAuth,
+) -> Result<Vec<u8>, SitError> {
     if stack > 1 {
         return Err(SitError::ArgOutOfRange("logical stack"));
     }
@@ -437,15 +478,8 @@ pub fn build_set_initial_attach_apn_for_stack(
         pdp_type: pdp as u8,
         pcscf_request: pcscf,
         _unmapped: [0u8; 28],
-        /*
-         * IPv4 while roaming, whatever the home protocol is, which is what
-         * Android sends on both of this modem's stacks: Telus attaches IPv4v6
-         * and Fizz IPv4, and both carry a roaming protocol of 1. The carrier
-         * record's own roaming column says 3 for Telus, so Android is not
-         * reading it either -- and mirroring the home type, as this did, left
-         * the attach the last request still differing from Android's.
-         */
-        roaming_pdp_type: PdpType::Ipv4 as u8,
+        /* The carrier's own roaming protocol; see the doc comment. */
+        roaming_pdp_type: roaming_pdp as u8,
         roaming_pcscf_request: pcscf,
         _reserved: 0,
     };
@@ -825,6 +859,39 @@ mod tests {
         assert_eq!(setup[0x105], 1);
         assert_eq!(u32::from_le_bytes(setup[0x106..0x10a].try_into().unwrap()), 2);
         assert_eq!(&setup[0x10a..0x112], b"internet");
+
+        // @0xf8 is the carrier's roaming protocol, not a copy of the home one
+        // and not a constant. The three values stock was measured sending.
+        for (apn, pdp, roaming) in [
+            ("enhancedphone", PdpType::Ipv4v6, PdpType::Ipv4v6), // AT&T, tokay
+            ("sp.telus.com", PdpType::Ipv4v6, PdpType::Ipv4),    // Telus, komodo
+            ("mobile.bm", PdpType::Ipv4, PdpType::Ipv4),         // Fizz, komodo
+        ] {
+            let f = build_set_initial_attach_apn_roaming(
+                7,
+                0,
+                apn,
+                pdp,
+                roaming,
+                PCSCF_REQUEST_NONE,
+                &ApnAuth::default(),
+            )
+            .unwrap();
+            assert_eq!(f.len(), 251);
+            assert_eq!(f[0xda], pdp as u8);
+            assert_eq!(f[0xf8], roaming as u8);
+        }
+        // The older entry point keeps the IPv4 it always sent.
+        let legacy = build_set_initial_attach_apn_for_stack(
+            8,
+            0,
+            "enhancedphone",
+            PdpType::Ipv4v6,
+            PCSCF_REQUEST_NONE,
+            &ApnAuth::default(),
+        )
+        .unwrap();
+        assert_eq!(legacy[0xf8], PdpType::Ipv4 as u8);
 
         let deact = build_deactivate_data_call(4, 1, DeactReason::Normal);
         assert_eq!(deact.len(), 14);
