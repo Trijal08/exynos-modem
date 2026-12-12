@@ -10,7 +10,7 @@
 use gnss_betp::link::{self, Action, Link, State};
 use gnss_betp::{
     app_header, app_request, betp_encode_tx, betp_records, chpp_frames, pos_req_bytes,
-    session_open_batch, ChppOwnedFrame, Geodetic, BETP_CMD_RX, BETP_HANDLE,
+    session_open_records, ChppOwnedFrame, Geodetic, BETP_CMD_RX, BETP_HANDLE,
     CHPP_DISCOVERY_DISCOVER_ALL, CHPP_HANDLE_DISCOVERY, CHPP_HANDLE_TIMESYNC, CHPP_SERVICE_OPEN,
     CHPP_TIMESYNC_GET_TIME, MIDSID_GEODETIC, MIDSID_POS_REQ,
 };
@@ -21,6 +21,19 @@ pub struct PrologueRecord {
     pub midsid: u16,
     pub proto: u16,
     pub data: Vec<u8>,
+}
+
+/// Serialise records back into the same framing `parse_prologue` reads, so a
+/// session that worked can be written out and replayed later.
+pub fn encode_prologue(records: &[PrologueRecord]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for r in records {
+        out.extend_from_slice(&r.midsid.to_le_bytes());
+        out.extend_from_slice(&r.proto.to_le_bytes());
+        out.extend_from_slice(&(r.data.len() as u16).to_le_bytes());
+        out.extend_from_slice(&r.data);
+    }
+    out
 }
 
 /// Parse the board profile's captured prologue:
@@ -113,6 +126,14 @@ pub struct Protocol {
     link: Link,
     phase: Phase,
     prologue: Vec<PrologueRecord>,
+    /// The session-open batch to use. Empty means the table compiled into
+    /// gnss-betp; otherwise a set a previous session proved on this board.
+    session_open: Vec<PrologueRecord>,
+    /// What the live session actually sent, for the cache to persist.
+    session_open_used: Vec<PrologueRecord>,
+    /// Whether this session has produced a position. Only then is the batch
+    /// above worth keeping.
+    fixed_once: bool,
     due: Option<Instant>,
     wanted: bool,
     streaming: bool,
@@ -122,11 +143,18 @@ pub struct Protocol {
 }
 
 impl Protocol {
-    pub fn new(prologue: Vec<PrologueRecord>, interval_ms: u32) -> Self {
+    pub fn with_session_open(
+        prologue: Vec<PrologueRecord>,
+        session_open: Vec<PrologueRecord>,
+        interval_ms: u32,
+    ) -> Self {
         Self {
             link: Link::new(),
             phase: Phase::LinkReset,
             prologue,
+            session_open,
+            session_open_used: Vec::new(),
+            fixed_once: false,
             due: None,
             wanted: false,
             streaming: false,
@@ -274,6 +302,17 @@ impl Protocol {
         out
     }
 
+    /// Whether a position has been decoded in this session.
+    pub fn has_fixed(&self) -> bool {
+        self.fixed_once
+    }
+
+    /// The session-open batch this session sent, once navigation has started.
+    /// Empty before that. The caller persists it after a fix.
+    pub fn session_open_used(&self) -> &[PrologueRecord] {
+        &self.session_open_used
+    }
+
     /// Best-effort navigation stop used for the last subscriber and shutdown.
     pub fn stop(&mut self, now: Instant) -> Output {
         self.wanted = false;
@@ -318,7 +357,42 @@ impl Protocol {
                 let pos = pos_req_bytes(self.interval_ms);
                 betp_encode_tx(&[(MIDSID_POS_REQ, 2, &pos)])
             } else {
-                session_open_batch(self.interval_ms)
+                /*
+                 * Opening a session: send the batch a previous session proved
+                 * on this board if one was handed to us, otherwise the table
+                 * compiled in. POS_REQ carries the live period either way, so
+                 * a cached batch does not pin the rate it was recorded at.
+                 * Keep what went out, so a fix can persist it.
+                 */
+                let records: Vec<(u16, u16, Vec<u8>)> = if self.session_open.is_empty() {
+                    session_open_records(self.interval_ms)
+                } else {
+                    let pos = pos_req_bytes(self.interval_ms);
+                    self.session_open
+                        .iter()
+                        .map(|r| {
+                            let data = if r.midsid == MIDSID_POS_REQ {
+                                pos.to_vec()
+                            } else {
+                                r.data.clone()
+                            };
+                            (r.midsid, r.proto, data)
+                        })
+                        .collect()
+                };
+                self.session_open_used = records
+                    .iter()
+                    .map(|(midsid, proto, data)| PrologueRecord {
+                        midsid: *midsid,
+                        proto: *proto,
+                        data: data.clone(),
+                    })
+                    .collect();
+                let batch: Vec<(u16, u16, &[u8])> = records
+                    .iter()
+                    .map(|(m, p, d)| (*m, *p, d.as_slice()))
+                    .collect();
+                betp_encode_tx(&batch)
             };
             if let Some(bytes) = self.send_app(datagram) {
                 self.started_once = true;
@@ -390,6 +464,7 @@ impl Protocol {
             for record in betp_records(inner) {
                 if record.midsid == MIDSID_GEODETIC {
                     if let Some(position) = Geodetic::parse(record.data) {
+                        self.fixed_once = true;
                         out.events.push(Event::Position(position));
                     }
                 }
@@ -452,6 +527,74 @@ mod tests {
     }
 
     #[test]
+    fn a_cached_batch_opens_the_session_and_carries_the_live_period() {
+        // What a previous run recorded, with a stale period baked into POS_REQ.
+        let cached = vec![
+            PrologueRecord {
+                midsid: 0xff84,
+                proto: 2,
+                data: vec![0x00],
+            },
+            PrologueRecord {
+                midsid: MIDSID_POS_REQ,
+                proto: 2,
+                data: pos_req_bytes(9999).to_vec(),
+            },
+        ];
+        let now = Instant::now();
+        let mut p = Protocol::with_session_open(Vec::new(), cached.clone(), 1000);
+        p.set_wanted(true, now);
+        p.begin();
+        p.on_frame(&owned(0, 1, link::ATTR_RESET_ACK, vec![]), now);
+        for seq in 1..=2 {
+            p.on_frame(
+                &owned(
+                    seq,
+                    seq + 1,
+                    0,
+                    response(CHPP_HANDLE_DISCOVERY, CHPP_DISCOVERY_DISCOVER_ALL),
+                ),
+                now,
+            );
+        }
+        p.on_frame(
+            &owned(
+                3,
+                4,
+                0,
+                response(CHPP_HANDLE_TIMESYNC, CHPP_TIMESYNC_GET_TIME),
+            ),
+            now,
+        );
+        p.on_frame(&owned(4, 5, 0, response(BETP_HANDLE, CHPP_SERVICE_OPEN)), now);
+
+        let sent = p.session_open_used();
+        assert!(!sent.is_empty(), "the session should have opened");
+        assert_eq!(
+            sent.iter().map(|r| r.midsid).collect::<Vec<_>>(),
+            cached.iter().map(|r| r.midsid).collect::<Vec<_>>(),
+            "the cached records are what gets sent, not the built-in table"
+        );
+        let pos = sent.iter().find(|r| r.midsid == MIDSID_POS_REQ).unwrap();
+        assert_eq!(
+            pos.data,
+            pos_req_bytes(1000).to_vec(),
+            "POS_REQ must carry the live period, not the recorded one"
+        );
+        assert!(
+            !p.has_fixed(),
+            "nothing is worth caching until a position arrives"
+        );
+    }
+
+    #[test]
+    fn an_encoded_batch_reads_back_identically() {
+        let records = prologue();
+        assert_eq!(parse_prologue(&encode_prologue(&records)).unwrap(), records);
+        assert!(encode_prologue(&[]).is_empty());
+    }
+
+    #[test]
     fn parser_round_trips_a_profile_and_rejects_a_malformed_one() {
         let mut raw = Vec::new();
         for record in prologue() {
@@ -495,7 +638,7 @@ mod tests {
     #[test]
     fn setup_error_responses_do_not_advance_the_session() {
         let now = Instant::now();
-        let mut protocol = Protocol::new(prologue(), 1_000);
+        let mut protocol = Protocol::with_session_open(prologue(), Vec::new(), 1_000);
         let mut out = Output::default();
 
         protocol.phase = Phase::Discovery {
@@ -523,7 +666,7 @@ mod tests {
     #[test]
     fn setup_then_first_last_and_next_subscriber_use_the_right_messages() {
         let now = Instant::now();
-        let mut protocol = Protocol::new(prologue(), 1_000);
+        let mut protocol = Protocol::with_session_open(prologue(), Vec::new(), 1_000);
         let begin = protocol.begin();
         assert_eq!(
             link::attr(chpp_frames(&begin.writes[0]).next().unwrap().packet_code),
@@ -627,7 +770,7 @@ mod tests {
 
     #[test]
     fn receiver_reset_clears_application_state_but_keeps_demand() {
-        let mut protocol = Protocol::new(prologue(), 1_000);
+        let mut protocol = Protocol::with_session_open(prologue(), Vec::new(), 1_000);
         protocol.wanted = true;
         protocol.streaming = true;
         protocol.started_once = true;

@@ -12,7 +12,7 @@ mod mems;
 mod protocol;
 
 use gnss_betp::{dump_message_name, ChppDecoder, DumpDecoder};
-use protocol::{parse_prologue, Event, Output, Protocol};
+use protocol::{encode_prologue, parse_prologue, Event, Output, Protocol};
 use std::collections::{BTreeMap, VecDeque};
 use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
@@ -31,6 +31,10 @@ const DEFAULT_CHPP: &str = "/dev/gnss0";
 const DEFAULT_DUMP: &str = "/dev/gnss_dump0";
 const DEFAULT_SOCKET: &str = "/run/gnss-share.sock";
 const DEFAULT_PROLOGUE: &str = "/etc/kepler-gnssd/session-prologue.bin";
+/// Where the session-open batch that last produced a fix is kept.  State the
+/// daemon writes about this board, not configuration someone installs, so it
+/// lives under /var/lib rather than /etc.
+const DEFAULT_SESSION_CACHE: &str = "/var/lib/kepler-gnssd/session-open.bin";
 const DEFAULT_GROUP: &str = "geoclue";
 /// gpsd drops privileges to nobody:dialout, and grantpt leaves a slave owned
 /// by root alone, so a device it cannot open is no use to it.
@@ -50,6 +54,13 @@ Options:
       --dump-device PATH     SHMIPC diagnostic device (default: /dev/gnss_dump0)
       --prologue PATH        Board session profile (default:
                              /etc/kepler-gnssd/session-prologue.bin)
+      --session-cache PATH   Where to keep the session-open batch that last
+                             produced a fix, and replay it on later runs
+                             (default: /var/lib/kepler-gnssd/session-open.bin).
+                             Written only once a session has actually fixed, so
+                             a batch that does not work is never persisted
+      --no-session-cache     Always open with the batch compiled in, and do not
+                             record one
       --socket PATH          NMEA stream socket (default: /run/gnss-share.sock)
       --socket-group GROUP   Socket group (default: geoclue)
       --no-socket-group      Keep the daemon's effective group
@@ -81,6 +92,7 @@ struct Args {
     chpp: PathBuf,
     dump: PathBuf,
     prologue: PathBuf,
+    session_cache: Option<PathBuf>,
     socket: PathBuf,
     socket_group: Option<String>,
     socket_mode: u32,
@@ -102,6 +114,7 @@ fn parse_args() -> Result<Args, String> {
         chpp: DEFAULT_CHPP.into(),
         dump: DEFAULT_DUMP.into(),
         prologue: DEFAULT_PROLOGUE.into(),
+        session_cache: Some(DEFAULT_SESSION_CACHE.into()),
         socket: DEFAULT_SOCKET.into(),
         socket_group: Some(DEFAULT_GROUP.into()),
         socket_mode: 0o660,
@@ -121,6 +134,10 @@ fn parse_args() -> Result<Args, String> {
             Long("device") => args.chpp = parser.value().map_err(|e| e.to_string())?.into(),
             Long("dump-device") => args.dump = parser.value().map_err(|e| e.to_string())?.into(),
             Long("prologue") => args.prologue = parser.value().map_err(|e| e.to_string())?.into(),
+            Long("session-cache") => {
+                args.session_cache = Some(parser.value().map_err(|e| e.to_string())?.into())
+            }
+            Long("no-session-cache") => args.session_cache = None,
             Long("socket") => args.socket = parser.value().map_err(|e| e.to_string())?.into(),
             Long("socket-group") => {
                 args.socket_group = Some(
@@ -473,6 +490,44 @@ fn write_chpp(dev: &mut File, writes: Vec<Vec<u8>>) -> io::Result<()> {
     Ok(())
 }
 
+/// Keep the session-open batch that just produced a fix, so the next run opens
+/// with what is known to work on this board rather than the table compiled in.
+///
+/// Written through a temporary and renamed, so a run that dies mid-write
+/// cannot leave a half-written batch behind. Failures are reported and
+/// otherwise ignored: a cache that cannot be written costs nothing but the
+/// bootstrap, and is no reason to stop serving positions.
+fn save_session_cache(path: &Path, records: &[protocol::PrologueRecord]) {
+    if records.is_empty() {
+        return;
+    }
+    let encoded = encode_prologue(records);
+    if let Ok(existing) = std::fs::read(path) {
+        if existing == encoded {
+            return;
+        }
+    }
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            eprintln!("kepler-gnssd: session cache {}: {e}", dir.display());
+            return;
+        }
+    }
+    let tmp = path.with_extension("tmp");
+    let write = std::fs::write(&tmp, &encoded).and_then(|()| std::fs::rename(&tmp, path));
+    match write {
+        Ok(()) => eprintln!(
+            "kepler-gnssd: recorded {} session-open records to {}",
+            records.len(),
+            path.display()
+        ),
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("kepler-gnssd: session cache {}: {e}", path.display());
+        }
+    }
+}
+
 fn handle_output(
     output: Output,
     dev: &mut File,
@@ -764,10 +819,18 @@ fn run_loop(
     let mut sensors: Option<mems::Mems> = None;
     let mut mems_failed = false;
     let mut mems_sent: u64 = 0;
+    let mut cache_saved = false;
     while !STOP.load(Ordering::Acquire) {
         dump_drain.check()?;
         let now = Instant::now();
         handle_output(protocol.tick(now), chpp, peers, args.verbose)?;
+        // A fix proves the batch this session opened with. Keep it once.
+        if !cache_saved && protocol.has_fixed() {
+            if let Some(path) = args.session_cache.as_deref() {
+                save_session_cache(path, protocol.session_open_used());
+            }
+            cache_saved = true;
+        }
         if args.mems {
             if sensors.is_none() && !mems_failed && protocol.is_streaming() {
                 match mems::Mems::open(args.mems_hz, mems::boottime_ns()) {
@@ -934,6 +997,19 @@ fn run(args: Args) -> io::Result<()> {
         }
         Err(e) => return Err(e),
     };
+    /*
+     * The session-open batch a previous run proved on this board.  Absent on a
+     * fresh install, in which case the batch compiled in opens the session and
+     * -- if that session fixes -- gets written here for next time.
+     */
+    let session_open = match args.session_cache.as_ref().map(std::fs::read) {
+        Some(Ok(raw)) => parse_prologue(&raw).unwrap_or_else(|e| {
+            eprintln!("kepler-gnssd: ignoring unreadable session cache: {e}");
+            Vec::new()
+        }),
+        _ => Vec::new(),
+    };
+
     let (listener, _socket_guard) = bind_socket(&args)?;
     let mut pty_guard = None;
     let mut initial_peers: Vec<Peer> = Vec::new();
@@ -965,7 +1041,14 @@ fn run(args: Args) -> io::Result<()> {
             args.prologue.display().to_string()
         }
     );
-    let mut protocol = Protocol::new(prologue, args.interval_ms);
+    if !session_open.is_empty() {
+        eprintln!(
+            "kepler-gnssd: opening with the {} cached session-open records",
+            session_open.len()
+        );
+    }
+    let mut protocol =
+        Protocol::with_session_open(prologue, session_open, args.interval_ms);
     let mut chpp_decoder = ChppDecoder::new();
     let mut peers: Vec<Peer> = initial_peers;
     handle_output(protocol.begin(), &mut chpp, &mut peers, args.verbose)?;
