@@ -886,6 +886,42 @@ pub unsafe extern "C" fn samsung_sit_build_set_broadcast_sms_config(
     }
 }
 
+/// The `SET_BROADCAST_SMS_CONFIG` payload body a country accepts by default:
+/// a count byte then seven bytes per range, which is everything after the
+/// reserved word.
+///
+/// For a caller that assembles the frame itself -- the boot-parity replay
+/// states payload bodies, not frames -- so that it and the CellBroadcast
+/// interface derive their channels from the same table instead of each
+/// carrying its own. `out` must have room for
+/// `1 + 7 * SAMSUNG_SIT_MAX_BROADCAST_RANGES` bytes. `mcc` of 0 means the
+/// country is not known yet and falls back to AOSP's default table.
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_broadcast_config_body(
+    mcc: u16,
+    out: *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    if out.is_null() || out_len.is_null() {
+        return SamsungSitStatus::NullPointer;
+    }
+    let mcc = if mcc == 0 { None } else { Some(mcc) };
+    let ranges = sit::default_ranges_for_mcc(mcc);
+    if ranges.is_empty() || ranges.len() > crate::MAX_BROADCAST_RANGES {
+        return SamsungSitStatus::ArgOutOfRange;
+    }
+    // Reuse the one writer, so the body can never drift from the frame
+    // builder's: take the frame and drop its header and reserved word.
+    let frame = match sit::build_set_broadcast_sms_config(0, &ranges) {
+        Ok(f) => f,
+        Err(e) => return crate::status_from_err(&e),
+    };
+    let body = &frame[12..];
+    core::ptr::copy_nonoverlapping(body.as_ptr(), out, body.len());
+    out_len.write(body.len());
+    SamsungSitStatus::Ok
+}
+
 /// Build an `SMS_BROADCAST_ACTIVATION` (0x0107).
 ///
 /// `activate` non-zero turns reception on. The wire value is inverted -- zero

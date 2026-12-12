@@ -1499,6 +1499,20 @@ SamsungSitStatus samsung_sit_build_set_broadcast_sms_config(uint16_t token,
                                                             size_t *out_len);
 
 /*
+ The `SET_BROADCAST_SMS_CONFIG` payload body a country accepts by default:
+ a count byte then seven bytes per range, which is everything after the
+ reserved word.
+
+ For a caller that assembles the frame itself -- the boot-parity replay
+ states payload bodies, not frames -- so that it and the CellBroadcast
+ interface derive their channels from the same table instead of each
+ carrying its own. `out` must have room for
+ `1 + 7 * SAMSUNG_SIT_MAX_BROADCAST_RANGES` bytes. `mcc` of 0 means the
+ country is not known yet and falls back to AOSP's default table.
+ */
+SamsungSitStatus samsung_sit_broadcast_config_body(uint16_t mcc, uint8_t *out, size_t *out_len);
+
+/*
  Build an `SMS_BROADCAST_ACTIVATION` (0x0107).
 
  `activate` non-zero turns reception on. The wire value is inverted -- zero
