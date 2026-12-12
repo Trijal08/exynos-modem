@@ -224,12 +224,14 @@ fn load_stock_prologue(path: &str) -> Vec<ReplayRecord> {
     {
         records.remove(5);
     }
-    let ids: Vec<_> = records.iter().map(|r| r.midsid).collect();
-    assert_eq!(
-        ids,
-        [0x00e4, 0x0edd, 0x08ad, 0x0d46, 0x7304, 0x09d3],
-        "prologue is not the captured six-record stock sequence"
-    );
+    // Which records a board sends is board data, not protocol: a Tegu sends
+    // 00e4 0edd 08ad 0d46 7304 09d3, a komodo sends 00e4 08ad 7304 0d46 17d3.
+    // Report what the file holds and replay it.
+    let ids: Vec<String> = records
+        .iter()
+        .map(|r| format!("{:#06x}", r.midsid))
+        .collect();
+    eprintln!("prologue: {} records {}", records.len(), ids.join(" "));
     records
 }
 
@@ -484,16 +486,13 @@ fn main() {
             let due = replay_due.get_or_insert(now);
             if now >= *due {
                 if let Some(records) = &replay {
-                    const STEPS: [(usize, usize, u64); 5] = [
-                        (0, 1, 189),  // 0x00e4
-                        (1, 3, 63),   // 0x0edd + 0x08ad, one batch
-                        (3, 4, 3857), // 0x0d46
-                        (4, 5, 9863), // 0x7304
-                        // Stock waited about 75 s here while other work ran.
-                        // 750 ms is intentionally shortened for the probe.
-                        (5, 6, 750),
-                    ];
-                    if let Some(&(first, end, delay_ms)) = STEPS.get(replay_step) {
+                    // One record per datagram, however many the board has:
+                    // the Tegu batching this used to hardcode indexed past a
+                    // komodo profile, which has five records rather than six.
+                    const REPLAY_GAP_MS: u64 = 250;
+                    if replay_step < records.len() {
+                        let (first, end, delay_ms) =
+                            (replay_step, replay_step + 1, REPLAY_GAP_MS);
                         let batch: Vec<_> = records[first..end]
                             .iter()
                             .map(|r| (r.midsid, r.proto, r.data.as_slice()))

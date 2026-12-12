@@ -14,10 +14,10 @@ mod protocol;
 use gnss_betp::{dump_message_name, ChppDecoder, DumpDecoder};
 use protocol::{parse_prologue, Event, Output, Protocol};
 use std::collections::{BTreeMap, VecDeque};
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -32,6 +32,9 @@ const DEFAULT_DUMP: &str = "/dev/gnss_dump0";
 const DEFAULT_SOCKET: &str = "/run/gnss-share.sock";
 const DEFAULT_PROLOGUE: &str = "/etc/kepler-gnssd/session-prologue.bin";
 const DEFAULT_GROUP: &str = "geoclue";
+/// gpsd drops privileges to nobody:dialout, and grantpt leaves a slave owned
+/// by root alone, so a device it cannot open is no use to it.
+const DEFAULT_PTY_GROUP: &str = "dialout";
 const MAX_CLIENT_BACKLOG: usize = 16 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -59,6 +62,15 @@ Options:
       --mems-hz HZ           Sensor rate when --mems is given (default: 100)
       --dump-capture PATH    Save raw dump-channel bytes for diagnosis
       --dump-log             Print decoded KEPLER LOG_TEXT records
+      --pty PATH             Also serve NMEA on a pseudo-terminal linked at
+                             PATH, for consumers that need a device rather
+                             than a socket (gpsd takes a serial device or a
+                             tcp:// URL, never a unix socket). Navigation
+                             starts when something opens it, not merely
+                             because it exists.
+      --pty-group GROUP      Group for the pty (default: dialout, the group
+                             gpsd drops to)
+      --no-pty-group         Leave the pty owned as grantpt made it
       --always-on            Stream without a socket client (device tests)
   -v, --verbose              Log setup, clients, fixes and dump statistics
   -h, --help                 Show this help
@@ -78,6 +90,8 @@ struct Args {
     dump_capture: Option<PathBuf>,
     dump_log: bool,
     always_on: bool,
+    pty: Option<PathBuf>,
+    pty_group: Option<String>,
     verbose: bool,
 }
 
@@ -97,6 +111,8 @@ fn parse_args() -> Result<Args, String> {
         dump_capture: None,
         dump_log: false,
         always_on: false,
+        pty: None,
+        pty_group: Some(DEFAULT_PTY_GROUP.into()),
         verbose: false,
     };
     let mut parser = lexopt::Parser::from_env();
@@ -157,6 +173,17 @@ fn parse_args() -> Result<Args, String> {
             }
             Long("dump-log") => args.dump_log = true,
             Long("always-on") => args.always_on = true,
+            Long("pty") => args.pty = Some(parser.value().map_err(|e| e.to_string())?.into()),
+            Long("pty-group") => {
+                args.pty_group = Some(
+                    parser
+                        .value()
+                        .map_err(|e| e.to_string())?
+                        .into_string()
+                        .map_err(|_| "--pty-group is not valid UTF-8".to_string())?,
+                )
+            }
+            Long("no-pty-group") => args.pty_group = None,
             Short('v') | Long("verbose") => args.verbose = true,
             Short('h') | Long("help") => {
                 print!("{USAGE}");
@@ -267,6 +294,17 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
+/// Whether anything is actually listening for fixes. A socket client counts
+/// from the moment it connects; a pseudo-terminal counts only while something
+/// has its other end open, so leaving the device present costs nothing until a
+/// reader such as gpsd arrives.
+fn has_subscriber(args: &Args, peers: &[Peer]) -> bool {
+    args.always_on
+        || peers
+            .iter()
+            .any(|peer| if peer.persistent { peer.attached } else { true })
+}
+
 fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
     libc::pollfd {
         fd,
@@ -286,11 +324,71 @@ fn timeout_ms(deadline: Option<Instant>) -> i32 {
     deadline.duration_since(now).as_millis().min(1_000) as i32
 }
 
+
+/// A pseudo-terminal whose slave is linked at a stable path, so a consumer that
+/// needs a device rather than a socket can be pointed straight at it. gpsd
+/// takes a serial device or a tcp://, udp:// or gpsd:// URL and has no unix
+/// socket source at all, so without this it needs a socat bridge in between.
+struct PtyGuard {
+    path: PathBuf,
+}
+
+impl Drop for PtyGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn open_pty(path: &Path, group: Option<&str>) -> io::Result<(File, PtyGuard)> {
+    let fd = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let master = unsafe { OwnedFd::from_raw_fd(fd) };
+    if unsafe { libc::grantpt(master.as_raw_fd()) } < 0
+        || unsafe { libc::unlockpt(master.as_raw_fd()) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    let name = unsafe { libc::ptsname(master.as_raw_fd()) };
+    if name.is_null() {
+        return Err(io::Error::last_os_error());
+    }
+    let slave = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+
+    // A consumer that stops reading must not be able to stall the daemon.
+    if unsafe { libc::fcntl(master.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if let Some(name) = group {
+        let gid = group_gid(name)?;
+        chown_group(Path::new(&slave), gid)?;
+    }
+    std::fs::set_permissions(&slave, std::fs::Permissions::from_mode(0o660))?;
+
+    let _ = std::fs::remove_file(path);
+    std::os::unix::fs::symlink(&slave, path)?;
+    eprintln!(
+        "kepler-gnssd: NMEA device {} -> {slave}",
+        path.display()
+    );
+    Ok((File::from(master), PtyGuard { path: path.to_path_buf() }))
+}
+
 struct Peer {
-    stream: UnixStream,
+    io: File,
     output: VecDeque<u8>,
     read_open: bool,
     doomed: bool,
+    /// A pseudo-terminal stays even with nothing on the other end: a master
+    /// with no slave open reports POLLHUP, and dropping it on that would take
+    /// the device away the moment gpsd restarted.
+    persistent: bool,
+    /// Whether anything currently has the other end open. A master with no
+    /// slave open reports POLLHUP, so this tracks a reader arriving and
+    /// leaving -- which is what makes a pty subscribe on demand like a socket
+    /// client rather than navigating for as long as the daemon lives.
+    attached: bool,
 }
 
 fn accept_all(listener: &UnixListener, peers: &mut Vec<Peer>, verbose: bool) -> io::Result<()> {
@@ -299,10 +397,12 @@ fn accept_all(listener: &UnixListener, peers: &mut Vec<Peer>, verbose: bool) -> 
             Ok((stream, _)) => {
                 stream.set_nonblocking(true)?;
                 peers.push(Peer {
-                    stream,
+                    io: File::from(OwnedFd::from(stream)),
                     output: VecDeque::new(),
                     read_open: true,
                     doomed: false,
+                    persistent: false,
+                    attached: true,
                 });
                 if verbose {
                     eprintln!(
@@ -320,13 +420,13 @@ fn accept_all(listener: &UnixListener, peers: &mut Vec<Peer>, verbose: bool) -> 
 
 fn service_peer(peer: &mut Peer, revents: libc::c_short) {
     if revents & (libc::POLLERR | libc::POLLNVAL) != 0 {
-        peer.doomed = true;
+        peer.doomed = !peer.persistent;
         return;
     }
     if peer.read_open && revents & libc::POLLIN != 0 {
         let mut discard = [0u8; 128];
         loop {
-            match peer.stream.read(&mut discard) {
+            match peer.io.read(&mut discard) {
                 Ok(0) => {
                     // NMEA is a one-way stream. A client may close only its
                     // write half (for example `socat` after stdin reaches EOF)
@@ -346,7 +446,7 @@ fn service_peer(peer: &mut Peer, revents: libc::c_short) {
     }
     if revents & libc::POLLOUT != 0 && !peer.output.is_empty() {
         let bytes = peer.output.make_contiguous();
-        match peer.stream.write(bytes) {
+        match peer.io.write(bytes) {
             Ok(0) => peer.doomed = true,
             Ok(n) => {
                 peer.output.drain(..n);
@@ -356,8 +456,13 @@ fn service_peer(peer: &mut Peer, revents: libc::c_short) {
             Err(_) => peer.doomed = true,
         }
     }
+    if peer.persistent {
+        // POLLHUP on a master means no slave is open; it clears when a reader
+        // such as gpsd opens the device.
+        peer.attached = revents & libc::POLLHUP == 0;
+    }
     if revents & libc::POLLHUP != 0 {
-        peer.doomed = true;
+        peer.doomed = !peer.persistent;
     }
 }
 
@@ -382,7 +487,15 @@ fn handle_output(
                 let nmea = format!("{}{}", position.to_gga(), position.to_rmc());
                 for peer in peers.iter_mut() {
                     if peer.output.len() + nmea.len() > MAX_CLIENT_BACKLOG {
-                        peer.doomed = true;
+                        if peer.persistent {
+                            // Nothing has the device open: keep the newest
+                            // sentences and let the stale ones go.
+                            let drop_to = peer.output.len() / 2;
+                            peer.output.drain(..drop_to);
+                            peer.output.extend(nmea.bytes());
+                        } else {
+                            peer.doomed = true;
+                        }
                     } else {
                         peer.output.extend(nmea.bytes());
                     }
@@ -709,7 +822,11 @@ fn run_loop(
         let mut fds = Vec::with_capacity(2 + peers.len());
         fds.push(pollfd(chpp.as_raw_fd(), libc::POLLIN));
         fds.push(pollfd(listener.as_raw_fd(), libc::POLLIN));
-        for peer in peers.iter() {
+        let mut polled: Vec<usize> = Vec::with_capacity(peers.len());
+        for (index, peer) in peers.iter().enumerate() {
+            if peer.persistent && !peer.attached {
+                continue;
+            }
             let mut events = 0;
             if peer.read_open {
                 events |= libc::POLLIN;
@@ -717,9 +834,9 @@ fn run_loop(
             if !peer.output.is_empty() {
                 events |= libc::POLLOUT;
             }
-            fds.push(pollfd(peer.stream.as_raw_fd(), events));
+            fds.push(pollfd(peer.io.as_raw_fd(), events));
+            polled.push(index);
         }
-        let polled_peers = peers.len();
         let deadline = [protocol.next_deadline(), setup_deadline]
             .into_iter()
             .flatten()
@@ -748,12 +865,29 @@ fn run_loop(
         if fds[0].revents & libc::POLLIN != 0 {
             read_chpp(chpp, chpp_decoder, protocol, peers, args.verbose)?;
         }
-        let wanted_before = args.always_on || !peers.is_empty();
+        let wanted_before = has_subscriber(&args, &peers);
+
+        /*
+         * A pty master with no slave open reports POLLHUP, and POLLHUP comes
+         * back whatever events were asked for -- so polling an unattached
+         * device alongside everything else would return immediately, forever.
+         * Sample those separately with a zero timeout instead, which notices a
+         * reader arriving within one loop iteration.
+         *
+         * This has to run after wanted_before is taken: updating it earlier
+         * made the subscriber state change invisible to the comparison below,
+         * so navigation never started when gpsd opened the device.
+         */
+        for peer in peers.iter_mut().filter(|p| p.persistent) {
+            if let Ok(revents) = poll_revents(peer.io.as_raw_fd(), 0) {
+                peer.attached = revents & libc::POLLHUP == 0;
+            }
+        }
         if fds[1].revents & libc::POLLIN != 0 {
             accept_all(listener, peers, args.verbose)?;
         }
-        for i in 0..polled_peers {
-            service_peer(&mut peers[i], fds[2 + i].revents);
+        for (slot, &index) in polled.iter().enumerate() {
+            service_peer(&mut peers[index], fds[2 + slot].revents);
         }
         let old_len = peers.len();
         peers.retain(|peer| !peer.doomed);
@@ -763,7 +897,7 @@ fn run_loop(
                 peers.len()
             );
         }
-        let wanted_after = args.always_on || !peers.is_empty();
+        let wanted_after = has_subscriber(&args, &peers);
         if wanted_before != wanted_after {
             handle_output(
                 protocol.set_wanted(wanted_after, Instant::now()),
@@ -777,14 +911,46 @@ fn run_loop(
 }
 
 fn run(args: Args) -> io::Result<()> {
-    let raw = std::fs::read(&args.prologue)?;
-    let prologue = parse_prologue(&raw).map_err(|e| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{}: {e}", args.prologue.display()),
-        )
-    })?;
+    /*
+     * A board profile is optional. Stock rebuilds these records from gps.cfg at
+     * every session open, so they are configuration rather than state: a board
+     * that has none has simply not had them captured yet, and the receiver
+     * still opens its BETP service and streams without them. A file that *is*
+     * present has to be a valid one.
+     */
+    let prologue = match std::fs::read(&args.prologue) {
+        Ok(raw) => parse_prologue(&raw).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{}: {e}", args.prologue.display()),
+            )
+        })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            eprintln!(
+                "kepler-gnssd: no board profile at {}; continuing without one",
+                args.prologue.display()
+            );
+            Vec::new()
+        }
+        Err(e) => return Err(e),
+    };
     let (listener, _socket_guard) = bind_socket(&args)?;
+    let mut pty_guard = None;
+    let mut initial_peers: Vec<Peer> = Vec::new();
+    if let Some(path) = args.pty.clone() {
+        let (io, guard) = open_pty(&path, args.pty_group.as_deref())?;
+        pty_guard = Some(guard);
+        initial_peers.push(Peer {
+            io,
+            output: VecDeque::new(),
+            read_open: false,
+            doomed: false,
+            persistent: true,
+            // Nothing has the device open yet, so it is not a subscriber.
+            attached: false,
+        });
+    }
+    let _ = &pty_guard;
     let mut chpp = OpenOptions::new().read(true).write(true).open(&args.chpp)?;
     let mut dump_drain = DumpDrain::start(&args)?;
 
@@ -793,11 +959,15 @@ fn run(args: Args) -> io::Result<()> {
         args.socket.display(),
         args.chpp.display(),
         args.dump.display(),
-        args.prologue.display()
+        if prologue.is_empty() {
+            "none".into()
+        } else {
+            args.prologue.display().to_string()
+        }
     );
     let mut protocol = Protocol::new(prologue, args.interval_ms);
     let mut chpp_decoder = ChppDecoder::new();
-    let mut peers: Vec<Peer> = Vec::new();
+    let mut peers: Vec<Peer> = initial_peers;
     handle_output(protocol.begin(), &mut chpp, &mut peers, args.verbose)?;
     if args.always_on {
         handle_output(
@@ -879,14 +1049,16 @@ mod tests {
         let (mut client, server) = UnixStream::pair().unwrap();
         server.set_nonblocking(true).unwrap();
         let mut peer = Peer {
-            stream: server,
+            io: File::from(OwnedFd::from(server)),
             output: VecDeque::new(),
             read_open: true,
             doomed: false,
+            persistent: false,
+            attached: true,
         };
 
         client.shutdown(std::net::Shutdown::Write).unwrap();
-        let revents = poll_revents(peer.stream.as_raw_fd(), 0).unwrap();
+        let revents = poll_revents(peer.io.as_raw_fd(), 0).unwrap();
         assert_ne!(revents & libc::POLLIN, 0);
         service_peer(&mut peer, revents);
         assert!(!peer.doomed);
@@ -897,5 +1069,26 @@ mod tests {
         let mut got = [0u8; 13];
         client.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"$GPRMC,test\r\n");
+    }
+
+    #[test]
+    fn a_persistent_peer_survives_hangup_and_errors() {
+        // A pty master with no slave open reports POLLHUP, and the device must
+        // not go away just because nothing has it open yet.
+        let (client, server) = UnixStream::pair().unwrap();
+        server.set_nonblocking(true).unwrap();
+        let mut peer = Peer {
+            io: File::from(OwnedFd::from(server)),
+            output: VecDeque::new(),
+            read_open: false,
+            doomed: false,
+            persistent: true,
+            attached: true,
+        };
+        drop(client);
+        service_peer(&mut peer, libc::POLLHUP);
+        assert!(!peer.doomed);
+        service_peer(&mut peer, libc::POLLERR);
+        assert!(!peer.doomed);
     }
 }

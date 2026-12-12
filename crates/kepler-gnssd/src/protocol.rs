@@ -56,18 +56,20 @@ pub fn parse_prologue(raw: &[u8]) -> Result<Vec<PrologueRecord>, String> {
         records.remove(5);
     }
 
-    let ids: Vec<_> = records.iter().map(|r| r.midsid).collect();
-    const EXPECTED: [u16; 6] = [0x00e4, 0x0edd, 0x08ad, 0x0d46, 0x7304, 0x09d3];
-    if ids != EXPECTED {
-        return Err(format!(
-            "wrong prologue record sequence: expected {EXPECTED:04x?}, got {ids:04x?}"
-        ));
+    /*
+     * Which records a prologue holds is board data, not a constant: a Tegu
+     * sends 00e4 0edd 08ad 0d46 7304 09d3, while a komodo sends
+     * 00e4 08ad 7304 0d46 17d3 -- no 0edd at all, and 09d3 only after the
+     * session is open. So validate the shape and replay what the file says
+     * rather than insisting on one board's sequence.
+     */
+    if records.is_empty() {
+        return Err("no records".into());
     }
-    for (index, record) in records.iter().enumerate() {
-        let expected = if index == 4 { 3 } else { 2 };
-        if record.proto != expected {
+    for record in &records {
+        if record.proto != 2 && record.proto != 3 {
             return Err(format!(
-                "prologue {:#06x} has proto {}, expected {expected}",
+                "prologue {:#06x} has proto {}, expected 2 or 3",
                 record.midsid, record.proto
             ));
         }
@@ -248,22 +250,23 @@ impl Protocol {
                     out.writes.push(bytes);
                 }
             }
-            Phase::Prologue { step } if step < PROLOGUE_STEPS.len() => {
-                let (first, end, delay_ms) = PROLOGUE_STEPS[step];
-                let batch: Vec<_> = self.prologue[first..end]
-                    .iter()
-                    .map(|r| (r.midsid, r.proto, r.data.as_slice()))
-                    .collect();
+            Phase::Prologue { step } if step < self.prologue.len() => {
+                let record = &self.prologue[step];
+                let batch = [(record.midsid, record.proto, record.data.as_slice())];
                 if let Some(bytes) = self.send_app(betp_encode_tx(&batch)) {
                     self.phase = Phase::Prologue { step: step + 1 };
-                    self.due = Some(now + Duration::from_millis(delay_ms));
+                    self.due = Some(now + PROLOGUE_GAP);
                     out.writes.push(bytes);
                 }
             }
-            Phase::Prologue { step } if step == PROLOGUE_STEPS.len() => {
+            Phase::Prologue { step } if step >= self.prologue.len() => {
                 self.phase = Phase::Ready;
                 self.due = None;
                 out.events.push(Event::State("BETP configured, idle"));
+                out.append(self.navigation_transition(now));
+            }
+            Phase::Ready if self.prologue.is_empty() => {
+                self.due = None;
                 out.append(self.navigation_transition(now));
             }
             _ => {}
@@ -365,7 +368,18 @@ impl Protocol {
                     && app.command == CHPP_SERVICE_OPEN
                     && app.error == 0 =>
             {
-                self.phase = Phase::Prologue { step: 0 };
+                /*
+                 * The prologue is a replay of what stock sends here, and stock
+                 * rebuilds it from gps.cfg every session -- nothing about it
+                 * persists, so a board without a captured file is not a board
+                 * that cannot run. Skip straight to navigation when there is
+                 * none; the receiver opens its service and streams either way.
+                 */
+                self.phase = if self.prologue.is_empty() {
+                    Phase::Ready
+                } else {
+                    Phase::Prologue { step: 0 }
+                };
                 self.due = Some(now);
                 out.events.push(Event::State("BETP service open"));
             }
@@ -384,16 +398,11 @@ impl Protocol {
     }
 }
 
-/// Batches and shortened inter-batch waits that produced the hardware-validated
-/// stream. The final 750 ms is the probe's deliberate replacement for stock's
-/// unrelated long-running work between configuration and session open.
-const PROLOGUE_STEPS: [(usize, usize, u64); 5] = [
-    (0, 1, 189),
-    (1, 3, 63),
-    (3, 4, 3_857),
-    (4, 5, 9_863),
-    (5, 6, 750),
-];
+/// Pause between prologue records. Stock's own gaps run from tens of
+/// milliseconds to seconds, but the long ones are it doing unrelated work
+/// rather than the receiver needing the time, so one modest gap per record is
+/// enough to keep them in separate datagrams and in order.
+const PROLOGUE_GAP: Duration = Duration::from_millis(250);
 
 fn is_plain_ack(bytes: &[u8]) -> bool {
     chpp_frames(bytes).next().is_some_and(|frame| {
@@ -443,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn parser_accepts_the_six_record_profile_and_rejects_the_wrong_order() {
+    fn parser_round_trips_a_profile_and_rejects_a_malformed_one() {
         let mut raw = Vec::new();
         for record in prologue() {
             raw.extend_from_slice(&record.midsid.to_le_bytes());
@@ -452,8 +461,35 @@ mod tests {
             raw.extend_from_slice(&record.data);
         }
         assert_eq!(parse_prologue(&raw).unwrap(), prologue());
-        raw[0] ^= 1;
-        assert!(parse_prologue(&raw).unwrap_err().contains("wrong prologue"));
+
+        // A different board sends a different sequence, and that is data
+        // rather than an error: komodo has no 0x0edd and only five records.
+        let komodo: Vec<u8> = [
+            (0x00e4u16, 2u16, 4usize),
+            (0x08ad, 2, 3),
+            (0x7304, 3, 1),
+            (0x0d46, 2, 2),
+            (0x17d3, 2, 1),
+        ]
+        .iter()
+        .flat_map(|&(midsid, proto, len)| {
+            let mut r = Vec::new();
+            r.extend_from_slice(&midsid.to_le_bytes());
+            r.extend_from_slice(&proto.to_le_bytes());
+            r.extend_from_slice(&(len as u16).to_le_bytes());
+            r.extend(std::iter::repeat_n(0u8, len));
+            r
+        })
+        .collect();
+        assert_eq!(parse_prologue(&komodo).unwrap().len(), 5);
+
+        // Structure still has to hold.
+        assert!(parse_prologue(&raw[..raw.len() - 1])
+            .unwrap_err()
+            .contains("truncated"));
+        let mut bad_proto = raw.clone();
+        bad_proto[2] = 9;
+        assert!(parse_prologue(&bad_proto).unwrap_err().contains("proto"));
     }
 
     #[test]
@@ -539,12 +575,13 @@ mod tests {
             0x00e4
         );
 
-        // Advance each paced batch and then the final transition to Ready.
-        let mut at = now + Duration::from_millis(189);
-        for delay in [63, 3_857, 9_863, 750] {
+        // One datagram per record, then the transition to Ready. The first
+        // record went out above, so step the rest.
+        let mut at = now + PROLOGUE_GAP;
+        for _ in 1..prologue().len() {
             let out = protocol.tick(at);
             assert_eq!(out.writes.len(), 1);
-            at += Duration::from_millis(delay);
+            at += PROLOGUE_GAP;
         }
         assert!(protocol.tick(at).writes.is_empty());
         assert!(protocol.is_ready());
