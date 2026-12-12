@@ -187,12 +187,14 @@ fn main() {
     // so no early request is lost.
     if let Some(dev) = cfg.oem.resolve(DEFAULT_OEM_DEV) {
         let sd = state_dir.clone();
+        let ud = uecap_dir.clone();
         handles.push(thread::spawn(move || {
-            oem::run(&dev, uecap_dir, sd, verbose)
+            oem::run(&dev, ud, sd, verbose)
         }));
     }
     if let Some(dev) = cfg.gipc.resolve(DEFAULT_GIPC_DEV) {
-        handles.push(thread::spawn(move || gipc::run(&dev, verbose)));
+        let ud = uecap_dir.clone();
+        handles.push(thread::spawn(move || gipc::run(&dev, ud, verbose)));
     }
     if let Some(dev) = cfg.radioext.resolve(DEFAULT_RADIOEXT_DEV) {
         handles.push(thread::spawn(move || radioext::run(&dev, verbose)));
