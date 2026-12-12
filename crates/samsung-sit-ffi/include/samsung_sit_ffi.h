@@ -965,6 +965,19 @@ SamsungSitStatus samsung_aims_build_hangup(uint16_t token,
                                            size_t *out_len);
 
 /*
+ `CALL_MANAGE` (0x0d09) -- hold, resume, or merge into a conference.
+
+ `op` is 1 hold, 2 resume, 6 conference. A conference is addressed to call
+ id 0xff, every call. The captured dialler holds the active call and only
+ then sends the conference, so send the pair rather than the merge alone.
+ */
+SamsungSitStatus samsung_aims_build_call_manage(uint16_t token,
+                                                uint8_t op,
+                                                uint8_t call_id,
+                                                uint8_t **out,
+                                                size_t *out_len);
+
+/*
  `SEND_DTMF` (0x0d0a) -- press or release a DTMF key on an established call.
 
  `kind` is 0 for one self-timed tone, 1 for key down and 2 for key up.

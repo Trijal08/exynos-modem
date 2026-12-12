@@ -31,6 +31,7 @@ pub mod pdn;
 pub mod registration;
 
 pub use call::{
+    build_call_manage, CallManageOp, CALL_ID_ALL,
     build_answer, build_dial, build_hangup, parse_call_ring, parse_call_status, CallRing,
     CallState, CallStatus, Clir,
 };

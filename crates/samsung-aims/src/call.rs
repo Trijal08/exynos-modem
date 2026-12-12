@@ -140,6 +140,35 @@ pub fn build_hangup(token: u16, call_id: u8, reason: u8) -> Vec<u8> {
     )
 }
 
+/// What `CALL_MANAGE` (0x0d09) is being asked to do, in the CP's numbering.
+///
+/// Decoded from a capture of this device's own Android, one pressed button at
+/// a time against a baseline with no `CALL_MANAGE` in it at all, so each value
+/// is attributable to one action rather than inferred from the APK.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallManageOp {
+    /// Put the named call on hold.
+    Hold = 1,
+    /// Take the named call off hold.
+    Resume = 2,
+    /// Merge everything into a multiparty call. Takes [`CALL_ID_ALL`].
+    Conference = 6,
+}
+
+/// The call id `Conference` is addressed to: every call, not a particular one.
+pub const CALL_ID_ALL: u8 = 0xff;
+
+/// `CALL_MANAGE` (0x0d09) -- hold, resume, or merge into a conference.
+///
+/// Two bytes: the operation, then the call it applies to.
+///
+/// **A merge is two frames, not one.** The captured dialler holds the active
+/// call and only then sends `Conference`, 0.38 s later; a bare `Conference`
+/// was never seen on the wire. Callers should reproduce the pair.
+pub fn build_call_manage(token: u16, op: CallManageOp, call_id: u8) -> Vec<u8> {
+    frame(msg_id::CALL_MANAGE, token, &[op as u8, call_id])
+}
+
 /// Which half of a key press `SEND_DTMF` carries, in the CP's own numbering.
 ///
 /// `ImsCall` picks between them: `sendDtmf` sends [`DtmfType::Burst`] and lets
@@ -341,6 +370,27 @@ impl<'a> Reader<'a> {
 
 #[cfg(test)]
 mod tests {
+
+    /// The frames the captured Android dialler sent, byte for byte. Hold and
+    /// resume name a call; a conference is addressed to every call.
+    #[test]
+    fn call_manage_matches_the_capture() {
+        let hold = build_call_manage(0x0001, CallManageOp::Hold, 0);
+        assert_eq!(u16::from_le_bytes([hold[4], hold[5]]), 14);
+        assert_eq!(&hold[2..4], &msg_id::CALL_MANAGE.to_le_bytes());
+        assert_eq!(&hold[12..14], &[0x01, 0x00]);
+
+        let resume = build_call_manage(0x0002, CallManageOp::Resume, 0);
+        assert_eq!(&resume[12..14], &[0x02, 0x00]);
+
+        // The second leg was held by id before the merge.
+        let hold1 = build_call_manage(0x0003, CallManageOp::Hold, 1);
+        assert_eq!(&hold1[12..14], &[0x01, 0x01]);
+
+        let conf = build_call_manage(0x0004, CallManageOp::Conference, CALL_ID_ALL);
+        assert_eq!(&conf[12..14], &[0x06, 0xff]);
+    }
+
     use super::*;
 
     /// The captured dial is 691 bytes with the number in the clear at a fixed
