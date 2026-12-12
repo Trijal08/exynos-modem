@@ -28,6 +28,7 @@ mod signal;
 mod sim;
 mod sim_apdu;
 mod slot_status;
+mod cell_broadcast;
 mod sms;
 mod time;
 mod uicc;
@@ -89,6 +90,11 @@ pub use sim_apdu::{
     parse_sim_open_channel, parse_sim_close_channel, parse_sim_transmit_apdu,
     SimApduRequest, SimApduResponse, SimOpenChannelResponse,
 };
+pub use cell_broadcast::{
+    build_get_broadcast_sms_config, build_set_broadcast_sms_config,
+    build_sms_broadcast_activation, parse_broadcast_sms_config, parse_new_broadcast_sms,
+    BroadcastRange, ANDROID_BOOT_RANGES, MAX_RANGES,
+};
 pub use sms::{
     build_get_smsc_address, build_ims_send_sms, build_send_sms, build_sms_ack, parse_new_sms,
     parse_send_sms_result, parse_smsc_address, SmsDeliver, MAX_SMSC_LEN, MAX_TPDU_LEN,
@@ -143,9 +149,13 @@ pub mod msg_id {
     pub const SEND_SMS: u16 = 0x0100;
     pub const SEND_SMS_EXPECT_MORE: u16 = 0x0101;
     pub const SMS_ACK: u16 = 0x0102;
+    pub const GET_BROADCAST_SMS_CONFIG: u16 = 0x0105;
+    pub const SET_BROADCAST_SMS_CONFIG: u16 = 0x0106;
+    pub const SMS_BROADCAST_ACTIVATION: u16 = 0x0107;
     pub const GET_SMSC_ADDRESS: u16 = 0x0108;
     pub const NEW_SMS: u16 = 0x010c;
     pub const NEW_SMS_STATUS_REPORT: u16 = 0x010d;
+    pub const NEW_BROADCAST_SMS: u16 = 0x0110;
     pub const GET_SIM_STATUS: u16 = 0x0200;
     pub const SIM_IO: u16 = 0x0208;
     pub const GET_FACILITY_LOCK: u16 = 0x0209;

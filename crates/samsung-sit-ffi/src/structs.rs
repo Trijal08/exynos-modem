@@ -5,6 +5,7 @@
 use core::ffi::c_char;
 
 use samsung_sit::{
+    BroadcastRange,
     Call, CarrierSimInfo, CellInfoLte, CellInfoNr, DataCall, EfStructure, FileControlParameters,
     BaseBandVersion, IpPair, NetworkGenerations, NetworkSelectionMode, NitzTime, Operator,
     RadioState,
@@ -253,6 +254,43 @@ impl From<FileControlParameters> for SamsungSitFileControlParameters {
             size: p.size,
             record_len: p.record_len,
             record_count: p.record_count,
+        }
+    }
+}
+
+/// One inclusive range of cell broadcast message identifiers, and whether the
+/// CP should accept it. 4352-4356 are ETWS, 4370 onwards CMAS.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SamsungSitBroadcastRange {
+    pub from_service_id: u16,
+    pub to_service_id: u16,
+    pub from_code_scheme: u8,
+    pub to_code_scheme: u8,
+    /// Non-zero to accept this range.
+    pub selected: u8,
+}
+
+impl From<BroadcastRange> for SamsungSitBroadcastRange {
+    fn from(r: BroadcastRange) -> Self {
+        Self {
+            from_service_id: r.from_service_id,
+            to_service_id: r.to_service_id,
+            from_code_scheme: r.from_code_scheme,
+            to_code_scheme: r.to_code_scheme,
+            selected: r.selected as u8,
+        }
+    }
+}
+
+impl From<SamsungSitBroadcastRange> for BroadcastRange {
+    fn from(r: SamsungSitBroadcastRange) -> Self {
+        Self {
+            from_service_id: r.from_service_id,
+            to_service_id: r.to_service_id,
+            from_code_scheme: r.from_code_scheme,
+            to_code_scheme: r.to_code_scheme,
+            selected: r.selected != 0,
         }
     }
 }

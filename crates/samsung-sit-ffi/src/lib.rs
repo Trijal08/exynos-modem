@@ -87,6 +87,14 @@ const _: () = assert!(SOFTWARE_VERSION_LEN == samsung_sit::SOFTWARE_VERSION_LEN)
 pub const MAX_SMS_PDU: usize = 244;
 const _: () = assert!(MAX_SMS_PDU == samsung_sit::MAX_TPDU_LEN);
 
+/// Longest cell broadcast page a caller must have room for. A GSM CBS message
+/// is 88 bytes; the UMTS and LTE forms carry up to 1252, and the CP reports the
+/// length as a signed short, so this is the widest it can legitimately be.
+pub const MAX_CBS_PAGE: usize = 1252;
+/// Most cell broadcast ranges the CP accepts, and so the most it can report.
+pub const MAX_BROADCAST_RANGES: usize = 50;
+const _: () = assert!(MAX_BROADCAST_RANGES == samsung_sit::MAX_RANGES);
+
 /// Data slot of a [`SamsungSitSimIoResponse`]. A literal so it reaches the
 /// generated header; the assert keeps it locked to the codec's own maximum.
 pub const MAX_SIM_IO_DATA: usize = 512;

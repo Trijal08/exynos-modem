@@ -96,6 +96,18 @@
 #define SAMSUNG_SIT_MAX_SMS_PDU 244
 
 /*
+ Longest cell broadcast page a caller must have room for. A GSM CBS message
+ is 88 bytes; the UMTS and LTE forms carry up to 1252, and the CP reports the
+ length as a signed short, so this is the widest it can legitimately be.
+ */
+#define SAMSUNG_SIT_MAX_CBS_PAGE 1252
+
+/*
+ Most cell broadcast ranges the CP accepts, and so the most it can report.
+ */
+#define SAMSUNG_SIT_MAX_BROADCAST_RANGES 50
+
+/*
  Data slot of a [`SamsungSitSimIoResponse`]. A literal so it reaches the
  generated header; the assert keeps it locked to the codec's own maximum.
  */
@@ -451,6 +463,21 @@ typedef struct {
     uint8_t lte;
     uint8_t nr;
 } SamsungSitNetworkGenerations;
+
+/*
+ One inclusive range of cell broadcast message identifiers, and whether the
+ CP should accept it. 4352-4356 are ETWS, 4370 onwards CMAS.
+ */
+typedef struct {
+    uint16_t from_service_id;
+    uint16_t to_service_id;
+    uint8_t from_code_scheme;
+    uint8_t to_code_scheme;
+    /*
+     Non-zero to accept this range.
+     */
+    uint8_t selected;
+} SamsungSitBroadcastRange;
 
 /*
  The SIM's identity, as the vendor resolvers match on it -- this one and
@@ -1441,6 +1468,39 @@ SamsungSitStatus samsung_sit_build_sms_ack(uint16_t token,
                                            size_t *out_len);
 
 /*
+ Build a `GET_BROADCAST_SMS_CONFIG` (0x0105) query.
+ */
+SamsungSitStatus samsung_sit_build_get_broadcast_sms_config(uint16_t token,
+                                                            uint8_t **out,
+                                                            size_t *out_len);
+
+/*
+ Build a `SET_BROADCAST_SMS_CONFIG` (0x0106) from `ranges`, which must hold
+ `count` entries and at most SAMSUNG_SIT_MAX_BROADCAST_RANGES of them.
+
+ Pass NULL for `ranges` to send the config this device's own Android writes
+ at boot -- ETWS and CMAS enabled with the test and exercise identifiers
+ left off -- which is what `count == 0` means.
+ */
+SamsungSitStatus samsung_sit_build_set_broadcast_sms_config(uint16_t token,
+                                                            const SamsungSitBroadcastRange *ranges,
+                                                            size_t count,
+                                                            uint8_t **out,
+                                                            size_t *out_len);
+
+/*
+ Build an `SMS_BROADCAST_ACTIVATION` (0x0107).
+
+ `activate` non-zero turns reception on. The wire value is inverted -- zero
+ is on -- which is the downstream RIL's polarity and what the captured
+ Android sends; the caller does not see that.
+ */
+SamsungSitStatus samsung_sit_build_sms_broadcast_activation(uint16_t token,
+                                                            uint8_t activate,
+                                                            uint8_t **out,
+                                                            size_t *out_len);
+
+/*
  Build a `GET_SMSC_ADDRESS` (0x0108) query.
  */
 SamsungSitStatus samsung_sit_build_get_smsc_address(uint16_t token, uint8_t **out, size_t *out_len);
@@ -1711,6 +1771,31 @@ SamsungSitStatus samsung_sit_parse_new_sms(const uint8_t *data,
 SamsungSitStatus samsung_sit_parse_send_sms_result(const uint8_t *data,
                                                    size_t len,
                                                    uint32_t *out_reference);
+
+/*
+ Parse a `NEW_BROADCAST_SMS` (0x0110) indication into `out`/`out_len`, which
+ must have room for SAMSUNG_SIT_MAX_CBS_PAGE bytes.
+
+ The page is a TS 23.041 CBS message, handed over untouched. A page longer
+ than the buffer is an error rather than a truncation: half an emergency
+ alert is worse than none.
+ */
+SamsungSitStatus samsung_sit_parse_new_broadcast_sms(const uint8_t *data,
+                                                     size_t len,
+                                                     uint8_t *out,
+                                                     size_t *out_len);
+
+/*
+ Parse a `GET_BROADCAST_SMS_CONFIG` (0x0105) reply into `out`/`out_count`,
+ which must have room for SAMSUNG_SIT_MAX_BROADCAST_RANGES entries.
+
+ A CP that has no config yet is not an error: it comes back as
+ `out_count == 0`.
+ */
+SamsungSitStatus samsung_sit_parse_broadcast_sms_config(const uint8_t *data,
+                                                        size_t len,
+                                                        SamsungSitBroadcastRange *out,
+                                                        size_t *out_count);
 
 /*
  Parse a `GET_SMSC_ADDRESS` reply into `out`/`out_len`, which must have room
