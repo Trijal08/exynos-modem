@@ -1097,6 +1097,18 @@ SamsungSitStatus samsung_sit_build_dial(uint16_t token,
 SamsungSitStatus samsung_sit_build_answer(uint16_t token, uint8_t **out, size_t *out_len);
 
 /*
+ Build a `DTMF` (0x0003) request carrying a run of keypad digits.
+
+ The self-timed burst form: the CP times each tone itself, so there is no
+ release to pair with it. `digits` are the keys' ASCII characters -- pass
+ "2012", not the values -- and at most 64 of them.
+ */
+SamsungSitStatus samsung_sit_build_dtmf(uint16_t token,
+                                        const char *digits,
+                                        uint8_t **out,
+                                        size_t *out_len);
+
+/*
  Build a `HANGUP` (0x0008) request for one call id.
  */
 SamsungSitStatus samsung_sit_build_hangup(uint16_t token,

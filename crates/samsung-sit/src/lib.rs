@@ -49,7 +49,8 @@ pub use builders::{
     PdpType, DEVICE_INFO_FIELD,
 };
 pub use call::{
-    build_answer, build_dial, build_get_call_list, build_hangup, parse_call_list, Call, CallState,
+    build_answer, build_dial, build_dtmf, build_get_call_list, build_hangup, parse_call_list,
+    Call, CallState,
 };
 pub use cell_info::{
     parse_cell_info, parse_cell_info_list, parse_cell_info_nr_list, CellInfoGsm, CellInfoList,
@@ -130,7 +131,10 @@ pub mod msg_id {
     pub const GET_CALL_LIST: u16 = 0x0000;
     pub const DIAL: u16 = 0x0001;
     pub const LAST_CALL_FAIL_CAUSE: u16 = 0x0002;
+    pub const DTMF: u16 = 0x0003;
     pub const ANSWER: u16 = 0x0004;
+    pub const DTMF_START: u16 = 0x0005;
+    pub const DTMF_STOP: u16 = 0x0006;
     pub const HANGUP: u16 = 0x0008;
     pub const CALL_STATE_CHANGED: u16 = 0x0009;
     pub const SEND_SMS: u16 = 0x0100;
