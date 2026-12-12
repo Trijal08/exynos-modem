@@ -80,3 +80,8 @@ pub fn hex(bytes: &[u8]) -> String {
     }
     s
 }
+
+/// Untruncated hex, for the frames whose wire format we are still decoding.
+pub fn hex_all(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+}
