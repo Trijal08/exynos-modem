@@ -17,6 +17,10 @@ use gnss_betp::{
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
+/// The crystal calibration blob, in both directions: stock pushes it at
+/// session start and the receiver hands a refined one back.
+pub const MIDSID_DCXO_CORRECTIONS: u16 = 0x08ad;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrologueRecord {
     pub midsid: u16,
@@ -136,6 +140,8 @@ pub struct Protocol {
     /// above worth keeping.
     fixed_once: bool,
     seen_records: BTreeMap<u16, (u32, usize)>,
+    /// Newest DCXO corrections blob the receiver has handed back, if any.
+    dcxo: Option<Vec<u8>>,
     new_records: Vec<(u16, u16, usize)>,
     due: Option<Instant>,
     wanted: bool,
@@ -159,6 +165,7 @@ impl Protocol {
             session_open_used: Vec::new(),
             fixed_once: false,
             seen_records: BTreeMap::new(),
+            dcxo: None,
             new_records: Vec::new(),
             due: None,
             wanted: false,
@@ -312,6 +319,18 @@ impl Protocol {
     /// no way to know what else is on offer.
     pub fn record_census(&self) -> &BTreeMap<u16, (u32, usize)> {
         &self.seen_records
+    }
+
+    /// The crystal calibration the receiver last handed back, taken once.
+    ///
+    /// The receiver refines its DCXO corrections while it runs and offers the
+    /// result unprompted. Keeping it and giving it back at the next session
+    /// start is what lets acquisition search a narrow frequency window
+    /// instead of a cold one; stock does the same through
+    /// `cm_dcxo_corrections.bin`. The payload is opaque to us -- it is
+    /// carried, not interpreted.
+    pub fn take_dcxo(&mut self) -> Option<Vec<u8>> {
+        self.dcxo.take()
     }
 
     /// Record ids seen for the first time since the last call.
@@ -488,6 +507,9 @@ impl Protocol {
                 if entry.0 == 1 {
                     self.new_records
                         .push((record.midsid, record.proto, record.data.len()));
+                }
+                if record.midsid == MIDSID_DCXO_CORRECTIONS {
+                    self.dcxo = Some(record.data.to_vec());
                 }
                 if record.midsid == MIDSID_GEODETIC {
                     if let Some(position) = Geodetic::parse(record.data) {
