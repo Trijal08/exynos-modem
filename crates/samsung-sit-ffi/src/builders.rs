@@ -16,7 +16,7 @@ use crate::{
 /// Borrow an optional C string as `&str`, treating NULL as empty. Credentials
 /// are absent far more often than present, so NULL is not an error here the way
 /// it is for an APN.
-unsafe fn cstr_or_empty<'a>(s: *const c_char) -> Result<&'a str, SamsungSitStatus> {
+pub(crate) unsafe fn cstr_or_empty<'a>(s: *const c_char) -> Result<&'a str, SamsungSitStatus> {
     if s.is_null() {
         return Ok("");
     }

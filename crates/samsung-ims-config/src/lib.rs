@@ -101,6 +101,11 @@ pub struct ImsConfig {
     pub user_agent: String,
     /// Every entry, in the order it should reach the CP.
     pub entries: Vec<(u16, Value)>,
+    /// `pres:<IMSI>@<IMS home domain>`, the presence URI the emergency
+    /// location document is published under. Empty without an IMSI.
+    pub geo_entity: String,
+    /// ISO 3166-1 alpha-2 for the SIM's MCC, or empty if unknown.
+    pub geo_country: String,
 }
 
 /// Which of the vendor's three `HIDDEN_MENU` pushes an entry belongs to.
@@ -401,6 +406,184 @@ fn ims_home_domain(mccmnc: &str) -> Option<String> {
     Some(format!("ims.mnc{mnc:0>3}.mcc{mcc}.3gppnetwork.org"))
 }
 
+/// MCC to ISO 3166-1 alpha-2, for the civic country in the emergency
+/// location document.
+///
+/// Generated from `mobile-broadband-provider-info`'s `serviceproviders.xml`
+/// (the `<country code="..">` each `<network-id mcc=".."/>` sits under), which
+/// is the same database ModemManager already depends on, so the mapping is
+/// maintained upstream rather than invented here. Where one MCC appears under
+/// several countries the one with the most networks wins: 234 is GB rather
+/// than the Crown dependencies, 250 is RU rather than a stray UG entry.
+///
+/// An MCC that is not here yields no country, and the document then carries an
+/// empty `<ca:country/>` -- which is honest, where guessing would put a
+/// wrong country in an emergency call.
+const MCC_COUNTRY: &[(&str, &str)] = &[
+    ("202", "GR"),
+    ("204", "NL"),
+    ("206", "BE"),
+    ("208", "FR"),
+    ("213", "AD"),
+    ("214", "ES"),
+    ("216", "HU"),
+    ("218", "BA"),
+    ("219", "HR"),
+    ("220", "RS"),
+    ("221", "XK"),
+    ("222", "IT"),
+    ("226", "RO"),
+    ("228", "CH"),
+    ("230", "CZ"),
+    ("231", "SK"),
+    ("232", "AT"),
+    ("234", "GB"),
+    ("238", "DK"),
+    ("240", "SE"),
+    ("242", "NO"),
+    ("244", "FI"),
+    ("246", "LT"),
+    ("247", "LV"),
+    ("248", "EE"),
+    ("250", "RU"),
+    ("255", "UA"),
+    ("257", "BY"),
+    ("259", "MD"),
+    ("260", "PL"),
+    ("262", "DE"),
+    ("268", "PT"),
+    ("270", "LU"),
+    ("272", "IE"),
+    ("274", "IS"),
+    ("276", "AL"),
+    ("278", "MT"),
+    ("280", "CY"),
+    ("282", "GE"),
+    ("283", "AM"),
+    ("284", "BG"),
+    ("286", "TR"),
+    ("288", "FO"),
+    ("293", "SI"),
+    ("294", "MK"),
+    ("295", "LI"),
+    ("297", "ME"),
+    ("302", "CA"),
+    ("310", "US"),
+    ("311", "US"),
+    ("312", "US"),
+    ("313", "US"),
+    ("334", "MX"),
+    ("338", "JM"),
+    ("342", "BB"),
+    ("350", "BM"),
+    ("358", "LC"),
+    ("360", "VC"),
+    ("364", "BS"),
+    ("370", "DO"),
+    ("374", "TT"),
+    ("400", "AZ"),
+    ("401", "KZ"),
+    ("404", "IN"),
+    ("405", "IN"),
+    ("410", "PK"),
+    ("412", "AF"),
+    ("413", "LK"),
+    ("414", "MM"),
+    ("415", "LB"),
+    ("416", "JO"),
+    ("418", "IQ"),
+    ("419", "KW"),
+    ("420", "SA"),
+    ("422", "OM"),
+    ("424", "AE"),
+    ("425", "IL"),
+    ("426", "BH"),
+    ("427", "QA"),
+    ("428", "MN"),
+    ("429", "NP"),
+    ("432", "IR"),
+    ("434", "UZ"),
+    ("437", "KG"),
+    ("440", "JP"),
+    ("450", "KR"),
+    ("452", "VN"),
+    ("454", "HK"),
+    ("455", "MO"),
+    ("456", "KH"),
+    ("457", "LA"),
+    ("460", "CN"),
+    ("466", "TW"),
+    ("470", "BD"),
+    ("472", "MV"),
+    ("502", "MY"),
+    ("505", "AU"),
+    ("510", "ID"),
+    ("515", "PH"),
+    ("520", "TH"),
+    ("525", "SG"),
+    ("528", "BN"),
+    ("530", "NZ"),
+    ("537", "PG"),
+    ("542", "FJ"),
+    ("547", "PF"),
+    ("602", "EG"),
+    ("603", "DZ"),
+    ("604", "MA"),
+    ("605", "TN"),
+    ("608", "SN"),
+    ("610", "ML"),
+    ("611", "GN"),
+    ("612", "CI"),
+    ("613", "BF"),
+    ("617", "MU"),
+    ("620", "GH"),
+    ("621", "NG"),
+    ("624", "CM"),
+    ("630", "CD"),
+    ("631", "AO"),
+    ("634", "SD"),
+    ("635", "RW"),
+    ("636", "ET"),
+    ("639", "KE"),
+    ("640", "TZ"),
+    ("641", "UG"),
+    ("642", "BI"),
+    ("643", "MZ"),
+    ("646", "MG"),
+    ("647", "RE"),
+    ("649", "NA"),
+    ("650", "MW"),
+    ("651", "LS"),
+    ("652", "BW"),
+    ("653", "SZ"),
+    ("655", "ZA"),
+    ("704", "GT"),
+    ("706", "SV"),
+    ("708", "HN"),
+    ("710", "NI"),
+    ("712", "CR"),
+    ("714", "PA"),
+    ("716", "PE"),
+    ("722", "AR"),
+    ("724", "BR"),
+    ("730", "CL"),
+    ("732", "CO"),
+    ("734", "VE"),
+    ("738", "GY"),
+    ("740", "EC"),
+    ("744", "PY"),
+    ("748", "UY"),
+];
+
+/// The ISO country for a SIM's MCCMNC, or None.
+pub fn mcc_country(mccmnc: &str) -> Option<&'static str> {
+    if mccmnc.len() < 3 {
+        return None;
+    }
+    let mcc = &mccmnc[..3];
+    MCC_COUNTRY.iter().find(|(m, _)| *m == mcc).map(|(_, c)| *c)
+}
+
 /// The template every carrier record falls back to.
 const DEFAULT_USER_AGENT: &str = "#MANUFACTURE# #MODEL# Android #AV# #BUILD#";
 
@@ -498,7 +681,21 @@ pub fn resolve(
     );
     set(&mut entries, tag::USER_AGENT, Value::Str(user_agent.clone()));
 
-    Ok(ImsConfig { carrier: carrier_name, user_agent, entries })
+    // The emergency location's two variable fields. The domain is the one
+    // the ISIM stated when it had one, so this and tag 778 cannot disagree.
+    let domain = if identity.isim_domain.is_empty() {
+        ims_home_domain(&identity.mccmnc).unwrap_or_default()
+    } else {
+        identity.isim_domain.clone()
+    };
+    let geo_entity = if identity.imsi.is_empty() || domain.is_empty() {
+        String::new()
+    } else {
+        format!("pres:{}@{}", identity.imsi, domain)
+    };
+    let geo_country = mcc_country(&identity.mccmnc).unwrap_or_default().to_string();
+
+    Ok(ImsConfig { carrier: carrier_name, user_agent, entries, geo_entity, geo_country })
 }
 
 /// The carrier's APN list, in the vendor's own order, which is the order it
@@ -792,6 +989,44 @@ mod tests {
         }
         // The carrier block still has the carrier's own values in it.
         assert!(carrier.contains(&1028));
+    }
+
+    /// The emergency location's variable fields, which must agree with tag
+    /// 778: a card that states its domain decides both.
+    #[test]
+    fn the_geo_entity_follows_the_isim_domain() {
+        let (_dir, path) = fixture();
+        let id = CarrierIdentity {
+            has_isim: true,
+            imsi: "302220808479542".into(),
+            mccmnc: "302220".into(),
+            ..Default::default()
+        };
+        let cfg = resolve(&path, &DEVICE(), &id).expect("resolve");
+        assert_eq!(cfg.geo_entity,
+                   "pres:302220808479542@ims.mnc220.mcc302.3gppnetwork.org");
+        assert_eq!(cfg.geo_country, "CA");
+
+        // A stated domain wins, exactly as it does for tag 778.
+        let stated = CarrierIdentity { isim_domain: "ims.example.net".into(), ..id.clone() };
+        assert_eq!(resolve(&path, &DEVICE(), &stated).expect("resolve").geo_entity,
+                   "pres:302220808479542@ims.example.net");
+
+        // No IMSI, no presence URI -- better empty than malformed.
+        let anon = CarrierIdentity { imsi: String::new(), ..id.clone() };
+        assert!(resolve(&path, &DEVICE(), &anon).expect("resolve").geo_entity.is_empty());
+    }
+
+    /// The MCC table resolves the shared allocations the way the provider
+    /// database's weight says, and admits when it does not know.
+    #[test]
+    fn mcc_country_resolves_shared_allocations() {
+        assert_eq!(mcc_country("302220"), Some("CA"));
+        assert_eq!(mcc_country("310260"), Some("US"));
+        assert_eq!(mcc_country("23410"),  Some("GB"));
+        assert_eq!(mcc_country("26201"),  Some("DE"));
+        assert_eq!(mcc_country("99999"),  None);
+        assert_eq!(mcc_country("1"),      None);
     }
 
     /// Carriers that ship no APNs are a normal outcome; another carrier's

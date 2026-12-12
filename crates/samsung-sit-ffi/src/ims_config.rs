@@ -72,6 +72,8 @@ pub enum SamsungImsConfigGroup {
 /// A resolved configuration. Opaque: it owns the strings and blobs the entries
 /// point at. Freed with [`samsung_ims_config_free`].
 pub struct SamsungImsConfig {
+    geo_entity: CString,
+    geo_country: CString,
     entries: Vec<SamsungAimsConfigEntry>,
     groups: [Vec<SamsungAimsConfigEntry>; 3],
     carrier: CString,
@@ -271,6 +273,8 @@ pub unsafe extern "C" fn samsung_ims_config_resolve(
     }
 
     let handle = Box::new(SamsungImsConfig {
+        geo_entity: CString::new(resolved.geo_entity.clone()).unwrap_or_default(),
+        geo_country: CString::new(resolved.geo_country.clone()).unwrap_or_default(),
         entries,
         groups,
         carrier: CString::new(resolved.carrier).unwrap_or_default(),
@@ -332,6 +336,36 @@ pub unsafe extern "C" fn samsung_ims_config_group(
         out_n_entries.write(g.len());
     }
     g.as_ptr()
+}
+
+/// The presence URI for the emergency location document, or an empty string
+/// when the SIM gave no IMSI. Owned by `config`.
+///
+/// # Safety
+/// As [`samsung_ims_config_entries`].
+#[no_mangle]
+pub unsafe extern "C" fn samsung_ims_config_geo_entity(
+    config: *const SamsungImsConfig,
+) -> *const c_char {
+    if config.is_null() {
+        return core::ptr::null();
+    }
+    (*config).geo_entity.as_ptr()
+}
+
+/// ISO 3166-1 alpha-2 for the SIM's MCC, or an empty string. Owned by
+/// `config`.
+///
+/// # Safety
+/// As [`samsung_ims_config_entries`].
+#[no_mangle]
+pub unsafe extern "C" fn samsung_ims_config_geo_country(
+    config: *const SamsungImsConfig,
+) -> *const c_char {
+    if config.is_null() {
+        return core::ptr::null();
+    }
+    (*config).geo_country.as_ptr()
 }
 
 /// Which carrier's overrides were applied, for logging. "default" if none.

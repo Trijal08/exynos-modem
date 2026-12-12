@@ -24,6 +24,7 @@
 use samsung_sit::{frame_header, SitError};
 
 pub mod call;
+pub mod geoloc;
 pub mod hidden_menu;
 pub mod media;
 pub mod pdn;

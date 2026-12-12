@@ -907,7 +907,21 @@ SamsungSitStatus samsung_aims_build_deregistration(uint16_t token, uint8_t **out
  flagged `more_expected`; send them in order. Free the result with
  [`samsung_aims_frame_list_free`]. Tokens run from `token` upwards, one per
  frame.
+ Build `SET_GEO_LOCATION_INFO` (0x0d62): the emergency location the CP
+ puts in an emergency INVITE. Stock sends one per stack at boot.
+
+ `entity` is the presence URI and `country` an ISO 3166-1 alpha-2 code;
+ either may be empty. The buffer is freed with `samsung_sit_buf_free`.
+
+ # Safety
+ `entity`/`country` must be NUL-terminated UTF-8; `out`/`out_len` writable.
  */
+SamsungSitStatus samsung_aims_build_geo_location_info(uint16_t token,
+                                                      const char *entity,
+                                                      const char *country,
+                                                      uint8_t **out,
+                                                      size_t *out_len);
+
 SamsungSitStatus samsung_aims_build_hidden_menu(uint16_t token,
                                                 const SamsungAimsConfigEntry *entries,
                                                 size_t n_entries,
@@ -1520,6 +1534,24 @@ const SamsungAimsConfigEntry *samsung_ims_config_entries(const SamsungImsConfig 
 const SamsungAimsConfigEntry *samsung_ims_config_group(const SamsungImsConfig *config,
                                                        SamsungImsConfigGroup group,
                                                        size_t *out_n_entries);
+
+/*
+ The presence URI for the emergency location document, or an empty string
+ when the SIM gave no IMSI. Owned by `config`.
+
+ # Safety
+ As [`samsung_ims_config_entries`].
+ */
+const char *samsung_ims_config_geo_entity(const SamsungImsConfig *config);
+
+/*
+ ISO 3166-1 alpha-2 for the SIM's MCC, or an empty string. Owned by
+ `config`.
+
+ # Safety
+ As [`samsung_ims_config_entries`].
+ */
+const char *samsung_ims_config_geo_country(const SamsungImsConfig *config);
 
 /*
  Which carrier's overrides were applied, for logging. "default" if none.
