@@ -1192,6 +1192,17 @@ SamsungSitStatus samsung_sit_build_get_facility_lock(uint16_t token,
                                                      size_t *out_len);
 
 /*
+ As `samsung_sit_build_get_facility_lock`, naming the application via its AID
+ (`aid_len` 0 keeps the old all-zero field).
+ */
+SamsungSitStatus samsung_sit_build_get_facility_lock_aid(uint16_t token,
+                                                         uint8_t facility,
+                                                         const uint8_t *aid,
+                                                         size_t aid_len,
+                                                         uint8_t **out,
+                                                         size_t *out_len);
+
+/*
  Build a send request: `SEND_SMS` (0x0100), `SEND_SMS_EXPECT_MORE` (0x0101)
  when more parts of the same message follow, or the IMS `SEND_SMS` (0x0d1b)
  when `over_ims` is set.

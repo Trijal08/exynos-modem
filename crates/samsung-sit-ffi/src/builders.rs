@@ -680,6 +680,29 @@ pub unsafe extern "C" fn samsung_sit_build_get_facility_lock(
     emit_bytes(sit::build_get_facility_lock(token, facility), out, out_len)
 }
 
+/// As `samsung_sit_build_get_facility_lock`, naming the application via its
+/// AID (`aid_len` 0 keeps the old all-zero field).
+#[no_mangle]
+pub unsafe extern "C" fn samsung_sit_build_get_facility_lock_aid(
+    token: u16,
+    facility: u8,
+    aid: *const u8,
+    aid_len: usize,
+    out: *mut *mut u8,
+    out_len: *mut usize,
+) -> SamsungSitStatus {
+    let aid = if aid.is_null() || aid_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(aid, aid_len)
+    };
+    emit_bytes(
+        sit::build_get_facility_lock_aid(token, facility, aid),
+        out,
+        out_len,
+    )
+}
+
 /// Build a send request: `SEND_SMS` (0x0100), `SEND_SMS_EXPECT_MORE` (0x0101)
 /// when more parts of the same message follow, or the IMS `SEND_SMS` (0x0d1b)
 /// when `over_ims` is set.

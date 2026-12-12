@@ -76,7 +76,7 @@ pub use registration::{
 };
 pub use signal::{parse_signal, GsmSignal, LteSignal, Nr5gSignal, Signal, WcdmaSignal};
 pub use sim::{
-    app_state, build_get_facility_lock, build_sim_io, parse_carrier_sim_info, parse_facility_lock,
+    app_state, build_get_facility_lock, build_get_facility_lock_aid, build_sim_io, parse_carrier_sim_info, parse_facility_lock,
     parse_sim_io, parse_sim_status, pin_state, sim_io_cmd, CarrierSimInfo, SimApp, SimIoRequest,
     SimIoResponse, SimStatus, SIM_IO_MAX_AID, SIM_IO_MAX_DATA, SIM_IO_MAX_PATH,
 };
