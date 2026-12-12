@@ -54,10 +54,26 @@ pub struct SamsungImsApn {
     pub roaming: u8,
 }
 
+/// Which of the vendor's three `HIDDEN_MENU` pushes to take.
+///
+/// Stock sends its configuration as three messages, not one, and the CP does
+/// not emit its registration indication while the link is idle -- so the
+/// three writes are part of the behaviour, not a detail of packaging.
+#[repr(C)]
+pub enum SamsungImsConfigGroup {
+    /// Everything but the identity extras: identity, timers, carrier block.
+    Full = 0,
+    /// The identity extras alone (777, 778 with an ISIM, 782, 783).
+    Identity = 1,
+    /// The carrier block alone.
+    Carrier = 2,
+}
+
 /// A resolved configuration. Opaque: it owns the strings and blobs the entries
 /// point at. Freed with [`samsung_ims_config_free`].
 pub struct SamsungImsConfig {
     entries: Vec<SamsungAimsConfigEntry>,
+    groups: [Vec<SamsungAimsConfigEntry>; 3],
     carrier: CString,
     user_agent: CString,
     /// Keeps every string and blob an entry borrows alive for the handle's
@@ -176,6 +192,11 @@ pub unsafe extern "C" fn samsung_ims_config_resolve(
         }
     };
 
+    let resolved_groups = [
+        resolved.group(cfg::Group::Full),
+        resolved.group(cfg::Group::Identity),
+        resolved.group(cfg::Group::Carrier),
+    ];
     let mut owned: Vec<OwnedValue> = Vec::with_capacity(resolved.entries.len() + 2);
     let mut entries = Vec::with_capacity(resolved.entries.len());
     for (tag, value) in resolved.entries {
@@ -226,8 +247,32 @@ pub unsafe extern "C" fn samsung_ims_config_resolve(
         entries.push(entry);
     }
 
+    // The same entries again, partitioned the way stock splits its pushes.
+    // They borrow the strings `owned` already holds, so no second copy.
+    let mut groups: [Vec<SamsungAimsConfigEntry>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (slot, group) in [cfg::Group::Full, cfg::Group::Identity, cfg::Group::Carrier]
+        .into_iter()
+        .enumerate()
+    {
+        let want: Vec<u16> = resolved_groups[slot].iter().map(|(t, _)| *t).collect();
+        let _ = group;
+        for tag in want {
+            if let Some(e) = entries.iter().find(|e| e.tag == tag) {
+                groups[slot].push(SamsungAimsConfigEntry {
+                    tag: e.tag,
+                    value_type: e.value_type,
+                    int_value: e.int_value,
+                    str_value: e.str_value,
+                    bytes_value: e.bytes_value,
+                    bytes_len: e.bytes_len,
+                });
+            }
+        }
+    }
+
     let handle = Box::new(SamsungImsConfig {
         entries,
+        groups,
         carrier: CString::new(resolved.carrier).unwrap_or_default(),
         user_agent: CString::new(resolved.user_agent).unwrap_or_default(),
         _owned: owned,
@@ -257,6 +302,36 @@ pub unsafe extern "C" fn samsung_ims_config_entries(
         out_n_entries.write(config.entries.len());
     }
     config.entries.as_ptr()
+}
+
+/// The entries of one of the vendor's three pushes, in the order they should
+/// reach the CP. Owned by `config`; null with `*out_n` zero if `config` is
+/// null or `group` is out of range.
+///
+/// # Safety
+/// As [`samsung_ims_config_entries`].
+#[no_mangle]
+pub unsafe extern "C" fn samsung_ims_config_group(
+    config: *const SamsungImsConfig,
+    group: SamsungImsConfigGroup,
+    out_n_entries: *mut usize,
+) -> *const SamsungAimsConfigEntry {
+    let slot = match group {
+        SamsungImsConfigGroup::Full => 0usize,
+        SamsungImsConfigGroup::Identity => 1,
+        SamsungImsConfigGroup::Carrier => 2,
+    };
+    if config.is_null() {
+        if !out_n_entries.is_null() {
+            out_n_entries.write(0);
+        }
+        return core::ptr::null();
+    }
+    let g = &(*config).groups[slot];
+    if !out_n_entries.is_null() {
+        out_n_entries.write(g.len());
+    }
+    g.as_ptr()
 }
 
 /// Which carrier's overrides were applied, for logging. "default" if none.

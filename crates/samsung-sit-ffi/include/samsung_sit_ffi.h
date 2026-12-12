@@ -211,6 +211,28 @@ typedef enum {
 } SamsungSitDeactReason;
 
 /*
+ Which of the vendor's three `HIDDEN_MENU` pushes to take.
+
+ Stock sends its configuration as three messages, not one, and the CP does
+ not emit its registration indication while the link is idle -- so the
+ three writes are part of the behaviour, not a detail of packaging.
+ */
+typedef enum {
+    /*
+     Everything but the identity extras: identity, timers, carrier block.
+     */
+    SAMSUNG_IMS_CONFIG_GROUP_FULL = 0,
+    /*
+     The identity extras alone (777, 778 with an ISIM, 782, 783).
+     */
+    SAMSUNG_IMS_CONFIG_GROUP_IDENTITY = 1,
+    /*
+     The carrier block alone.
+     */
+    SAMSUNG_IMS_CONFIG_GROUP_CARRIER = 2,
+} SamsungImsConfigGroup;
+
+/*
  How the CP is choosing a network: the CP's own numbering.
  */
 typedef enum {
@@ -1486,6 +1508,18 @@ SamsungSitStatus samsung_ims_config_resolve(const char *database_path,
  */
 const SamsungAimsConfigEntry *samsung_ims_config_entries(const SamsungImsConfig *config,
                                                          size_t *out_n_entries);
+
+/*
+ The entries of one of the vendor's three pushes, in the order they should
+ reach the CP. Owned by `config`; null with `*out_n` zero if `config` is
+ null or `group` is out of range.
+
+ # Safety
+ As [`samsung_ims_config_entries`].
+ */
+const SamsungAimsConfigEntry *samsung_ims_config_group(const SamsungImsConfig *config,
+                                                       SamsungImsConfigGroup group,
+                                                       size_t *out_n_entries);
 
 /*
  Which carrier's overrides were applied, for logging. "default" if none.

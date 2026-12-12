@@ -99,7 +99,71 @@ pub struct ImsConfig {
     /// Whose overrides were applied, for logging. "default" if none matched.
     pub carrier: String,
     pub user_agent: String,
+    /// Every entry, in the order it should reach the CP.
     pub entries: Vec<(u16, Value)>,
+}
+
+/// Which of the vendor's three `HIDDEN_MENU` pushes an entry belongs to.
+///
+/// Stock does not send its configuration as one message. Every stack in the
+/// five 2026-11-06 captures gets three, and the split is the same each time:
+///
+/// ```text
+///   1492B   the device identity and SIP timers, then the whole carrier
+///           block, then the video capability descriptor (tag 771)
+///     14B   the identity extras: 777, 782, 783, and 778 for a card with
+///           an ISIM -- 51B when that one is present
+///    448B   the carrier block on its own, the same 63 records again
+/// ```
+///
+/// Reproducing that matters for more than tidiness. The CP does not emit its
+/// registration indication while the link is idle, and the AP's next write is
+/// what frees it -- so stock's three writes, arriving a second or two apart,
+/// are why its grant-to-registration is 0.7-2.5 s where our single write left
+/// the link silent for 12 s. See the note on the grant-to-registration gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Group {
+    /// Everything: identity, timers and the carrier block.
+    Full,
+    /// The identity extras alone.
+    Identity,
+    /// The carrier block alone.
+    Carrier,
+}
+
+/// The tags stock puts in its identity-extras push.
+const IDENTITY_EXTRAS: &[u16] =
+    &[tag::UA_IMS_CLIENT_VERSION, tag::IMS_HOME_DOMAIN, tag::UA_EXTRA_1, tag::UA_EXTRA_2];
+
+/// The tags stock keeps out of its carrier-only push: the device identity,
+/// the five SIP timers it hardcodes, and the geolocation flags.
+const IDENTITY_AND_TIMERS: &[u16] = &[
+    tag::USER_AGENT,
+    tag::SIP_TIMER_TA_MS, tag::SIP_TIMER_TE_MS, tag::SIP_TIMER_TG_MS,
+    tag::SIP_TIMER_TI_MS, tag::SIP_TIMER_TK_MS,
+    tag::UA_MANUFACTURER, tag::UA_MODEL, tag::UA_SOFTWARE_VERSION,
+    tag::UA_PRODUCT_LINE, tag::UA_OS_VERSION,
+    tag::GEOLOCATION_VOWIFI_EMERGENCY, tag::GEOLOCATION_VOLTE_EMERGENCY,
+];
+
+impl ImsConfig {
+    /// The entries belonging to one of the vendor's three pushes.
+    ///
+    /// `Full` is everything bar the identity extras, which stock carries in
+    /// its own message rather than in the big one.
+    pub fn group(&self, group: Group) -> Vec<(u16, Value)> {
+        self.entries
+            .iter()
+            .filter(|(t, _)| match group {
+                Group::Full => !IDENTITY_EXTRAS.contains(t),
+                Group::Identity => IDENTITY_EXTRAS.contains(t),
+                Group::Carrier => {
+                    !IDENTITY_EXTRAS.contains(t) && !IDENTITY_AND_TIMERS.contains(t)
+                }
+            })
+            .cloned()
+            .collect()
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -411,9 +475,8 @@ pub fn resolve(
     set(&mut entries, tag::UA_PRODUCT_LINE, Value::Str("SH000000".to_string()));
     set(&mut entries, tag::UA_OS_VERSION, Value::Str(device.os_version.clone()));
 
-    for tag in COMPILED_IN_EMPTY {
-        set(&mut entries, *tag, Value::Str(String::new()));
-    }
+    // Order matters: stock's identity push is 777, 778, 782, 783, so the
+    // domain goes in before the empty pair rather than after it.
     // Only for a card that has an ISIM; see CarrierIdentity::has_isim.
     if identity.has_isim {
         let domain = if identity.isim_domain.is_empty() {
@@ -424,6 +487,9 @@ pub fn resolve(
         if let Some(domain) = domain {
             set(&mut entries, tag::IMS_HOME_DOMAIN, Value::Str(domain));
         }
+    }
+    for tag in COMPILED_IN_EMPTY {
+        set(&mut entries, *tag, Value::Str(String::new()));
     }
 
     let user_agent = expand_user_agent(
@@ -692,6 +758,40 @@ mod tests {
             assert_eq!(all(&cfg, tag), vec![&Value::Str(String::new())], "tag {tag}");
         }
         assert_eq!(int(&cfg, tag::UA_IMS_CLIENT_VERSION), 1);
+    }
+
+    /// Stock sends its configuration as three pushes, not one, and the split
+    /// is the same on every stack of every capture. Counts here are against
+    /// the fixture, not the shipped database; what is asserted is the
+    /// membership rule, which is what has to hold for any carrier.
+    #[test]
+    fn the_three_pushes_partition_the_entries() {
+        let (_dir, path) = fixture();
+        let id = CarrierIdentity { has_isim: true, mccmnc: "26203".into(), ..Default::default() };
+        let cfg = resolve(&path, &DEVICE(), &id).expect("resolve");
+
+        let full: Vec<u16> = cfg.group(Group::Full).iter().map(|(t, _)| *t).collect();
+        let ident: Vec<u16> = cfg.group(Group::Identity).iter().map(|(t, _)| *t).collect();
+        let carrier: Vec<u16> = cfg.group(Group::Carrier).iter().map(|(t, _)| *t).collect();
+
+        // The identity extras travel alone, and 778 only with an ISIM.
+        assert_eq!(ident, vec![tag::UA_IMS_CLIENT_VERSION, tag::IMS_HOME_DOMAIN,
+                               tag::UA_EXTRA_1, tag::UA_EXTRA_2]);
+        let plain = CarrierIdentity { mccmnc: "26203".into(), ..Default::default() };
+        let cfg2 = resolve(&path, &DEVICE(), &plain).expect("resolve");
+        assert_eq!(cfg2.group(Group::Identity).len(), 3);
+
+        // Full is everything else, and Carrier drops the identity and timers.
+        assert!(full.iter().all(|t| !ident.contains(t)));
+        assert_eq!(full.len() + ident.len(), cfg.entries.len());
+        assert!(carrier.iter().all(|t| full.contains(t)));
+        for t in [tag::USER_AGENT, tag::UA_MODEL, tag::SIP_TIMER_TA_MS,
+                  tag::GEOLOCATION_VOLTE_EMERGENCY] {
+            assert!(full.contains(&t), "Full should carry {t}");
+            assert!(!carrier.contains(&t), "Carrier should not carry {t}");
+        }
+        // The carrier block still has the carrier's own values in it.
+        assert!(carrier.contains(&1028));
     }
 
     /// Carriers that ship no APNs are a normal outcome; another carrier's
