@@ -1478,17 +1478,21 @@ SamsungSitStatus samsung_sit_build_get_broadcast_sms_config(uint16_t token,
  Build a `SET_BROADCAST_SMS_CONFIG` (0x0106) accepting `ranges`, which must
  hold `count` entries and at most SAMSUNG_SIT_MAX_BROADCAST_RANGES of them.
 
- Pass NULL for `ranges` to send the config this device's own Android writes
- at boot -- ETWS and CMAS enabled with the test and exercise identifiers
- left off -- which is what `count == 0` means.
+ `mcc` is the country whose identifier assignment applies -- 0 when it is
+ not known, which falls back to AOSP's default table. It matters: a
+ category's identifier moves between countries, so the same `ranges` do not
+ mean the same channels everywhere.
 
- Any other list is spelled out the way stock spells one out: the given
- ranges selected, and every default range they do not cover named and
- refused. All nineteen captured Android frames carry their refusals, so a
- frame of accepts alone would be the only thing on the link shaped
- differently. `count` therefore bounds the input, not the frame.
+ Pass NULL for `ranges` (or `count == 0`) to send what that country accepts
+ by default: real alerts on, tests and exercises off.
+
+ Any other list is spelled out the way stock spells one out -- the given
+ ranges accepted and every other identifier the country uses named and
+ refused -- because all nineteen captured Android frames carry their
+ refusals. `count` therefore bounds the input, not the frame.
  */
 SamsungSitStatus samsung_sit_build_set_broadcast_sms_config(uint16_t token,
+                                                            uint16_t mcc,
                                                             const SamsungSitBroadcastRange *ranges,
                                                             size_t count,
                                                             uint8_t **out,

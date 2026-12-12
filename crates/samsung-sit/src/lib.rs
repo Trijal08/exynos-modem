@@ -28,6 +28,7 @@ mod signal;
 mod sim;
 mod sim_apdu;
 mod slot_status;
+mod cbs_channels;
 mod cell_broadcast;
 mod sms;
 mod time;
@@ -92,9 +93,8 @@ pub use sim_apdu::{
 };
 pub use cell_broadcast::{
     build_get_broadcast_sms_config, build_set_broadcast_sms_config,
-    build_sms_broadcast_activation, parse_broadcast_sms_config, parse_new_broadcast_sms,
-    ranges_like_stock,
-    BroadcastRange, ANDROID_BOOT_RANGES, MAX_RANGES,
+    build_sms_broadcast_activation, default_ranges_for_mcc, parse_broadcast_sms_config,
+    parse_new_broadcast_sms, ranges_for, BroadcastRange, CbsCategory, MAX_RANGES,
 };
 pub use sms::{
     build_get_smsc_address, build_ims_send_sms, build_send_sms, build_sms_ack, parse_new_sms,

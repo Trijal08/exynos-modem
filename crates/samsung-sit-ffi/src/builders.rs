@@ -846,26 +846,30 @@ pub unsafe extern "C" fn samsung_sit_build_get_broadcast_sms_config(
 /// Build a `SET_BROADCAST_SMS_CONFIG` (0x0106) accepting `ranges`, which must
 /// hold `count` entries and at most SAMSUNG_SIT_MAX_BROADCAST_RANGES of them.
 ///
-/// Pass NULL for `ranges` to send the config this device's own Android writes
-/// at boot -- ETWS and CMAS enabled with the test and exercise identifiers
-/// left off -- which is what `count == 0` means.
+/// `mcc` is the country whose identifier assignment applies -- 0 when it is
+/// not known, which falls back to AOSP's default table. It matters: a
+/// category's identifier moves between countries, so the same `ranges` do not
+/// mean the same channels everywhere.
 ///
-/// Any other list is spelled out the way stock spells one out: the given
-/// ranges selected, and every default range they do not cover named and
-/// refused. All nineteen captured Android frames carry their refusals, so a
-/// frame of accepts alone would be the only thing on the link shaped
-/// differently. `count` therefore bounds the input, not the frame.
+/// Pass NULL for `ranges` (or `count == 0`) to send what that country accepts
+/// by default: real alerts on, tests and exercises off.
+///
+/// Any other list is spelled out the way stock spells one out -- the given
+/// ranges accepted and every other identifier the country uses named and
+/// refused -- because all nineteen captured Android frames carry their
+/// refusals. `count` therefore bounds the input, not the frame.
 #[no_mangle]
 pub unsafe extern "C" fn samsung_sit_build_set_broadcast_sms_config(
     token: u16,
+    mcc: u16,
     ranges: *const crate::SamsungSitBroadcastRange,
     count: usize,
     out: *mut *mut u8,
     out_len: *mut usize,
 ) -> SamsungSitStatus {
-    let owned: Vec<sit::BroadcastRange>;
-    let list: &[sit::BroadcastRange] = if ranges.is_null() || count == 0 {
-        &sit::ANDROID_BOOT_RANGES
+    let mcc = if mcc == 0 { None } else { Some(mcc) };
+    let list: Vec<sit::BroadcastRange> = if ranges.is_null() || count == 0 {
+        sit::default_ranges_for_mcc(mcc)
     } else {
         if count > crate::MAX_BROADCAST_RANGES {
             return SamsungSitStatus::ArgTooLong;
@@ -874,10 +878,9 @@ pub unsafe extern "C" fn samsung_sit_build_set_broadcast_sms_config(
             .iter()
             .map(|&r| r.into())
             .collect();
-        owned = sit::ranges_like_stock(&asked);
-        &owned
+        sit::ranges_for(&asked, mcc)
     };
-    match sit::build_set_broadcast_sms_config(token, list) {
+    match sit::build_set_broadcast_sms_config(token, &list) {
         Ok(f) => emit_bytes(f, out, out_len),
         Err(e) => crate::status_from_err(&e),
     }

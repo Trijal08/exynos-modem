@@ -18,6 +18,9 @@
 //! The page itself is a TS 23.041 CBS message, passed through untouched --
 //! ModemManager decodes those already and none of it is Samsung-specific.
 
+use std::collections::BTreeMap;
+
+use crate::cbs_channels::{self, CbsRow};
 use crate::{expect_message, expect_ok_response, msg_id, msg_type, SitError};
 
 /// Longest config the CP accepts. Both the setter and the response parser
@@ -48,27 +51,138 @@ pub struct BroadcastRange {
     pub selected: bool,
 }
 
-/// The config this device's own Android writes at boot, in its order.
+/// What a cell broadcast identifier is for, which decides whether it is
+/// accepted by default.
 ///
-/// Worth sending as-is rather than deriving: it is what the carrier's own
-/// stack asks for, test and exercise identifiers deliberately off, and
-/// reproducing it keeps us from being the only thing on the link that asks
-/// for something different.
-pub const ANDROID_BOOT_RANGES: [BroadcastRange; 8] = [
-    // ETWS earthquake, tsunami, and both.
-    BroadcastRange::new(4352, 4354, true),
-    // ETWS test.
-    BroadcastRange::new(4355, 4355, false),
-    // ETWS other.
-    BroadcastRange::new(4356, 4356, true),
-    // CMAS presidential and extreme.
-    BroadcastRange::new(4370, 4379, true),
-    // CMAS severe -- the first three only, which are the test variants.
-    BroadcastRange::new(4380, 4382, false),
-    BroadcastRange::new(4383, 4392, true),
-    BroadcastRange::new(4393, 4395, false),
-    BroadcastRange::new(4396, 4399, true),
-];
+/// The categories and their defaults are AOSP's own, from
+/// `CellBroadcastReceiver`'s resource arrays and its `*_enabled_default`
+/// booleans. Real alerts are on; tests, exercises and operator-defined
+/// channels are off, which is what a user expects and what the captured
+/// Android asks for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CbsCategory {
+    EtwsAlert,
+    EtwsTest,
+    /// Cannot be switched off anywhere, by regulation.
+    Presidential,
+    Extreme,
+    Severe,
+    Amber,
+    MonthlyTest,
+    Exercise,
+    OperatorDefined,
+    PublicSafety,
+    StateLocalTest,
+    EmergencyAlert,
+    GeoFencingTrigger,
+    /// Extra channels a country adds outside the standard categories.
+    Additional,
+}
+
+impl CbsCategory {
+    /// Whether this category is accepted when nobody has chosen otherwise.
+    pub const fn accepted_by_default(self) -> bool {
+        match self {
+            CbsCategory::EtwsTest
+            | CbsCategory::MonthlyTest
+            | CbsCategory::Exercise
+            | CbsCategory::OperatorDefined
+            | CbsCategory::StateLocalTest => false,
+            _ => true,
+        }
+    }
+}
+
+/// Every identifier a country uses, with what each is for.
+///
+/// `mcc` of `None` -- or one no overlay covers -- gets the default table. A
+/// region's overlay replaces the default for the categories it names and
+/// leaves the rest alone, which is Android's own overlay rule.
+fn channels_for_mcc(mcc: Option<u16>) -> Vec<CbsRow> {
+    let region = mcc.and_then(|mcc| {
+        cbs_channels::MCC_CHANNELS
+            .binary_search_by_key(&mcc, |(m, _, _)| *m)
+            .ok()
+            .map(|i| cbs_channels::MCC_CHANNELS[i])
+    });
+
+    let mut out: Vec<CbsRow> = Vec::new();
+    if let Some((_, rows, overridden)) = region {
+        out.extend_from_slice(rows);
+        out.extend(
+            cbs_channels::DEFAULT_CHANNELS
+                .iter()
+                .filter(|(cat, _, _)| !overridden.contains(cat)),
+        );
+    } else {
+        out.extend_from_slice(cbs_channels::DEFAULT_CHANNELS);
+    }
+    out
+}
+
+/// Coalesce a per-identifier accept map into the fewest inclusive ranges.
+///
+/// The CP takes ranges, and the categories are deliberately laid out in
+/// adjacent blocks, so the eight entries stock sends are what the forty-odd
+/// identifiers collapse to.
+fn coalesce(flags: &BTreeMap<u16, bool>) -> Vec<BroadcastRange> {
+    let mut out: Vec<BroadcastRange> = Vec::new();
+    for (&id, &selected) in flags {
+        match out.last_mut() {
+            Some(last)
+                if last.selected == selected && last.to_service_id + 1 == id =>
+            {
+                last.to_service_id = id;
+            }
+            _ => out.push(BroadcastRange::new(id, id, selected)),
+        }
+    }
+    out
+}
+
+/// The ranges to accept in `mcc`, with nothing chosen by the user: every
+/// identifier the country uses, each selected or refused by its category.
+///
+/// This is derived rather than hardcoded on purpose. A category's identifier
+/// moves between countries -- Brazil puts the monthly test on 4381 and the
+/// exercise on 4382, where the default table has the exercise and the
+/// operator-defined channel -- so a single fixed list is right in one place
+/// and wrong elsewhere, and being wrong here either turns a test channel on
+/// or silences a real alert.
+pub fn default_ranges_for_mcc(mcc: Option<u16>) -> Vec<BroadcastRange> {
+    let mut flags: BTreeMap<u16, bool> = BTreeMap::new();
+    for (cat, lo, hi) in channels_for_mcc(mcc) {
+        for id in lo..=hi {
+            // Accepted wins a disagreement: silencing a real alert is the
+            // worse way to be wrong.
+            let e = flags.entry(id).or_insert(false);
+            *e |= cat.accepted_by_default();
+        }
+    }
+    coalesce(&flags)
+}
+
+/// The ranges to send so that `accepts` are accepted and everything else the
+/// country uses is explicitly refused.
+///
+/// Stock never writes a config of accepts alone: all nineteen captured
+/// frames spell out the refusals too. Functionally the two are the same --
+/// an identifier the CP was not told about is not accepted either -- but the
+/// negative entries are the only record of what was deliberately turned off.
+pub fn ranges_for(accepts: &[BroadcastRange], mcc: Option<u16>) -> Vec<BroadcastRange> {
+    let mut flags: BTreeMap<u16, bool> = BTreeMap::new();
+    for (_, lo, hi) in channels_for_mcc(mcc) {
+        for id in lo..=hi {
+            flags.entry(id).or_insert(false);
+        }
+    }
+    for range in accepts {
+        for id in range.from_service_id..=range.to_service_id {
+            flags.insert(id, range.selected);
+        }
+    }
+    coalesce(&flags)
+}
 
 impl BroadcastRange {
     /// A range over the whole coding-scheme span, which is the only form any
@@ -132,40 +246,6 @@ pub fn build_set_broadcast_sms_config(
     ))
 }
 
-/// The ranges stock would send to accept exactly `accepts`: those ranges
-/// selected, plus every [`ANDROID_BOOT_RANGES`] entry they do not overlap,
-/// left unselected.
-///
-/// Stock never writes a config of accepts alone. All nineteen captured
-/// Android frames spell out the refusals too -- 4355, 4380-4382 and
-/// 4393-4395 carry `selected = 0` in every one -- so a caller asking for a
-/// subset should still describe the rest of the ETWS/CMAS space rather than
-/// leave it unmentioned. Functionally the two are the same, because a range
-/// the CP was not told about is not accepted either; this is for parity with
-/// what the carrier's own stack puts on the wire.
-pub fn ranges_like_stock(accepts: &[BroadcastRange]) -> Vec<BroadcastRange> {
-    let overlaps = |a: &BroadcastRange, b: &BroadcastRange| {
-        a.from_service_id <= b.to_service_id && b.from_service_id <= a.to_service_id
-    };
-    let mut out: Vec<BroadcastRange> = accepts
-        .iter()
-        .map(|r| BroadcastRange {
-            selected: true,
-            ..*r
-        })
-        .collect();
-    for d in ANDROID_BOOT_RANGES {
-        if !accepts.iter().any(|a| overlaps(a, &d)) {
-            out.push(BroadcastRange {
-                selected: false,
-                ..d
-            });
-        }
-    }
-    out.sort_by_key(|r| r.from_service_id);
-    out
-}
-
 /// `SMS_BROADCAST_ACTIVATION` (0x0107).
 ///
 /// **Zero turns reception on.** That is the downstream RIL's polarity for
@@ -226,12 +306,18 @@ pub fn parse_new_broadcast_sms(frame: &[u8]) -> Result<Vec<u8>, SitError> {
 mod tests {
     use super::*;
 
-    /// The two frames this device's own Android sends 5.77 s into every boot,
-    /// byte for byte.
+    /// The two frames this device's own Android sends 5.77 s into every
+    /// boot, byte for byte -- derived from the country, not transcribed.
+    ///
+    /// This is the generator's own test. Canada's overlay adds only
+    /// 4396-4399; everything else in the frame falls out of the default
+    /// categories and their defaults, and the forty-odd identifiers collapse
+    /// to the eight ranges stock sends.
     #[test]
     fn the_boot_config_matches_the_capture() {
-        let f = build_set_broadcast_sms_config(0x0001, &ANDROID_BOOT_RANGES).unwrap();
-        assert_eq!(f.len(), 13 + 7 * 8);
+        let canada = default_ranges_for_mcc(Some(302));
+        let f = build_set_broadcast_sms_config(0x0001, &canada).unwrap();
+        assert_eq!(f.len(), 13 + 7 * 8, "stock sends eight ranges");
         assert_eq!(u16::from_le_bytes([f[4], f[5]]), 69);
         let want = [
             0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x11, 0x02, 0x11, 0x00, 0xff, 0x01, 0x03, 0x11,
@@ -250,12 +336,54 @@ mod tests {
         assert_eq!(&off[12..], &1u32.to_le_bytes());
     }
 
+    /// The point of generating the table: a country that moves a category's
+    /// identifier gets different bytes, and a fixed list would be wrong there.
+    #[test]
+    fn the_ranges_follow_the_country() {
+        let canada = default_ranges_for_mcc(Some(302));
+        let default = default_ranges_for_mcc(None);
+        // Canada adds 4396-4399; the default table has nothing there.
+        assert!(canada
+            .iter()
+            .any(|r| r.from_service_id == 4396 && r.selected));
+        assert!(!default.iter().any(|r| r.from_service_id == 4396));
+
+        // Brazil puts the monthly test and the exercise on 4381 and 4382,
+        // where the default table has the exercise and the operator-defined
+        // channel. Either way they are refused -- but 4380, the default
+        // monthly test, is not one of Brazil's test channels at all.
+        let brazil = default_ranges_for_mcc(Some(724));
+        let refused = |rs: &[BroadcastRange], id: u16| {
+            rs.iter()
+                .any(|r| r.from_service_id <= id && id <= r.to_service_id && !r.selected)
+        };
+        assert!(refused(&brazil, 4381) && refused(&brazil, 4382));
+        assert!(refused(&default, 4380));
+        assert_ne!(brazil, default, "Brazil is not the default table");
+
+        // An unknown country is served the default rather than nothing.
+        assert_eq!(default_ranges_for_mcc(Some(999)), default);
+        assert!(!default.is_empty());
+
+        // Presidential alerts are accepted everywhere, in every region we
+        // have a table for.
+        for (mcc, _, _) in crate::cbs_channels::MCC_CHANNELS {
+            let rs = default_ranges_for_mcc(Some(*mcc));
+            assert!(
+                rs.iter().any(|r| r.selected),
+                "mcc {mcc} accepts nothing at all"
+            );
+            assert!(rs.len() <= MAX_RANGES, "mcc {mcc} needs too many ranges");
+        }
+    }
+
     #[test]
     fn a_config_round_trips_through_its_response() {
         // The response carries the same records the setter writes, after a
         // status word in place of the reserved one, so the setter's body is
         // reused here under the response's own id.
-        let req = build_set_broadcast_sms_config(1, &ANDROID_BOOT_RANGES).unwrap();
+        let ranges = default_ranges_for_mcc(Some(302));
+        let req = build_set_broadcast_sms_config(1, &ranges).unwrap();
         let mut resp = Vec::new();
         resp.extend_from_slice(&[msg_type::RESPONSE, 0]);
         resp.extend_from_slice(&msg_id::GET_BROADCAST_SMS_CONFIG.to_le_bytes());
@@ -263,7 +391,7 @@ mod tests {
         resp.extend_from_slice(&0u16.to_le_bytes());
         resp.extend_from_slice(&req[8..]);
         let got = parse_broadcast_sms_config(&resp).unwrap();
-        assert_eq!(got.as_slice(), &ANDROID_BOOT_RANGES);
+        assert_eq!(got, ranges);
 
         // And a count beyond the CP's own clamp is refused, not trusted.
         let mut bad = resp.clone();
@@ -294,34 +422,34 @@ mod tests {
     #[test]
     fn asking_for_a_subset_still_spells_out_the_refusals() {
         // Just the presidential and extreme CMAS identifiers.
-        let got = ranges_like_stock(&[BroadcastRange::new(4370, 4379, true)]);
+        let got = ranges_for(&[BroadcastRange::new(4370, 4379, true)], Some(302));
         // That one accepted, and every stock range it does not cover refused.
         assert_eq!(
             got.iter().filter(|r| r.selected).count(),
             1,
             "only the asked-for range is accepted"
         );
-        assert!(got.iter().any(|r| r.from_service_id == 4352 && !r.selected));
-        assert!(got.iter().any(|r| r.from_service_id == 4355 && !r.selected));
-        assert!(got.iter().any(|r| r.from_service_id == 4396 && !r.selected));
-        // 4370-4379 is covered by the request, so it is not also refused.
-        assert_eq!(
-            got.iter().filter(|r| r.from_service_id == 4370).count(),
-            1
-        );
+        // Everything else the country uses is named and refused -- the ETWS
+        // identifiers, the tests, and Canada's own 4396-4399.
+        let state = |id: u16| {
+            got.iter()
+                .find(|r| r.from_service_id <= id && id <= r.to_service_id)
+                .map(|r| r.selected)
+        };
+        for refused in [4352u16, 4355, 4356, 4380, 4383, 4396, 4399] {
+            assert_eq!(state(refused), Some(false), "{refused} should be refused");
+        }
+        for accepted in [4370u16, 4375, 4379] {
+            assert_eq!(state(accepted), Some(true), "{accepted} should be accepted");
+        }
         assert!(got.windows(2).all(|w| w[0].from_service_id <= w[1].from_service_id));
 
-        // Asking for exactly stock's accepted set reproduces stock's own eight
-        // entries, which is the frame every captured boot ends on.
-        let stock_accepts: Vec<BroadcastRange> = ANDROID_BOOT_RANGES
-            .iter()
-            .copied()
-            .filter(|r| r.selected)
-            .collect();
-        assert_eq!(
-            ranges_like_stock(&stock_accepts).as_slice(),
-            &ANDROID_BOOT_RANGES
-        );
+        // Asking for exactly what the country accepts by default reproduces
+        // the default config, which is the frame every captured boot ends on.
+        let canada = default_ranges_for_mcc(Some(302));
+        let accepts: Vec<BroadcastRange> =
+            canada.iter().copied().filter(|r| r.selected).collect();
+        assert_eq!(ranges_for(&accepts, Some(302)), canada);
     }
 
     #[test]
