@@ -365,9 +365,17 @@ pub(crate) fn valid_slice<const N: usize>(
 /// a probe by hand almost always wants four zero bytes first; see
 /// [`build_query`], which is that frame with an empty payload.
 pub fn frame_header(id: u16, token: u16, body: &[u8]) -> Vec<u8> {
+    frame_header_typed(msg_type::REQUEST, id, token, body)
+}
+
+/// A frame of an explicit message type. Almost everything the AP sends is a
+/// `REQUEST`, but a few messages are indications the AP raises at the CP rather
+/// than requests it answers -- `AIMS_MEDIA_STATE_IND` is one -- and the CP
+/// dispatches on this byte, so sending one as a request has it discarded.
+pub fn frame_header_typed(msg_type: u8, id: u16, token: u16, body: &[u8]) -> Vec<u8> {
     let total = HEADER_SIZE + body.len();
     let hdr = SitHeader {
-        msg_type: msg_type::REQUEST,
+        msg_type,
         reserved: 0,
         id,
         length: total as u16,

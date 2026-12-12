@@ -833,6 +833,30 @@ SamsungSitStatus samsung_aims_build_hangup(uint16_t token,
                                            size_t *out_len);
 
 /*
+ `MEDIA_STATE_IND` (0x0d30) -- tell the CP what a call's media is doing.
+
+ An indication, not a request: the CP sends no response, and it dispatches
+ on the header's type byte, so this cannot be sent through the ordinary
+ request path.  `state` takes the values observed on Android: 2 just after
+ the dial, 4 while alerting, 0 as the call becomes active, 6 at hangup.
+ Any other value is rejected rather than guessed at.
+ */
+SamsungSitStatus samsung_aims_build_media_state_ind(uint8_t state, uint8_t **out, size_t *out_len);
+
+/*
+ `SET_FRAME_TIME` (0x0d0b) -- sent straight after the dial, before the call
+ connects.  The payload is replayed from a capture; see the crate docs.
+ */
+SamsungSitStatus samsung_aims_build_set_frame_time(uint16_t token, uint8_t **out, size_t *out_len);
+
+/*
+ `SET_RTP_THRESHOLD` (0x0d72) -- sent as the call becomes active.
+ */
+SamsungSitStatus samsung_aims_build_set_rtp_threshold(uint16_t token,
+                                                      uint8_t **out,
+                                                      size_t *out_len);
+
+/*
  Parse a `REGISTRATION` (0x0d05) indication.
  */
 SamsungSitStatus samsung_aims_parse_registration(const uint8_t *data,
