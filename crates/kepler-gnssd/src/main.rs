@@ -48,6 +48,24 @@ const DEFAULT_GROUP: &str = "geoclue";
 const DEFAULT_PTY_GROUP: &str = "dialout";
 const MAX_CLIENT_BACKLOG: usize = 16 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(30);
+/*
+ * How many times a frame is re-offered to the receiver before the session is
+ * given up on, and how long to wait in between.
+ *
+ * A write to the receiver is a two-wire handshake: the driver asserts the
+ * host-ready line and waits for the receiver to answer on its own before it
+ * clocks anything.  That handshake has to share both lines with the inbound
+ * burst path, so a write can lose it and come back ETIMEDOUT with the
+ * receiver perfectly alive -- which is what the vendor driver reports as
+ * EBUSY, and what its daemon answers by offering the frame again.  Treating
+ * one lost handshake as the end of the session instead costs the whole
+ * session: the daemon exits, systemd restarts it ten seconds later, and the
+ * receiver is left mid-frame for the next run to trip over.  Four tries over
+ * ~150 ms is far longer than a burst takes to drain and still short enough
+ * that a receiver which really has stopped answering is reported promptly.
+ */
+const WRITE_TRIES: u32 = 4;
+const WRITE_RETRY: Duration = Duration::from_millis(50);
 
 const USAGE: &str = "\
 kepler-gnssd -- serve Samsung KEPLER GNSS positions as NMEA
@@ -509,9 +527,49 @@ fn service_peer(peer: &mut Peer, revents: libc::c_short) {
     }
 }
 
+/// Whether a failed write says "not now" rather than "never again".
+///
+/// ETIMEDOUT is the driver's lost-handshake report and EBUSY is the vendor
+/// driver's; EINTR and EAGAIN are the usual pair.  Anything else -- ENODEV
+/// from a receiver that has gone away, EIO -- is terminal and propagates.
+fn write_is_transient(e: &io::Error) -> bool {
+    matches!(
+        e.raw_os_error(),
+        Some(libc::ETIMEDOUT) | Some(libc::EBUSY) | Some(libc::EINTR) | Some(libc::EAGAIN)
+    )
+}
+
+/// Hand one frame to the receiver, re-offering the part it has not taken.
+///
+/// The offset is tracked rather than restarting the frame, because a short
+/// write has already reached the receiver and resending those bytes would
+/// corrupt the stream.
+fn write_frame<W: Write>(dev: &mut W, bytes: &[u8]) -> io::Result<()> {
+    let mut off = 0;
+    let mut tries = 0;
+    while off < bytes.len() {
+        match dev.write(&bytes[off..]) {
+            Ok(0) => return Err(io::Error::from(io::ErrorKind::WriteZero)),
+            Ok(n) => {
+                off += n;
+                tries = 0;
+            }
+            Err(ref e) if write_is_transient(e) => {
+                tries += 1;
+                if tries >= WRITE_TRIES {
+                    return Err(io::Error::from_raw_os_error(e.raw_os_error().unwrap()));
+                }
+                std::thread::sleep(WRITE_RETRY);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn write_chpp(dev: &mut File, writes: Vec<Vec<u8>>) -> io::Result<()> {
     for bytes in writes {
-        dev.write_all(&bytes)?;
+        write_frame(dev, &bytes)?;
     }
     Ok(())
 }
@@ -846,6 +904,7 @@ fn run_loop(
     let mut sensors: Option<mems::Mems> = None;
     let mut mems_failed = false;
     let mut mems_sent: u64 = 0;
+    let mut mems_dropped: u64 = 0;
     let mut cache_saved = false;
     let mut last_census = Instant::now();
     while !STOP.load(Ordering::Acquire) {
@@ -904,8 +963,28 @@ fn run_loop(
             if let Some(m) = sensors.as_mut() {
                 while let Some(body) = m.poll() {
                     let out = protocol.send_record(mems::MIDSID_MEMS, mems::PROTO_MEMS, &body);
-                    handle_output(out, chpp, peers, args.verbose)?;
-                    mems_sent += 1;
+                    /*
+                     * A sensor batch is not worth a session.  The receiver
+                     * fuses whatever arrives and the next batch is 50 ms
+                     * away, so a refused one is dropped -- resending it later
+                     * would feed the nav engine stale motion anyway.  Stop
+                     * offering samples for this iteration and let the poll
+                     * below give the link a moment.
+                     */
+                    match handle_output(out, chpp, peers, args.verbose) {
+                        Ok(()) => mems_sent += 1,
+                        Err(ref e) if write_is_transient(e) => {
+                            mems_dropped += 1;
+                            if mems_dropped % 100 == 1 {
+                                eprintln!(
+                                    "kepler-gnssd: receiver would not take a sensor batch ({e}); \
+                                     {mems_dropped} dropped so far"
+                                );
+                            }
+                            break;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     // Periodic rather than per-record: at 100 Hz in batches of
                     // five this is one line every ten seconds.
                     if args.verbose && mems_sent % 200 == 0 {
@@ -1189,6 +1268,106 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A writer that fails the first `fail` calls with `errno` and then
+    /// accepts everything, recording what it was handed.
+    struct FlakyWriter {
+        fail: u32,
+        errno: i32,
+        taken: Vec<u8>,
+        calls: u32,
+    }
+
+    impl Write for FlakyWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.fail > 0 {
+                self.fail -= 1;
+                return Err(io::Error::from_raw_os_error(self.errno));
+            }
+            self.taken.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_lost_handshake_is_retried_not_fatal() {
+        let mut w = FlakyWriter {
+            fail: 2,
+            errno: libc::ETIMEDOUT,
+            taken: Vec::new(),
+            calls: 0,
+        };
+        write_frame(&mut w, b"abcd").unwrap();
+        assert_eq!(w.taken, b"abcd");
+        assert_eq!(w.calls, 3);
+    }
+
+    #[test]
+    fn a_receiver_that_never_answers_is_reported() {
+        let mut w = FlakyWriter {
+            fail: u32::MAX,
+            errno: libc::ETIMEDOUT,
+            taken: Vec::new(),
+            calls: 0,
+        };
+        let e = write_frame(&mut w, b"abcd").unwrap_err();
+        assert!(write_is_transient(&e));
+        assert_eq!(w.calls, WRITE_TRIES);
+        assert!(w.taken.is_empty());
+    }
+
+    #[test]
+    fn a_terminal_error_is_not_retried() {
+        let mut w = FlakyWriter {
+            fail: u32::MAX,
+            errno: libc::ENODEV,
+            taken: Vec::new(),
+            calls: 0,
+        };
+        let e = write_frame(&mut w, b"abcd").unwrap_err();
+        assert!(!write_is_transient(&e));
+        assert_eq!(w.calls, 1);
+    }
+
+    /// A short write has already reached the receiver: the retry must carry on
+    /// from the offset rather than resend what it took.
+    #[test]
+    fn a_short_write_resumes_at_the_offset() {
+        struct ShortThenTimeout {
+            step: u32,
+            taken: Vec<u8>,
+        }
+        impl Write for ShortThenTimeout {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.step += 1;
+                match self.step {
+                    1 => {
+                        self.taken.extend_from_slice(&buf[..2]);
+                        Ok(2)
+                    }
+                    2 => Err(io::Error::from_raw_os_error(libc::EBUSY)),
+                    _ => {
+                        self.taken.extend_from_slice(buf);
+                        Ok(buf.len())
+                    }
+                }
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut w = ShortThenTimeout {
+            step: 0,
+            taken: Vec::new(),
+        };
+        write_frame(&mut w, b"abcdef").unwrap();
+        assert_eq!(w.taken, b"abcdef");
+    }
 
     #[test]
     fn deadlines_are_capped_so_signals_are_observed() {

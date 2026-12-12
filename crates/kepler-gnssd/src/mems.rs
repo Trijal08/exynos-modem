@@ -52,6 +52,16 @@ const TRAILER: [u8; 23] = [
 /// Samples per block in the dominant captured shape.
 pub const BATCH: usize = 5;
 
+/// How many samples per sensor may wait for a batch.
+///
+/// Half a second at 100 Hz.  The feed is a live motion estimate, so a backlog
+/// is not something to catch up on: if the receiver stops taking batches for a
+/// few seconds -- it can refuse one, and a lost write handshake costs five --
+/// the samples that piled up behind the stall describe motion the nav engine
+/// has no use for, and sending the lot afterwards would hand it several
+/// seconds of history in one burst.  Keep the newest and drop the rest.
+const MAX_QUEUED: usize = 10 * BATCH;
+
 /// 1 g expressed in the receiver's accelerometer unit.
 const ACCEL_COUNTS_PER_G: f64 = 5120.0;
 const STANDARD_GRAVITY: f64 = 9.806_65;
@@ -228,6 +238,14 @@ pub struct Mems {
     epoch_ns: i64,
 }
 
+/// Keep the newest `MAX_QUEUED` samples and discard the rest. See the
+/// constant for why the old ones are not worth sending.
+fn trim_backlog(q: &mut Vec<Sample>) {
+    if q.len() > MAX_QUEUED {
+        q.drain(..q.len() - MAX_QUEUED);
+    }
+}
+
 impl Mems {
     /// Open both sensors at `hz` and anchor timestamps at `epoch_ns`
     /// (CLOCK_BOOTTIME, matching `in_timestamp`).
@@ -252,6 +270,8 @@ impl Mems {
     pub fn poll(&mut self) -> Option<Vec<u8>> {
         self.accel.drain(&mut self.accel_q, self.epoch_ns);
         self.gyro.drain(&mut self.gyro_q, self.epoch_ns);
+        trim_backlog(&mut self.accel_q);
+        trim_backlog(&mut self.gyro_q);
         if self.accel_q.len() < BATCH || self.gyro_q.len() < BATCH {
             return None;
         }
@@ -278,6 +298,29 @@ mod tests {
             &[0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x05]
         );
         assert_eq!(u32::from_le_bytes(r[238..242].try_into().unwrap()), 1);
+    }
+
+    #[test]
+    fn a_backlog_keeps_the_newest_samples() {
+        let mut q: Vec<Sample> = (0..MAX_QUEUED as u32 + 7)
+            .map(|i| Sample {
+                x: 0,
+                y: 0,
+                z: 0,
+                ms: i,
+            })
+            .collect();
+        trim_backlog(&mut q);
+        assert_eq!(q.len(), MAX_QUEUED);
+        assert_eq!(q.first().unwrap().ms, 7);
+        assert_eq!(q.last().unwrap().ms, MAX_QUEUED as u32 + 6);
+    }
+
+    #[test]
+    fn a_queue_within_the_bound_is_untouched() {
+        let mut q: Vec<Sample> = vec![Sample::default(); MAX_QUEUED];
+        trim_backlog(&mut q);
+        assert_eq!(q.len(), MAX_QUEUED);
     }
 
     /// A sample carries the triple twice and the timestamp at +16.
