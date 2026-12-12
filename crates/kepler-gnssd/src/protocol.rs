@@ -14,6 +14,7 @@ use gnss_betp::{
     CHPP_DISCOVERY_DISCOVER_ALL, CHPP_HANDLE_DISCOVERY, CHPP_HANDLE_TIMESYNC, CHPP_SERVICE_OPEN,
     CHPP_TIMESYNC_GET_TIME, MIDSID_GEODETIC, MIDSID_POS_REQ,
 };
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -134,6 +135,8 @@ pub struct Protocol {
     /// Whether this session has produced a position. Only then is the batch
     /// above worth keeping.
     fixed_once: bool,
+    seen_records: BTreeMap<u16, (u32, usize)>,
+    new_records: Vec<(u16, u16, usize)>,
     due: Option<Instant>,
     wanted: bool,
     streaming: bool,
@@ -155,6 +158,8 @@ impl Protocol {
             session_open,
             session_open_used: Vec::new(),
             fixed_once: false,
+            seen_records: BTreeMap::new(),
+            new_records: Vec::new(),
             due: None,
             wanted: false,
             streaming: false,
@@ -300,6 +305,18 @@ impl Protocol {
             _ => {}
         }
         out
+    }
+
+    /// Every record id the receiver has sent, with its count and last size.
+    /// The daemon only acts on the geodetic record, so without this there is
+    /// no way to know what else is on offer.
+    pub fn record_census(&self) -> &BTreeMap<u16, (u32, usize)> {
+        &self.seen_records
+    }
+
+    /// Record ids seen for the first time since the last call.
+    pub fn take_new_records(&mut self) -> Vec<(u16, u16, usize)> {
+        std::mem::take(&mut self.new_records)
     }
 
     /// Whether a position has been decoded in this session.
@@ -462,6 +479,16 @@ impl Protocol {
 
         if app.handle == BETP_HANDLE && app.command == BETP_CMD_RX {
             for record in betp_records(inner) {
+                let entry = self
+                    .seen_records
+                    .entry(record.midsid)
+                    .or_insert((0, record.data.len()));
+                entry.0 += 1;
+                entry.1 = record.data.len();
+                if entry.0 == 1 {
+                    self.new_records
+                        .push((record.midsid, record.proto, record.data.len()));
+                }
                 if record.midsid == MIDSID_GEODETIC {
                     if let Some(position) = Geodetic::parse(record.data) {
                         self.fixed_once = true;
