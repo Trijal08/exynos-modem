@@ -154,7 +154,8 @@ impl Protocol {
         self.setup_generation
     }
 
-    #[cfg(test)]
+    /// Whether navigation is running, which is when the receiver has any use
+    /// for sensor samples.
     pub fn is_streaming(&self) -> bool {
         self.streaming
     }
@@ -282,6 +283,22 @@ impl Protocol {
         self.streaming = false;
         self.started_once = false;
         self.setup_generation = self.setup_generation.wrapping_add(1);
+    }
+
+    /// Send one application record on the open BETP service.
+    ///
+    /// Used for the sensor feed, which is not part of the session handshake:
+    /// it only makes sense once navigation is running, and it must share the
+    /// link's sequence numbering rather than write to the device behind it.
+    pub fn send_record(&mut self, midsid: u16, proto: u16, data: &[u8]) -> Output {
+        let mut out = Output::default();
+        if !self.streaming {
+            return out;
+        }
+        if let Some(bytes) = self.send_app(betp_encode_tx(&[(midsid, proto, data)])) {
+            out.writes.push(bytes);
+        }
+        out
     }
 
     fn send_app(&mut self, datagram: Vec<u8>) -> Option<Vec<u8>> {

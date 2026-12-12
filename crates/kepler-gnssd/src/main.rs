@@ -8,6 +8,7 @@
 //! /run/gnss-share.sock. Navigation starts on the first client and stops on the
 //! last without tearing down the receiver's warm state.
 
+mod mems;
 mod protocol;
 
 use gnss_betp::{dump_message_name, ChppDecoder, DumpDecoder};
@@ -51,6 +52,11 @@ Options:
       --no-socket-group      Keep the daemon's effective group
       --socket-mode OCTAL    Socket permissions (default: 0660)
       --interval-ms MS       Position period (default: 1000)
+      --mems                 Feed accelerometer and gyroscope samples to the
+                             receiver, as stock does; the staged header
+                             declares MEMS present, so the navigation engine
+                             expects them
+      --mems-hz HZ           Sensor rate when --mems is given (default: 100)
       --dump-capture PATH    Save raw dump-channel bytes for diagnosis
       --dump-log             Print decoded KEPLER LOG_TEXT records
       --always-on            Stream without a socket client (device tests)
@@ -67,6 +73,8 @@ struct Args {
     socket_group: Option<String>,
     socket_mode: u32,
     interval_ms: u32,
+    mems: bool,
+    mems_hz: u32,
     dump_capture: Option<PathBuf>,
     dump_log: bool,
     always_on: bool,
@@ -84,6 +92,8 @@ fn parse_args() -> Result<Args, String> {
         socket_group: Some(DEFAULT_GROUP.into()),
         socket_mode: 0o660,
         interval_ms: 1_000,
+        mems: false,
+        mems_hz: 100,
         dump_capture: None,
         dump_log: false,
         always_on: false,
@@ -117,6 +127,17 @@ fn parse_args() -> Result<Args, String> {
                     .map_err(|_| format!("invalid octal socket mode {value:?}"))?;
                 if args.socket_mode > 0o777 {
                     return Err("socket mode must not exceed 0777".into());
+                }
+            }
+            Long("mems") => args.mems = true,
+            Long("mems-hz") => {
+                args.mems_hz = parser
+                    .value()
+                    .map_err(|e| e.to_string())?
+                    .parse()
+                    .map_err(|_| "mems-hz must be an integer".to_string())?;
+                if !(10..=200).contains(&args.mems_hz) {
+                    return Err("mems-hz must be between 10 and 200".into());
                 }
             }
             Long("interval-ms") => {
@@ -624,10 +645,49 @@ fn run_loop(
     let mut was_ready = protocol.is_ready();
     let mut setup_generation = protocol.setup_generation();
     let mut setup_deadline = (!was_ready).then(|| Instant::now() + SETUP_TIMEOUT);
+    // The sensor feed is opened once navigation is actually running: the
+    // receiver has no use for samples before then, and holding the IIO buffers
+    // open while idle would spin the sensor hub for nothing.
+    let mut sensors: Option<mems::Mems> = None;
+    let mut mems_failed = false;
+    let mut mems_sent: u64 = 0;
     while !STOP.load(Ordering::Acquire) {
         dump_drain.check()?;
         let now = Instant::now();
         handle_output(protocol.tick(now), chpp, peers, args.verbose)?;
+        if args.mems {
+            if sensors.is_none() && !mems_failed && protocol.is_streaming() {
+                match mems::Mems::open(args.mems_hz, mems::boottime_ns()) {
+                    Ok(m) => {
+                        if args.verbose {
+                            eprintln!("kepler-gnssd: MEMS feed open at {} Hz", args.mems_hz);
+                        }
+                        sensors = Some(m);
+                    }
+                    Err(e) => {
+                        // Report once; a missing sensor is not fatal, but
+                        // retrying every loop would flood the log.
+                        eprintln!("kepler-gnssd: MEMS feed unavailable: {e}");
+                        mems_failed = true;
+                    }
+                }
+            }
+            if !protocol.is_streaming() {
+                sensors = None;
+            }
+            if let Some(m) = sensors.as_mut() {
+                while let Some(body) = m.poll() {
+                    let out = protocol.send_record(mems::MIDSID_MEMS, mems::PROTO_MEMS, &body);
+                    handle_output(out, chpp, peers, args.verbose)?;
+                    mems_sent += 1;
+                    // Periodic rather than per-record: at 100 Hz in batches of
+                    // five this is one line every ten seconds.
+                    if args.verbose && mems_sent % 200 == 0 {
+                        eprintln!("kepler-gnssd: MEMS records sent: {mems_sent}");
+                    }
+                }
+            }
+        }
         let ready = protocol.is_ready();
         let generation = protocol.setup_generation();
         if generation != setup_generation {
