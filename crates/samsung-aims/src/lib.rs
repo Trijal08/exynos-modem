@@ -32,6 +32,7 @@ pub mod registration;
 
 pub use call::{
     build_call_manage, CallManageOp, CALL_ID_ALL,
+    build_conf_call_add_remove_user, ConfCallOp, ConfParticipant,
     build_answer, build_dial, build_hangup, parse_call_ring, parse_call_status, CallRing,
     CallState, CallStatus, Clir,
 };
@@ -56,6 +57,7 @@ pub mod msg_id {
     pub const SEND_DTMF: u16 = 0x0d0a;
     pub const SET_FRAME_TIME: u16 = 0x0d0b;
     pub const GET_FRAME_TIME: u16 = 0x0d0c;
+    pub const CONF_CALL_ADD_REMOVE_USER: u16 = 0x0d12;
     pub const SET_CALL_WAITING: u16 = 0x0d17;
     pub const MEDIA_STATE_IND: u16 = 0x0d30;
     pub const SET_HIDDEN_MENU_ITEM: u16 = 0x0d36;
@@ -110,6 +112,7 @@ pub fn message_name(id: u16) -> Option<&'static str> {
         m::SEND_DTMF => "AIMS_SEND_DTMF",
         m::SET_FRAME_TIME => "AIMS_SET_FRAME_TIME",
         m::GET_FRAME_TIME => "AIMS_GET_FRAME_TIME",
+        m::CONF_CALL_ADD_REMOVE_USER => "AIMS_CONF_CALL_ADD_REMOVE_USER",
         m::SET_CALL_WAITING => "AIMS_SET_CALL_WAITING",
         m::MEDIA_STATE_IND => "AIMS_MEDIA_STATE_IND",
         m::SET_HIDDEN_MENU_ITEM => "AIMS_SET_HIDDEN_MENU_ITEM",

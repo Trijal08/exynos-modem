@@ -169,6 +169,75 @@ pub fn build_call_manage(token: u16, op: CallManageOp, call_id: u8) -> Vec<u8> {
     frame(msg_id::CALL_MANAGE, token, &[op as u8, call_id])
 }
 
+/// What `CONF_CALL_ADD_REMOVE_USER` (0x0d12) does to the named participants,
+/// from `RilReqConfCallAddRemoveUser$OperationType` in `ShannonIms.apk`.
+///
+/// The enum has a third value, `NULL_OPERATION` (0xf), which nothing in the
+/// APK ever sets -- so it is not modelled here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfCallOp {
+    /// Invite a participant into an established conference.
+    Add = 0,
+    /// Drop a participant, leaving the conference up for everybody else.
+    Remove = 1,
+}
+
+/// One participant of a `CONF_CALL_ADD_REMOVE_USER`: a call id *and* the
+/// number. The CP is given both; `RilReqConfCallAddRemoveUser$Participant`
+/// has no way to name one without the other.
+#[derive(Debug, Clone, Copy)]
+pub struct ConfParticipant<'a> {
+    pub call_id: u8,
+    pub number: &'a str,
+}
+
+/// `CONF_CALL_ADD_REMOVE_USER` (0x0d12) -- add or drop conference members
+/// without disturbing the rest of the call.
+///
+/// Layout from `RilReqConfCallAddRemoveUser.getBytes()`: the operation and the
+/// *conference's* call id one byte each, then a `u16` count, then one record
+/// per participant of `u32 number_len`, `u8 call_id` and the number in the
+/// same fixed 513-byte field a dial uses.
+///
+/// This is how a member is hung up one at a time. A plain [`build_hangup`]
+/// aimed at a swallowed leg is silently dropped by the CP -- the leg is no
+/// longer a call it will take orders about -- and one aimed at the conference
+/// ends the whole thing. The captured dialler dropped a single member of a
+/// two-party conference with exactly one of these, and the CP answered
+/// `status 0` and then republished the conference with its party count down
+/// by one.
+pub fn build_conf_call_add_remove_user(
+    token: u16,
+    op: ConfCallOp,
+    conf_call_id: u8,
+    participants: &[ConfParticipant<'_>],
+) -> Result<Vec<u8>, SitError> {
+    if participants.is_empty() {
+        return Err(SitError::Malformed("conference change with no participant"));
+    }
+    if participants.len() > u16::MAX as usize {
+        return Err(SitError::ArgTooLong("conference participant list"));
+    }
+    let mut p = Vec::with_capacity(4 + participants.len() * (5 + NUM_FIELD));
+    p.push(op as u8);
+    p.push(conf_call_id);
+    p.extend_from_slice(&(participants.len() as u16).to_le_bytes());
+    for member in participants {
+        if member.number.is_empty() {
+            return Err(SitError::Malformed("conference participant with no number"));
+        }
+        if member.number.len() > NUM_FIELD {
+            return Err(SitError::ArgTooLong("conference participant number"));
+        }
+        p.extend_from_slice(&(member.number.len() as u32).to_le_bytes());
+        p.push(member.call_id);
+        let mut num = [0u8; NUM_FIELD];
+        num[..member.number.len()].copy_from_slice(member.number.as_bytes());
+        p.extend_from_slice(&num);
+    }
+    Ok(frame(msg_id::CONF_CALL_ADD_REMOVE_USER, token, &p))
+}
+
 /// Which half of a key press `SEND_DTMF` carries, in the CP's own numbering.
 ///
 /// `ImsCall` picks between them: `sendDtmf` sends [`DtmfType::Burst`] and lets
@@ -397,6 +466,50 @@ mod tests {
 
         let conf = build_call_manage(0x0004, CallManageOp::Conference, CALL_ID_ALL);
         assert_eq!(&conf[12..14], &[0x06, 0xff]);
+    }
+
+    #[test]
+    fn conf_call_remove_matches_the_capture() {
+        // The one frame Android sent to drop a member of a two-party
+        // conference, at 407.48 s of the call capture: REMOVE, conference
+        // call id 2, one participant -- leg 1, "18004377950".
+        let f = build_conf_call_add_remove_user(
+            0x03de,
+            ConfCallOp::Remove,
+            2,
+            &[ConfParticipant {
+                call_id: 1,
+                number: "18004377950",
+            }],
+        )
+        .unwrap();
+
+        assert_eq!(&f[2..4], &msg_id::CONF_CALL_ADD_REMOVE_USER.to_le_bytes());
+        assert_eq!(u16::from_le_bytes([f[4], f[5]]), 534);
+        assert_eq!(f.len(), 534);
+        assert_eq!(u16::from_le_bytes([f[6], f[7]]), 0x03de);
+
+        let p = payload_of(&f, false).unwrap();
+        assert_eq!(&p[..4], &[0x01, 0x02, 0x01, 0x00]);
+        assert_eq!(&p[4..8], &11u32.to_le_bytes());
+        assert_eq!(p[8], 1);
+        assert_eq!(&p[9..20], b"18004377950");
+        // The number field is fixed at 513 bytes and zero-padded, so the
+        // record -- and the payload -- end where the capture's did.
+        assert!(p[20..].iter().all(|&b| b == 0));
+        assert_eq!(p.len(), 4 + 4 + 1 + NUM_FIELD);
+    }
+
+    #[test]
+    fn conf_call_change_needs_a_participant() {
+        assert!(build_conf_call_add_remove_user(1, ConfCallOp::Remove, 2, &[]).is_err());
+        assert!(build_conf_call_add_remove_user(
+            1,
+            ConfCallOp::Add,
+            2,
+            &[ConfParticipant { call_id: 1, number: "" }],
+        )
+        .is_err());
     }
 
     use super::*;

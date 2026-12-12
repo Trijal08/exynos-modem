@@ -986,6 +986,29 @@ SamsungSitStatus samsung_aims_build_call_manage(uint16_t token,
                                                 size_t *out_len);
 
 /*
+ `CONF_CALL_ADD_REMOVE_USER` (0x0d12) -- add or drop one conference member
+ while leaving the conference up for everybody else.
+
+ `op` is 0 add, 1 remove. `conf_call_id` is the *conference's* call id, and
+ the member is named by both its own call id and its number, because the
+ vendor layout carries both.
+
+ This is how a member is hung up one at a time. `samsung_aims_build_hangup`
+ aimed at a swallowed leg is dropped by the CP without an answer, and aimed
+ at the conference it ends the whole call.
+
+ Only one participant per frame: that is all the captured dialler ever sent,
+ and the count field is written accordingly.
+ */
+SamsungSitStatus samsung_aims_build_conf_call_add_remove_user(uint16_t token,
+                                                              uint8_t op,
+                                                              uint8_t conf_call_id,
+                                                              uint8_t member_call_id,
+                                                              const char *member_number,
+                                                              uint8_t **out,
+                                                              size_t *out_len);
+
+/*
  `SEND_DTMF` (0x0d0a) -- press or release a DTMF key on an established call.
 
  `kind` is 0 for one self-timed tone, 1 for key down and 2 for key up.
