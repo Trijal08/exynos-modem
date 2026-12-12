@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[package]
+name = "samsung-carrier-db"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "Selects a carrier manifest for a SIM out of the vendor's cfg.db"
+
+[dependencies]
+# Linked from the system, as in samsung-ims-config: the alternative is shipping
+# a second copy of SQLite in the same library.
+rusqlite = "0.32"
+
+[dev-dependencies]
+tempfile = "3"

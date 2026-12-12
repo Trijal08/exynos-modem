@@ -6,5 +6,8 @@ includedir=${prefix}/include
 Name: samsung-sit-ffi
 Description: C ABI for the samsung-sit SIT (Exynos RIL) wire codec
 Version: @version@
+# The IMS/APN resolver links SQLite. A shared consumer gets it transitively; a
+# static one links this archive directly and needs it named here.
+Requires.private: sqlite3
 Libs: -L${libdir} -lsamsung_sit_ffi
 Cflags: -I${includedir}

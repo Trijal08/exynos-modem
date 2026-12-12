@@ -29,10 +29,14 @@ use samsung_sit::SitError;
 
 mod aims;
 mod builders;
+mod carrier_db;
+mod ims_config;
 mod parsers;
 mod structs;
 
 pub use aims::*;
+pub use carrier_db::*;
+pub use ims_config::*;
 pub use structs::*;
 
 /// SIM-slot table dimensions, surfaced to C for the fixed-size arrays in
@@ -219,10 +223,16 @@ thread_local! {
 /// Record `e`'s full message for [`samsung_sit_last_error_message`] and map it
 /// to a status code.
 pub(crate) fn status_from_err(e: &SitError) -> SamsungSitStatus {
-    let msg = CString::new(e.to_string())
-        .unwrap_or_else(|_| CString::new("malformed SIT error").expect("no interior NUL"));
-    LAST_ERROR.with(|c| *c.borrow_mut() = Some(msg));
+    set_last_error(e.to_string());
     SamsungSitStatus::from(e)
+}
+
+/// Record a message for [`samsung_sit_last_error_message`], for the callers
+/// whose errors are not the codec's own.
+pub(crate) fn set_last_error(message: String) {
+    let msg = CString::new(message)
+        .unwrap_or_else(|_| CString::new("malformed error message").expect("no interior NUL"));
+    LAST_ERROR.with(|c| *c.borrow_mut() = Some(msg));
 }
 
 /// The full text of the last codec error on this thread, or null if none. The

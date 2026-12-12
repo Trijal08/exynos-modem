@@ -122,6 +122,11 @@
 #define AIMS_MAX_DISPLAY_NAME 130
 
 /*
+ SHA1, in bytes, as the CP is given it.
+ */
+#define SAMSUNG_CARRIER_SHA1_LEN 20
+
+/*
  Stands in for an absent cause; no 3GPP cause uses it, and it keeps the
  "absent" case out of the valid 0..=255 range.
  */
@@ -230,6 +235,24 @@ typedef enum {
     SAMSUNG_SIT_VOPS_SUPPORT_UNSUPPORTED = 1,
     SAMSUNG_SIT_VOPS_SUPPORT_SUPPORTED = 2,
 } SamsungSitVopsSupport;
+
+/*
+ The manifest a SIM resolved to. Opaque: it owns its strings. Freed with
+ [`samsung_carrier_config_free`].
+ */
+typedef struct SamsungCarrierConfig SamsungCarrierConfig;
+
+/*
+ A resolved APN list. Opaque for the same reason as [`SamsungImsConfig`].
+ Freed with [`samsung_ims_apn_list_free`].
+ */
+typedef struct SamsungImsApnList SamsungImsApnList;
+
+/*
+ A resolved configuration. Opaque: it owns the strings and blobs the entries
+ point at. Freed with [`samsung_ims_config_free`].
+ */
+typedef struct SamsungImsConfig SamsungImsConfig;
 
 /*
  One hidden-menu configuration entry.
@@ -398,6 +421,68 @@ typedef struct {
     uint8_t lte;
     uint8_t nr;
 } SamsungSitNetworkGenerations;
+
+/*
+ The SIM's identity, as the vendor resolvers match on it -- this one and
+ the IMS one next door, which ignores the privilege access rule.
+
+ The discriminators matter: several carriers share an MCCMNC and are told
+ apart only by SPN, GID or an IMSI prefix. Every field is a NUL-terminated
+ UTF-8 string, or null when the SIM does not carry it.
+ */
+typedef struct {
+    const char *imsi;
+    const char *iccid;
+    const char *mccmnc;
+    const char *spn;
+    const char *gid1;
+    const char *gid2;
+    const char *privilege_access_rule;
+} SamsungCarrierIdentity;
+
+/*
+ The device half of the SIP User-Agent. The carrier owns the template's
+ shape; these fill its placeholders.
+
+ Every field is a NUL-terminated UTF-8 string, or null for an empty one.
+ */
+typedef struct {
+    const char *manufacturer;
+    const char *model;
+    /*
+     Operating system as the User-Agent names it, plus its version.
+     */
+    const char *os_name;
+    const char *os_version;
+    /*
+     Build/software identifier.
+     */
+    const char *software_version;
+} SamsungImsDeviceIdentity;
+
+/*
+ One APN, in the CP's own numbering -- the database build has already done
+ the conversion from Android's enums.
+ */
+typedef struct {
+    /*
+     The vendor's label, for logging. Never null.
+     */
+    const char *name;
+    const char *apn;
+    /*
+     Type bitmask, Android's `ApnSetting` encoding.
+     */
+    uint32_t types;
+    /*
+     `1 << (radio tech - 1)`, Android's framework encoding. Zero is not
+     "any": it declares a profile valid on no radio technology, and the IMS
+     PDN is then refused with MATCH_ALL_RULE_NOT_ALLOWED (2253).
+     */
+    uint32_t bearers;
+    uint8_t protocol;
+    uint8_t roaming;
+} SamsungImsApn;
 
 /*
  The CP's version block. Every field is a NUL-terminated string, empty when
@@ -958,6 +1043,21 @@ SamsungSitStatus samsung_sit_build_set_data_profile(uint16_t token,
                                                     uint8_t **out,
                                                     size_t *out_len);
 
+/*
+ `SET_DATA_PROFILE` with the carrier's roaming protocol named separately;
+ see `build_set_data_profile_roaming`. The older symbol above copies the home
+ protocol and is kept so nothing that links against it has to change.
+ */
+SamsungSitStatus samsung_sit_build_set_data_profile_roaming(uint16_t token,
+                                                            const char *apn,
+                                                            SamsungSitPdpType pdp,
+                                                            SamsungSitPdpType roaming_pdp,
+                                                            uint32_t apn_types,
+                                                            uint32_t bearers,
+                                                            const SamsungSitApnAuth *auth,
+                                                            uint8_t **out,
+                                                            size_t *out_len);
+
 SamsungSitStatus samsung_sit_build_set_initial_attach_apn(uint16_t token,
                                                           const char *apn,
                                                           SamsungSitPdpType pdp,
@@ -1084,6 +1184,9 @@ SamsungSitStatus samsung_sit_build_device_info(uint16_t token,
 /*
  As `samsung_sit_build_device_info`, plus the fourth 32-byte field of 0x0922
  (a vendor software-version string; stock komodo sends `17`).
+
+ A separate entry point rather than a signature change, so that an older
+ ModemManager keeps linking against the same library.
  */
 SamsungSitStatus samsung_sit_build_device_info_sw(uint16_t token,
                                                   const char *model,
@@ -1207,8 +1310,8 @@ SamsungSitStatus samsung_sit_build_get_facility_lock(uint16_t token,
                                                      size_t *out_len);
 
 /*
- As `samsung_sit_build_get_facility_lock`, naming the application via its AID
- (`aid_len` 0 keeps the old all-zero field).
+ As `samsung_sit_build_get_facility_lock`, naming the application via its
+ AID (`aid_len` 0 keeps the old all-zero field).
  */
 SamsungSitStatus samsung_sit_build_get_facility_lock_aid(uint16_t token,
                                                          uint8_t facility,
@@ -1274,6 +1377,157 @@ SamsungSitStatus samsung_sit_build_sim_io(uint16_t token,
                                           size_t aid_len,
                                           uint8_t **out,
                                           size_t *out_len);
+
+/*
+ Resolve the carrier manifest for `identity` out of the `cfg.db` at
+ `database_path`.
+
+ The manifest file must be packaged beside the database: a name the CP
+ cannot then be given is not a successful resolution, and the status says
+ so rather than handing back a config that cannot be used.
+
+ On `Ok` the handle is written to `out` and must be freed with
+ [`samsung_carrier_config_free`]; on anything else `out` is untouched and
+ `samsung_sit_last_error_message` says why.
+
+ # Safety
+ `database_path` must be a NUL-terminated UTF-8 string, `out` writable.
+ */
+SamsungSitStatus samsung_carrier_config_resolve(const char *database_path,
+                                                const SamsungCarrierIdentity *identity,
+                                                SamsungCarrierConfig **out);
+
+/*
+ The vendor's own carrier id.
+
+ # Safety
+ `config` must come from [`samsung_carrier_config_resolve`] and not yet be freed.
+ */
+uint32_t samsung_carrier_config_id(const SamsungCarrierConfig *config);
+
+/*
+ The carrier's name, for logging. Owned by `config`.
+
+ # Safety
+ As [`samsung_carrier_config_id`].
+ */
+const char *samsung_carrier_config_name(const SamsungCarrierConfig *config);
+
+/*
+ The manifest's SHA1 as lowercase hex -- the manifest file's own name.
+ Owned by `config`.
+
+ # Safety
+ As [`samsung_carrier_config_id`].
+ */
+const char *samsung_carrier_config_sha1(const SamsungCarrierConfig *config);
+
+/*
+ The same SHA1 in bytes, which is the form the CP is given it in.
+ [`SAMSUNG_CARRIER_SHA1_LEN`] of them, owned by `config`.
+
+ # Safety
+ As [`samsung_carrier_config_id`].
+ */
+const uint8_t *samsung_carrier_config_sha1_bytes(const SamsungCarrierConfig *config);
+
+/*
+ Where the manifest is on disk. Owned by `config`.
+
+ # Safety
+ As [`samsung_carrier_config_id`].
+ */
+const char *samsung_carrier_config_path(const SamsungCarrierConfig *config);
+
+/*
+ # Safety
+ `config` must come from [`samsung_carrier_config_resolve`], and be freed once.
+ */
+void samsung_carrier_config_free(SamsungCarrierConfig *config);
+
+/*
+ Resolve the IMS configuration in `database_path` for `identity`, with
+ `device` substituted into the carrier's User-Agent template.
+
+ An unknown or absent SIM identity is not an error -- the database's
+ carrier-neutral layer is returned instead. A database that cannot be read,
+ or that has no default record either, is: the alternative is registering
+ with another carrier's timers.
+
+ On `Ok` the handle is written to `out` and must be freed with
+ [`samsung_ims_config_free`]; on anything else `out` is untouched and
+ `samsung_sit_last_error_message` says why.
+
+ # Safety
+ `database_path` must be a NUL-terminated UTF-8 string, `out` writable.
+ */
+SamsungSitStatus samsung_ims_config_resolve(const char *database_path,
+                                            const SamsungImsDeviceIdentity *device,
+                                            const SamsungCarrierIdentity *identity,
+                                            SamsungImsConfig **out);
+
+/*
+ The entries, in the order they should reach the CP. Owned by `config` and
+ valid until it is freed. Null with `*out_n_entries` zero if `config` is null.
+
+ # Safety
+ `config` must come from [`samsung_ims_config_resolve`] and not yet be freed.
+ */
+const SamsungAimsConfigEntry *samsung_ims_config_entries(const SamsungImsConfig *config,
+                                                         size_t *out_n_entries);
+
+/*
+ Which carrier's overrides were applied, for logging. "default" if none.
+
+ # Safety
+ As [`samsung_ims_config_entries`].
+ */
+const char *samsung_ims_config_carrier(const SamsungImsConfig *config);
+
+/*
+ The assembled User-Agent. Worth logging on its own: it is the one value a
+ network is known to reject a registration over.
+
+ # Safety
+ As [`samsung_ims_config_entries`].
+ */
+const char *samsung_ims_config_user_agent(const SamsungImsConfig *config);
+
+/*
+ # Safety
+ `config` must come from [`samsung_ims_config_resolve`], and be freed once.
+ */
+void samsung_ims_config_free(SamsungImsConfig *config);
+
+/*
+ Resolve the carrier's APN list, in the vendor's own order, which is the
+ order it should reach the CP in.
+
+ Unlike the settings there is no default to fall back on: the carrier-neutral
+ layer has no APNs of its own, and registering another carrier's would be
+ worse than registering none. A SIM that resolves to no carrier therefore
+ yields an empty list, not an error.
+
+ # Safety
+ `database_path` must be a NUL-terminated UTF-8 string, `out` writable.
+ */
+SamsungSitStatus samsung_ims_apns_resolve(const char *database_path,
+                                          const SamsungCarrierIdentity *identity,
+                                          SamsungImsApnList **out);
+
+/*
+ The APNs. Owned by `list` and valid until it is freed.
+
+ # Safety
+ `list` must come from [`samsung_ims_apns_resolve`] and not yet be freed.
+ */
+const SamsungImsApn *samsung_ims_apn_list_peek(const SamsungImsApnList *list, size_t *out_n_apns);
+
+/*
+ # Safety
+ `list` must come from [`samsung_ims_apns_resolve`], and be freed once.
+ */
+void samsung_ims_apn_list_free(SamsungImsApnList *list);
 
 /*
  Parse a `GET_RC_NETWORK_TYPE` (0x0718) response: the generations the modem

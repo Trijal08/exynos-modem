@@ -21,6 +21,11 @@ crate-type = ["lib", "cdylib", "staticlib"]
 samsung-sit = { path = "../samsung-sit" }
 # The AIMS codec shares this shim rather than getting a second one; see src/aims.rs.
 samsung-aims = { path = "../samsung-aims" }
+# The vendor's IMS/APN database. It brings SQLite in, which is why a static
+# consumer of this library needs -lsqlite3 too; samsung-sit-ffi.pc says so.
+samsung-ims-config = { path = "../samsung-ims-config" }
+# The vendor's carrier-manifest database. Same SQLite note as above.
+samsung-carrier-db = { path = "../samsung-carrier-db" }
 
 [build-dependencies]
 # Generates include/samsung_sit_ffi.h from the #[repr(C)] types (see build.rs).

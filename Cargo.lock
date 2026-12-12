@@ -1126,6 +1126,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "samsung-carrier-db"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "tempfile",
+]
+
+[[package]]
+name = "samsung-ims-config"
+version = "0.1.0"
+dependencies = [
+ "rusqlite",
+ "samsung-aims",
+ "tempfile",
+]
+
+[[package]]
 name = "samsung-sit"
 version = "0.1.0"
 dependencies = [
@@ -1138,6 +1155,8 @@ version = "0.1.0"
 dependencies = [
  "cbindgen",
  "samsung-aims",
+ "samsung-carrier-db",
+ "samsung-ims-config",
  "samsung-sit",
 ]
 

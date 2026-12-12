@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+[package]
+name = "samsung-ims-config"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-or-later"
+repository = "ssh://git@git.deusch.me:222/pixel-mainline/exynos-modem.git"
+description = "Resolves the CP's IMS configuration for a SIM out of the vendor's own data"
+
+# This one *does* run on the device, unlike carrier-settings, which builds the
+# database offline and bundles SQLite for the build host. Here SQLite is linked
+# from the system, because the alternative is shipping a second copy of it.
+[dependencies]
+rusqlite = "0.32"
+samsung-aims = { path = "../samsung-aims" }
+
+[dev-dependencies]
+tempfile = "3"
