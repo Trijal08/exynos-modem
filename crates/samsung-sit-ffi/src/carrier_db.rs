@@ -31,6 +31,13 @@ pub struct SamsungCarrierIdentity {
     pub gid1: *const c_char,
     pub gid2: *const c_char,
     pub privilege_access_rule: *const c_char,
+    /// Non-zero when the card carries an ISIM application
+    /// (AID `A000000087 1004`). Only the IMS resolver reads it: stock sends
+    /// the IMS home domain for a card that has one and not otherwise.
+    pub has_isim: u8,
+    /// EF_DOMAIN as the ISIM states it, or null when the card did not answer
+    /// it; the resolver then derives the 3GPP default form.
+    pub isim_domain: *const c_char,
 }
 
 /// The manifest a SIM resolved to. Opaque: it owns its strings. Freed with

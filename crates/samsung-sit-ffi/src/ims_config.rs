@@ -124,6 +124,8 @@ unsafe fn identity_from(i: *const SamsungCarrierIdentity) -> Result<cfg::Carrier
         gid1: opt(i.gid1)?,
         gid2: opt(i.gid2)?,
         iccid: opt(i.iccid)?,
+        has_isim: i.has_isim != 0,
+        isim_domain: opt(i.isim_domain)?,
         // The privilege access rule picks a carrier *manifest*; the IMS
         // settings are not keyed on it.
     })

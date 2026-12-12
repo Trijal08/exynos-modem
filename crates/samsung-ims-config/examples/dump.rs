@@ -12,6 +12,7 @@ fn main() {
         imsi: arg(3),
         gid1: arg(4),
         spn: arg(5),
+        has_isim: arg(6) == "isim",
         ..Default::default()
     };
     let dev = DeviceIdentity {

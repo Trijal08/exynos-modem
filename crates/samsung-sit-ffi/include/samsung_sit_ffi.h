@@ -438,6 +438,17 @@ typedef struct {
     const char *gid1;
     const char *gid2;
     const char *privilege_access_rule;
+    /*
+     Non-zero when the card carries an ISIM application
+     (AID `A000000087 1004`). Only the IMS resolver reads it: stock sends
+     the IMS home domain for a card that has one and not otherwise.
+     */
+    uint8_t has_isim;
+    /*
+     EF_DOMAIN as the ISIM states it, or null when the card did not answer
+     it; the resolver then derives the 3GPP default form.
+     */
+    const char *isim_domain;
 } SamsungCarrierIdentity;
 
 /*
