@@ -386,6 +386,14 @@ typedef struct {
     uint8_t end_cause;
     uint16_t media_direction;
     char connected_number[AIMS_MAX_NUMBER];
+    /*
+     Non-zero once this call is a conference, or a leg merged into one.
+     */
+    uint8_t multiparty;
+    /*
+     Parties in the conference; zero unless `multiparty`.
+     */
+    uint8_t user_count;
 } SamsungAimsCallStatus;
 
 /*

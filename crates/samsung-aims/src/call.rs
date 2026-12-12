@@ -269,6 +269,12 @@ pub struct CallStatus {
     /// The far end as finally connected, when the CP reports it separately from
     /// the dialled number.
     pub connected_number: String,
+    /// Set once this call is a conference, or a leg merged into one. The CP
+    /// makes a pseudo-call of its own for the conference and reports the legs
+    /// as held; see the plugin's call-list reporting.
+    pub multiparty: bool,
+    /// How many parties the conference has. Zero unless `multiparty`.
+    pub user_count: u8,
 }
 
 /// Parse `CALL_STATUS` (0x0d04).
@@ -298,6 +304,8 @@ pub fn parse_call_status(f: &[u8]) -> Result<CallStatus, SitError> {
         call_type,
         call_id,
         state,
+        multiparty,
+        user_count,
         state_reason,
         end_cause,
         media_direction,

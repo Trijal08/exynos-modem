@@ -120,6 +120,10 @@ pub struct SamsungAimsCallStatus {
     pub end_cause: u8,
     pub media_direction: u16,
     pub connected_number: [c_char; AIMS_MAX_NUMBER],
+    /// Non-zero once this call is a conference, or a leg merged into one.
+    pub multiparty: u8,
+    /// Parties in the conference; zero unless `multiparty`.
+    pub user_count: u8,
 }
 
 /// A set of frames a single logical request became. Freed with
@@ -624,6 +628,8 @@ pub unsafe extern "C" fn samsung_aims_parse_call_status(
             o.end_cause = s.end_cause;
             o.media_direction = s.media_direction;
             copy_cstr(&mut o.connected_number, &s.connected_number);
+            o.multiparty = u8::from(s.multiparty);
+            o.user_count = s.user_count;
             SamsungSitStatus::Ok
         }
         Err(e) => status_from_err(&e),
