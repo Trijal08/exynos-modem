@@ -133,6 +133,9 @@ fn run() -> Result<(), String> {
                     settings: Default::default(),
                     apns: Vec::new(),
                 })),
+                // The fallback layer has no APNs of its own: an unrecognised
+                // SIM has no carrier APN list to register either.
+                Vec::new(),
             )];
             let mut entries = std::fs::read_dir(&dir)
                 .map_err(|e| format!("{}: {e}", dir.display()))?
@@ -147,13 +150,20 @@ fn run() -> Result<(), String> {
             for name in entries {
                 let c = read(&dir, &name)?;
                 let merged = db::merge(&aosp, &defaults, &c);
-                carriers.push((c.canonical_name.clone(), c.version, db::rows_for(&merged)));
+                carriers.push((
+                    c.canonical_name.clone(),
+                    c.version,
+                    db::rows_for(&merged),
+                    db::apn_rows(&c.apns),
+                ));
             }
-            let total: usize = carriers.iter().map(|(_, _, r)| r.len()).sum();
+            let total: usize = carriers.iter().map(|(_, _, r, _)| r.len()).sum();
+            let apns: usize = carriers.iter().map(|(_, _, _, a)| a.len()).sum();
             eprintln!(
-                "# {} carriers, {} settings, {} identities -> {out}",
+                "# {} carriers, {} settings, {} APNs, {} identities -> {out}",
                 carriers.len(),
                 total,
+                apns,
                 index.entries.len()
             );
             db::write(std::path::Path::new(&out), &carriers, &index)
