@@ -1067,6 +1067,18 @@ SamsungSitStatus samsung_sit_build_device_info(uint16_t token,
                                                size_t *out_len);
 
 /*
+ As `samsung_sit_build_device_info`, plus the fourth 32-byte field of 0x0922
+ (a vendor software-version string; stock komodo sends `17`).
+ */
+SamsungSitStatus samsung_sit_build_device_info_sw(uint16_t token,
+                                                  const char *model,
+                                                  const char *build,
+                                                  const char *codename,
+                                                  const char *sw_version,
+                                                  uint8_t **out,
+                                                  size_t *out_len);
+
+/*
  `sha1` must point to [`sit::SHA1_LEN`] (20) bytes.
  */
 SamsungSitStatus samsung_sit_build_carrier_manifest(uint16_t token,
