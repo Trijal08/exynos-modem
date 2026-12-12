@@ -45,6 +45,8 @@ const DEFAULT_OEM_DEV: &str = "/dev/umts_oem1";
 const DEFAULT_RADIOEXT_DEV: &str = "/dev/umts_oem0";
 const DEFAULT_GIPC_DEV: &str = "/dev/umts_oem3";
 const DEFAULT_UECAP_DIR: &str = "/vendor/firmware/uecapconfig";
+/// Where the CP's property reads are answered from; see `oem::Oem::property`.
+const DEFAULT_PROPERTY_DIR: &str = "/run/exynos-modem/properties";
 
 /// A per-channel device selection: the built-in default, an explicit path, or
 /// disabled (`none`).
@@ -83,6 +85,7 @@ struct Config {
     radioext: Dev,
     gipc: Dev,
     uecap_dir: PathBuf,
+    prop_dir: PathBuf,
     verbose: bool,
 }
 
@@ -100,6 +103,9 @@ CP and serves rfs + oem on their default nodes.
       --oem-radioext-dev PATH  radioext/coex node   (default /dev/umts_oem0)
       --oem-gipc-dev PATH      GEMS GIPC node       (default /dev/umts_oem3)
       --uecap-dir PATH    UE-cap config directory   (default /vendor/firmware/uecapconfig)
+      --property-dir PATH  directory of files answering the CP's property
+                          reads, one per property name
+                          (default /run/exynos-modem/properties)
       --state-dir PATH    where the modem's own files are kept, preferred over
                           the read-only vendor partitions (default /var/lib/exynos-modem)
   -h, --help              show this help
@@ -119,6 +125,7 @@ fn parse_args() -> Config {
         radioext: Dev::Default,
         gipc: Dev::Default,
         uecap_dir: PathBuf::from(DEFAULT_UECAP_DIR),
+        prop_dir: PathBuf::from(DEFAULT_PROPERTY_DIR),
         verbose: false,
     };
     let mut parser = lexopt::Parser::from_env();
@@ -163,6 +170,7 @@ fn parse_args() -> Config {
             Long("oem-radioext-dev") => parser.value().map(|v| cfg.radioext = parse_dev(v)),
             Long("oem-gipc-dev") => parser.value().map(|v| cfg.gipc = parse_dev(v)),
             Long("uecap-dir") => parser.value().map(|v| cfg.uecap_dir = PathBuf::from(v)),
+            Long("property-dir") => parser.value().map(|v| cfg.prop_dir = PathBuf::from(v)),
             Long("state-dir") => parser.value().map(|v| cfg.state_dir = PathBuf::from(v)),
             _ => Err(arg.unexpected()),
         };
@@ -188,8 +196,9 @@ fn main() {
     if let Some(dev) = cfg.oem.resolve(DEFAULT_OEM_DEV) {
         let sd = state_dir.clone();
         let ud = uecap_dir.clone();
+        let pd = cfg.prop_dir.clone();
         handles.push(thread::spawn(move || {
-            oem::run(&dev, ud, sd, verbose)
+            oem::run(&dev, ud, pd, sd, verbose)
         }));
     }
     if let Some(dev) = cfg.gipc.resolve(DEFAULT_GIPC_DEV) {
