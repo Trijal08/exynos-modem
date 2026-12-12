@@ -833,6 +833,20 @@ SamsungSitStatus samsung_aims_build_hangup(uint16_t token,
                                            size_t *out_len);
 
 /*
+ `SEND_DTMF` (0x0d0a) -- press or release a DTMF key on an established call.
+
+ `kind` is 0 for one self-timed tone, 1 for key down and 2 for key up.
+ `digit` is the key's ASCII character, not its value: pass `'2'`, not 2.
+ Both are rejected rather than guessed at when out of range.
+ */
+SamsungSitStatus samsung_aims_build_send_dtmf(uint16_t token,
+                                              uint8_t call_id,
+                                              uint8_t kind,
+                                              uint8_t digit,
+                                              uint8_t **out,
+                                              size_t *out_len);
+
+/*
  `MEDIA_STATE_IND` (0x0d30) -- tell the CP what a call's media is doing.
 
  An indication, not a request: the CP sends no response, and it dispatches
