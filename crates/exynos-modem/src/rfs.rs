@@ -59,6 +59,13 @@ fn nv_name(fid: u32) -> Option<&'static str> {
     }
 }
 
+/// Where a re-rooted carrier config may live, most specific first: the path the
+/// firmware package installs to, then a bare staging directory.
+const CC_ROOTS: &[&str] = &[
+    "/lib/firmware/google/s5400/carrierconfig",
+    "/carrierconfig",
+];
+
 /// Resolve + open an OPEN(path) request read-only, honouring the whitelist.
 fn open_path(path: &str) -> Option<File> {
     if !path.contains("carrierconfig") && !path.contains("confpack") {
@@ -68,11 +75,17 @@ fn open_path(path: &str) -> Option<File> {
     if let Ok(f) = File::open(path) {
         return Some(f);
     }
-    // Fallback: carrier config staged at /carrierconfig instead of the vendor
-    // path the modem names.
+    // The CP asks for whatever path the AP named in CARRIER_CONFIG_MANIFEST, so
+    // the open above is the normal case. A CP that instead fell back to the
+    // built-in Android location is re-rooted: there is no /vendor on a mainline
+    // rootfs, and refusing it would leave the CP with no carrier policy at all.
     const CCPATH: &str = "/vendor/firmware/carrierconfig";
     if let Some(rest) = path.strip_prefix(CCPATH) {
-        return File::open(format!("/carrierconfig{}", rest)).ok();
+        for root in CC_ROOTS {
+            if let Ok(f) = File::open(format!("{}{}", root, rest)) {
+                return Some(f);
+            }
+        }
     }
     None
 }
@@ -232,10 +245,11 @@ impl Rfs {
                     },
                 );
                 eprintln!(
-                    "rfs: OPEN fid={} size={} {}",
+                    "rfs: OPEN fid={} size={} {} {}",
                     fid,
                     size,
-                    if served { "(served)" } else { "(NOT FOUND)" }
+                    if served { "(served)" } else { "(NOT FOUND)" },
+                    path
                 );
                 self.op_status(token, fid, size as u32);
             }
@@ -293,17 +307,44 @@ impl Rfs {
                 } else if iotype == IO_WRITE {
                     // Into a .part; RFS_CLOSE renames it over our copy, so an
                     // interrupted write is never served back to the CP.
+                    //
+                    // Seeded with the image we would serve, because the CP
+                    // writes the region it changed and not a whole file: it
+                    // sends the first 99 KiB of a 512 KiB nv_normal, at offset
+                    // 0, and the rest of the image has to survive. Truncating
+                    // here produced a 99 KiB file that is not a valid NV image
+                    // at all -- same header, missing four fifths of its body --
+                    // so nothing the CP ever wrote could be given back to it.
                     let part = nv_name(fid).and_then(|n| self.store.part(Kind::Efs, n).ok());
+                    if let (Some(p), Some(name)) = (part.as_ref(), nv_name(fid)) {
+                        match self.store.read_path(Kind::Efs, name) {
+                            Some(src) => {
+                                if let Err(e) = std::fs::copy(&src, p) {
+                                    eprintln!(
+                                        "rfs: cannot seed the write sink from {}: {}",
+                                        src.display(),
+                                        e
+                                    );
+                                }
+                            }
+                            // No image to preserve: a first write lands on its
+                            // own, which is what the old behaviour always did.
+                            None => {}
+                        }
+                    }
                     let sink = part.as_ref().and_then(|p| {
-                        OpenOptions::new()
-                            .write(true)
-                            .create(true)
-                            .truncate(true)
-                            .open(p)
-                            .ok()
+                        OpenOptions::new().write(true).create(true).open(p).ok()
                     });
-                    if sink.is_none() {
-                        eprintln!("rfs: cannot open a write sink for fid={}", fid);
+                    match sink.as_ref() {
+                        // The CP names the offset it is writing at; honour it.
+                        Some(f) => {
+                            use std::io::Seek;
+                            let mut f = f;
+                            if let Err(e) = (&mut f).seek(std::io::SeekFrom::Start(off as u64)) {
+                                eprintln!("rfs: cannot seek the write sink to {}: {}", off, e);
+                            }
+                        }
+                        None => eprintln!("rfs: cannot open a write sink for fid={}", fid),
                     }
                     let e = self.files.get_mut(&fid).unwrap();
                     e.wfd = sink;
@@ -422,8 +463,30 @@ fn poll_in(fd: std::os::unix::io::RawFd, ms: i32) -> i32 {
 }
 
 /// Serve the RFS port forever, reopening on error (fresh CP => fresh fid table).
+/// Serve the RFS port -- in practice, stand by on it.
+///
+/// The kernel driver answers RFS itself: the `S5XXX_CH_RFS` arm of its rx path
+/// hands every frame that fits one ring slot to its own in-kernel server and
+/// sets `port = NULL`, so only an oversized frame ever reaches user space, and
+/// none has been seen. An idle server here is therefore the normal state and
+/// not a fault.
+///
+/// It is kept whole rather than deleted for two reasons. The in-kernel server
+/// cannot implement the write half at all -- drivers do not write files, so the
+/// CP's NV writes are acked and dropped today -- and a mainline driver wants
+/// this protocol in user space regardless: carrier config is a rootfs tree the
+/// kernel's own documentation says only user space can know is ready
+/// (`Documentation/driver-api/firmware/direct-fs-lookup.rst`). When the driver
+/// stops answering, this is what answers.
+///
+/// Until then it says so at startup. Claiming to serve reads like the carrier
+/// config is arriving here, which cost a long day of debugging exactly once.
 pub fn run(dev: &Path, state_dir: PathBuf, verbose: bool) {
-    eprintln!("rfs: serving on {}", dev.display());
+    eprintln!(
+        "rfs: standing by on {} (the kernel driver answers RFS; only frames too \
+         large for one ring slot reach here)",
+        dev.display()
+    );
     loop {
         match OpenOptions::new().read(true).write(true).open(dev) {
             Ok(f) => serve(Rfs::new(f, Store::new(state_dir.clone()), verbose)),

@@ -65,11 +65,17 @@ impl Kind {
     }
 
     /// The read-only vendor directory holding the factory original, if any.
-    fn vendor(self) -> Option<&'static str> {
+    /// Where the pristine copy lives when we have never written one, most
+    /// specific first. The firmware package's directory is on the list because
+    /// it is what the driver streams into the CP at a cold boot: seeding a
+    /// partial write from it is what keeps the CP's own updates a valid image
+    /// rather than a truncated one. The Android mount points are kept for a
+    /// rootfs that has them.
+    fn vendor(self) -> &'static [&'static str] {
         match self {
-            Kind::Efs => Some("/mnt/vendor/efs"),
-            Kind::Replay => Some("/mnt/vendor/modem_userdata/replay"),
-            _ => None,
+            Kind::Efs => &["/mnt/vendor/efs", "/lib/firmware/google/s5400/efs"],
+            Kind::Replay => &["/mnt/vendor/modem_userdata/replay"],
+            _ => &[],
         }
     }
 }
@@ -102,8 +108,10 @@ impl Store {
         if own.is_file() {
             return Some(own);
         }
-        let vendor = Path::new(kind.vendor()?).join(name);
-        vendor.is_file().then_some(vendor)
+        kind.vendor()
+            .iter()
+            .map(|root| Path::new(root).join(name))
+            .find(|p| p.is_file())
     }
 
     /// True if the path we would serve is the read-only vendor original --
