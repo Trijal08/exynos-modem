@@ -8,6 +8,9 @@
 //! of the modem or the carrier, and the identifier for a category moves
 //! between regions: Brazil puts the monthly test where the default table
 //! has the exercise channel.
+//!
+//! Generated from a634487
+//! Re-check with `tools/gen-cbs-channels.py --check <res> src/cbs_channels.rs`.
 
 use crate::cell_broadcast::CbsCategory::{self, *};
 
