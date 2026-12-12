@@ -31,6 +31,8 @@ mod detail;
 mod gipc;
 mod oem;
 mod pb;
+mod android_replay;
+mod oem_ml;
 mod radioext;
 mod rfs;
 mod store;
@@ -43,6 +45,7 @@ const DEFAULT_BOOT_DEV: &str = "/dev/umts_boot0";
 const DEFAULT_RFS_DEV: &str = "/dev/umts_rfs0";
 const DEFAULT_OEM_DEV: &str = "/dev/umts_oem1";
 const DEFAULT_RADIOEXT_DEV: &str = "/dev/umts_oem0";
+const DEFAULT_OEM_ML_DEV: &str = "/dev/umts_oem2";
 const DEFAULT_GIPC_DEV: &str = "/dev/umts_oem3";
 const DEFAULT_UECAP_DIR: &str = "/vendor/firmware/uecapconfig";
 /// Where the CP's property reads are answered from; see `oem::Oem::property`.
@@ -83,6 +86,7 @@ struct Config {
     rfs: Dev,
     oem: Dev,
     radioext: Dev,
+    oem_ml: Dev,
     gipc: Dev,
     uecap_dir: PathBuf,
     prop_dir: PathBuf,
@@ -101,6 +105,7 @@ CP and serves rfs + oem on their default nodes.
       --rfs-dev PATH      RFS file channel node     (default /dev/umts_rfs0)
       --oem-gems-dev PATH oem/GEMS node             (default /dev/umts_oem1)
       --oem-radioext-dev PATH  radioext/coex node   (default /dev/umts_oem0)
+      --oem-ml-dev PATH        modem-ML node        (default /dev/umts_oem2)
       --oem-gipc-dev PATH      GEMS GIPC node       (default /dev/umts_oem3)
       --uecap-dir PATH    UE-cap config directory   (default /vendor/firmware/uecapconfig)
       --property-dir PATH  directory of files answering the CP's property
@@ -123,6 +128,7 @@ fn parse_args() -> Config {
         rfs: Dev::Default,
         oem: Dev::Default,
         radioext: Dev::Default,
+        oem_ml: Dev::Default,
         gipc: Dev::Default,
         uecap_dir: PathBuf::from(DEFAULT_UECAP_DIR),
         prop_dir: PathBuf::from(DEFAULT_PROPERTY_DIR),
@@ -168,6 +174,7 @@ fn parse_args() -> Config {
             Long("rfs-dev") => parser.value().map(|v| cfg.rfs = parse_dev(v)),
             Long("oem-gems-dev") => parser.value().map(|v| cfg.oem = parse_dev(v)),
             Long("oem-radioext-dev") => parser.value().map(|v| cfg.radioext = parse_dev(v)),
+            Long("oem-ml-dev") => parser.value().map(|v| cfg.oem_ml = parse_dev(v)),
             Long("oem-gipc-dev") => parser.value().map(|v| cfg.gipc = parse_dev(v)),
             Long("uecap-dir") => parser.value().map(|v| cfg.uecap_dir = PathBuf::from(v)),
             Long("property-dir") => parser.value().map(|v| cfg.prop_dir = PathBuf::from(v)),
@@ -204,6 +211,9 @@ fn main() {
     if let Some(dev) = cfg.gipc.resolve(DEFAULT_GIPC_DEV) {
         let ud = uecap_dir.clone();
         handles.push(thread::spawn(move || gipc::run(&dev, ud, verbose)));
+    }
+    if let Some(dev) = cfg.oem_ml.resolve(DEFAULT_OEM_ML_DEV) {
+        handles.push(thread::spawn(move || oem_ml::run(&dev, verbose)));
     }
     if let Some(dev) = cfg.radioext.resolve(DEFAULT_RADIOEXT_DEV) {
         handles.push(thread::spawn(move || radioext::run(&dev, verbose)));

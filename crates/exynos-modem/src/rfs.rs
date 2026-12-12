@@ -67,6 +67,14 @@ const CC_ROOTS: &[&str] = &[
 ];
 
 /// Resolve + open an OPEN(path) request read-only, honouring the whitelist.
+///
+/// The CP opens whatever directory the AP named in CARRIER_CONFIG_MANIFEST, and
+/// the string the vendor RIL sends is `/vendor/firmware/carrierconfig`, which
+/// does not exist on a mainline rootfs. The mapping lives here rather than in
+/// the AP's configuration: anything under a `carrierconfig/` component is
+/// re-rooted onto [`CC_ROOTS`]. So the plugin keeps advertising the stock path,
+/// the frame stays byte-identical to the vendor RIL's, and this daemon is the
+/// only thing that has to know where the files really are.
 fn open_path(path: &str) -> Option<File> {
     if !path.contains("carrierconfig") && !path.contains("confpack") {
         eprintln!("rfs: reject (not whitelisted): {}", path);
@@ -75,14 +83,13 @@ fn open_path(path: &str) -> Option<File> {
     if let Ok(f) = File::open(path) {
         return Some(f);
     }
-    // The CP asks for whatever path the AP named in CARRIER_CONFIG_MANIFEST, so
-    // the open above is the normal case. A CP that instead fell back to the
-    // built-in Android location is re-rooted: there is no /vendor on a mainline
-    // rootfs, and refusing it would leave the CP with no carrier policy at all.
-    const CCPATH: &str = "/vendor/firmware/carrierconfig";
-    if let Some(rest) = path.strip_prefix(CCPATH) {
+    // Keyed on the component, not a fixed prefix, so it does not matter which
+    // directory was advertised.
+    const MARKER: &str = "carrierconfig/";
+    if let Some(at) = path.rfind(MARKER) {
+        let rest = &path[at + MARKER.len()..];
         for root in CC_ROOTS {
-            if let Ok(f) = File::open(format!("{}{}", root, rest)) {
+            if let Ok(f) = File::open(format!("{}/{}", root, rest)) {
                 return Some(f);
             }
         }
@@ -463,30 +470,20 @@ fn poll_in(fd: std::os::unix::io::RawFd, ms: i32) -> i32 {
 }
 
 /// Serve the RFS port forever, reopening on error (fresh CP => fresh fid table).
-/// Serve the RFS port -- in practice, stand by on it.
 ///
-/// The kernel driver answers RFS itself: the `S5XXX_CH_RFS` arm of its rx path
-/// hands every frame that fits one ring slot to its own in-kernel server and
-/// sets `port = NULL`, so only an oversized frame ever reaches user space, and
-/// none has been seen. An idle server here is therefore the normal state and
-/// not a fault.
+/// This is the whole RFS server. The driver is transport only: its
+/// `S5XXX_CH_RFS` arm hands every frame to this port, because the two things
+/// the protocol is for are both user space's. The CP writes its NV back over
+/// it, and a driver cannot write files -- an in-kernel server can only ack
+/// those writes and drop them, leaving the CP believing it persisted state that
+/// does not exist. It also pulls its carrier configuration over it as ordinary
+/// rootfs paths, which the kernel's own documentation says only user space can
+/// know is ready (`Documentation/driver-api/firmware/direct-fs-lookup.rst`).
 ///
-/// It is kept whole rather than deleted for two reasons. The in-kernel server
-/// cannot implement the write half at all -- drivers do not write files, so the
-/// CP's NV writes are acked and dropped today -- and a mainline driver wants
-/// this protocol in user space regardless: carrier config is a rootfs tree the
-/// kernel's own documentation says only user space can know is ready
-/// (`Documentation/driver-api/firmware/direct-fs-lookup.rst`). When the driver
-/// stops answering, this is what answers.
-///
-/// Until then it says so at startup. Claiming to serve reads like the carrier
-/// config is arriving here, which cost a long day of debugging exactly once.
+/// With nothing listening here the CP's requests go unanswered and it stalls
+/// its IPC, the same as any other port nothing has opened.
 pub fn run(dev: &Path, state_dir: PathBuf, verbose: bool) {
-    eprintln!(
-        "rfs: standing by on {} (the kernel driver answers RFS; only frames too \
-         large for one ring slot reach here)",
-        dev.display()
-    );
+    eprintln!("rfs: serving {}", dev.display());
     loop {
         match OpenOptions::new().read(true).write(true).open(dev) {
             Ok(f) => serve(Rfs::new(f, Store::new(state_dir.clone()), verbose)),

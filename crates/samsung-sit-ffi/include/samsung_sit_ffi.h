@@ -953,6 +953,7 @@ SamsungSitStatus samsung_sit_build_set_data_profile(uint16_t token,
                                                     const char *apn,
                                                     SamsungSitPdpType pdp,
                                                     uint32_t apn_types,
+                                                    uint32_t bearers,
                                                     const SamsungSitApnAuth *auth,
                                                     uint8_t **out,
                                                     size_t *out_len);
@@ -968,6 +969,7 @@ SamsungSitStatus samsung_sit_build_set_initial_attach_apn_for_stack(uint16_t tok
                                                                     uint8_t stack,
                                                                     const char *apn,
                                                                     SamsungSitPdpType pdp,
+                                                                    uint8_t pcscf,
                                                                     const SamsungSitApnAuth *auth,
                                                                     uint8_t **out,
                                                                     size_t *out_len);

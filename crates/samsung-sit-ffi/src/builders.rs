@@ -135,6 +135,7 @@ pub unsafe extern "C" fn samsung_sit_build_set_data_profile(
     apn: *const c_char,
     pdp: SamsungSitPdpType,
     apn_types: u32,
+    bearers: u32,
     auth: *const SamsungSitApnAuth,
     out: *mut *mut u8,
     out_len: *mut usize,
@@ -148,7 +149,7 @@ pub unsafe extern "C" fn samsung_sit_build_set_data_profile(
         Err(s) => return s,
     };
     emit_result(
-        sit::build_set_data_profile(token, apn, pdp.into(), apn_types, &auth),
+        sit::build_set_data_profile(token, apn, pdp.into(), apn_types, bearers, &auth),
         out,
         out_len,
     )
@@ -184,6 +185,7 @@ pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn_for_stack(
     stack: u8,
     apn: *const c_char,
     pdp: SamsungSitPdpType,
+    pcscf: u8,
     auth: *const SamsungSitApnAuth,
     out: *mut *mut u8,
     out_len: *mut usize,
@@ -197,7 +199,7 @@ pub unsafe extern "C" fn samsung_sit_build_set_initial_attach_apn_for_stack(
         Err(s) => return s,
     };
     emit_result(
-        sit::build_set_initial_attach_apn_for_stack(token, stack, apn, pdp.into(), &auth),
+        sit::build_set_initial_attach_apn_for_stack(token, stack, apn, pdp.into(), pcscf, &auth),
         out,
         out_len,
     )

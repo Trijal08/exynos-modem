@@ -56,6 +56,14 @@ impl Handler for RadioExt {
     fn handle(&self, frame: &[u8]) -> Vec<Vec<u8>> {
         RadioExt::handle(self, frame)
     }
+    /// The AP is the requester on this channel, and until now we never spoke:
+    /// stock pushes 47 requests here between registration and its first IMS
+    /// PDN, and we sent none of them. Replayed from the capture because the
+    /// payloads are not understood -- see [`crate::android_replay`].
+    fn prologue(&self) -> &'static [&'static [u8]] {
+        crate::android_replay::RADIOEXT_PROLOGUE
+    }
+
 }
 
 impl RadioExt {

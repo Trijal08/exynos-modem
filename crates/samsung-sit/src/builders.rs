@@ -282,11 +282,18 @@ struct SetDataProfileRequest<'a> {
 
 /// `pdp` fills both the profile's protocol (`@0x75`) and its roaming protocol
 /// (`@0x76`); the corpus always sets the two together.
+/// `bearers` is the radio-technology mask for `@0xee`, bit `n` per RIL radio
+/// technology `n`. The carrier database stores Android's framework encoding,
+/// bit `n-1`, so a database value is shifted left by one: Telus's IMS entry is
+/// 681732 there and 1363464 on the wire, Fizz's 663552 and 1327104 -- both
+/// exactly what this modem's own Android sends. Zero is accepted by the CP and
+/// declares a profile valid on no radio technology at all.
 pub fn build_set_data_profile(
     token: u16,
     apn: &str,
     pdp: PdpType,
     apn_types: u32,
+    bearers: u32,
     auth: &ApnAuth,
 ) -> Result<Vec<u8>, SitError> {
     let request = SetDataProfileRequest {
@@ -302,7 +309,7 @@ pub fn build_set_data_profile(
         wait_time: 0,
         enabled: 1,
         supported_apn_types: apn_types,
-        bearer_bitmask: 0,
+        bearer_bitmask: bearers,
         _reserved: 0,
     };
     Ok(frame_header(
@@ -376,15 +383,23 @@ pub fn build_set_initial_attach_apn(
     pdp: PdpType,
     auth: &ApnAuth,
 ) -> Result<Vec<u8>, SitError> {
-    build_set_initial_attach_apn_for_stack(token, 0, apn, pdp, auth)
+    build_set_initial_attach_apn_for_stack(token, 0, apn, pdp, PCSCF_REQUEST_NONE, auth)
 }
 
 /// Each logical stack owns fifteen contexts: attach uses CID 1 or 16.
+/// `pcscf` is what the attach asks the network for at `@0xdb`, for both the
+/// home and the roaming field. Stock asks for nothing: its CP grants the IMS
+/// PDN on request and the addresses arrive with that PDN, in the
+/// SETUP_DATA_CALL response. Ask for them here only where the attach is what
+/// creates the IMS context, because a later SETUP_DATA_CALL for the same DNN
+/// returns the parameters the context was created with -- too late to start
+/// asking, and the network then grants no addresses at all.
 pub fn build_set_initial_attach_apn_for_stack(
     token: u16,
     stack: u8,
     apn: &str,
     pdp: PdpType,
+    pcscf: u8,
     auth: &ApnAuth,
 ) -> Result<Vec<u8>, SitError> {
     if stack > 1 {
@@ -400,7 +415,7 @@ pub fn build_set_initial_attach_apn_for_stack(
         password: check_credential(auth.password, "APN password")?,
         auth: auth.auth as u8,
         pdp_type: pdp as u8,
-        pcscf_request: PCSCF_REQUEST_NONE,
+        pcscf_request: pcscf,
         _unmapped: [0u8; 28],
         /*
          * IPv4 while roaming, whatever the home protocol is, which is what
@@ -411,7 +426,7 @@ pub fn build_set_initial_attach_apn_for_stack(
          * the attach the last request still differing from Android's.
          */
         roaming_pdp_type: PdpType::Ipv4 as u8,
-        roaming_pcscf_request: PCSCF_REQUEST_NONE,
+        roaming_pcscf_request: pcscf,
         _reserved: 0,
     };
     Ok(frame_header(
@@ -733,14 +748,14 @@ mod tests {
     #[test]
     fn dsds_attach_and_modem_count() {
         let auth = ApnAuth::default();
-        let first = build_set_initial_attach_apn_for_stack(1, 0, "wbdata", PdpType::Ipv4v6, &auth).unwrap();
-        let second = build_set_initial_attach_apn_for_stack(1, 1, "wbdata", PdpType::Ipv4v6, &auth).unwrap();
+        let first = build_set_initial_attach_apn_for_stack(1, 0, "wbdata", PdpType::Ipv4v6, PCSCF_REQUEST_NONE, &auth).unwrap();
+        let second = build_set_initial_attach_apn_for_stack(1, 1, "wbdata", PdpType::Ipv4v6, PCSCF_REQUEST_NONE, &auth).unwrap();
         assert_eq!(second[12], 16);
         assert_eq!(&first[13..], &second[13..]);
         assert_eq!(second[218], 3);
         // @0xf8 roaming protocol: IPv4 regardless of the home protocol.
         assert_eq!(second[248], PdpType::Ipv4 as u8);
-        assert!(build_set_initial_attach_apn_for_stack(1, 2, "wbdata", PdpType::Ipv4v6, &auth).is_err());
+        assert!(build_set_initial_attach_apn_for_stack(1, 2, "wbdata", PdpType::Ipv4v6, PCSCF_REQUEST_NONE, &auth).is_err());
         assert_eq!(build_set_modem_config_count(1, 1).unwrap(), build_set_modem_config(1));
         assert_eq!(build_set_modem_config_count(1, 2).unwrap()[12], 1);
         assert!(build_set_modem_config_count(1, 0).is_err());
@@ -749,7 +764,7 @@ mod tests {
 
     #[test]
     fn data_requests() {
-        let profile = build_set_data_profile(1, "internet", PdpType::Ipv4, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
+        let profile = build_set_data_profile(1, "internet", PdpType::Ipv4, apn_type::DEFAULT, 0, &ApnAuth::default()).unwrap();
         assert_eq!(profile.len(), 246);
         assert_eq!(&profile[16..24], b"internet");
         assert_eq!(profile[12], 0xff);
@@ -870,7 +885,7 @@ mod tests {
 
         assert_eq!(build_set_preferred_modem(1, 0)[12], 0);
         assert!(matches!(
-            build_set_data_profile(1, "", PdpType::Ipv4v6, apn_type::DEFAULT, &ApnAuth::default()),
+            build_set_data_profile(1, "", PdpType::Ipv4v6, apn_type::DEFAULT, 0, &ApnAuth::default()),
             Err(SitError::ApnRequired)
         ));
     }
@@ -887,7 +902,7 @@ mod tests {
             password: "s3cret",
         };
 
-        let profile = build_set_data_profile(1, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, &auth).unwrap();
+        let profile = build_set_data_profile(1, "internet", PdpType::Ipv4v6, apn_type::DEFAULT, 0, &auth).unwrap();
         assert_eq!(profile[0x77], 2);
         assert_eq!(&profile[0x78..0x7d], b"alice");
         assert_eq!(&profile[0xaa..0xb0], b"s3cret");
@@ -989,7 +1004,7 @@ mod tests {
     #[test]
     fn pdp_type_selects_the_address_families() {
         for (pdp, want) in [(PdpType::Ipv4, 1), (PdpType::Ipv6, 2), (PdpType::Ipv4v6, 3)] {
-            let profile = build_set_data_profile(1, "internet", pdp, apn_type::DEFAULT, &ApnAuth::default()).unwrap();
+            let profile = build_set_data_profile(1, "internet", pdp, apn_type::DEFAULT, 0, &ApnAuth::default()).unwrap();
             assert_eq!((profile[0x75], profile[0x76]), (want, want));
 
             // The home protocol follows pdp; the roaming one is always IPv4,

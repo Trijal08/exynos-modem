@@ -22,6 +22,16 @@ pub trait Handler {
 
     /// Decode one received message and return the encoded replies (0 or more).
     fn handle(&self, frame: &[u8]) -> Vec<Vec<u8>>;
+
+    /// Messages to send once, as soon as the port is open, before anything is
+    /// read. For the channels where the AP is the requester rather than the
+    /// responder: with no prologue such a channel only ever drains the CP's
+    /// unsolicited indications, which is what this daemon used to do on every
+    /// one of them. Replies arrive through [`Handler::handle`] like any other
+    /// message.
+    fn prologue(&self) -> &'static [&'static [u8]] {
+        &[]
+    }
 }
 
 /// Serve a channel forever, reopening on error.  The device node exists from
@@ -40,6 +50,17 @@ pub fn run(dev: &Path, handler: &dyn Handler) {
 fn serve(dev: &Path, handler: &dyn Handler) -> io::Result<()> {
     let mut f = OpenOptions::new().read(true).write(true).open(dev)?;
     let mut buf = vec![0u8; MAX_MSG];
+
+    let prologue = handler.prologue();
+    if !prologue.is_empty() {
+        // In capture order: these carry their own sequence numbers and the CP
+        // answers each with the one it was given, so the order is part of the
+        // data. A write error reopens, like any other.
+        for msg in prologue {
+            write_frame(&mut f, msg)?;
+        }
+        eprintln!("{}: sent {} prologue message(s)", handler.name(), prologue.len());
+    }
     loop {
         let n = match f.read(&mut buf) {
             Ok(0) => return Ok(()),
