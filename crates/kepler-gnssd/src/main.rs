@@ -258,8 +258,28 @@ fn parse_args() -> Result<Args, String> {
 
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/*
+ * Paused for system sleep (SIGUSR1, cleared by SIGUSR2; sent by the
+ * system-sleep hook). A session left running across suspend-to-RAM goes
+ * unserved for the whole sleep -- the receiver's data-ready line is not a
+ * wakeup -- and the receiver can come out of it answering control messages
+ * but never streaming again, which survives AP reboots. Stopping navigation
+ * first is what the stock GNSS daemon effectively does: it never leaves a
+ * session running that nothing reads.
+ */
+static PAUSED: AtomicBool = AtomicBool::new(false);
+const PAUSED_MARKER: &str = "/run/kepler-gnssd.paused";
+
 extern "C" fn signal_stop(_: libc::c_int) {
     STOP.store(true, Ordering::Release);
+}
+
+extern "C" fn signal_pause(_: libc::c_int) {
+    PAUSED.store(true, Ordering::Release);
+}
+
+extern "C" fn signal_resume(_: libc::c_int) {
+    PAUSED.store(false, Ordering::Release);
 }
 
 fn install_signal_handlers() {
@@ -267,6 +287,8 @@ fn install_signal_handlers() {
         let handler = signal_stop as *const () as libc::sighandler_t;
         libc::signal(libc::SIGINT, handler);
         libc::signal(libc::SIGTERM, handler);
+        libc::signal(libc::SIGUSR1, signal_pause as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGUSR2, signal_resume as *const () as libc::sighandler_t);
     }
 }
 
@@ -360,10 +382,11 @@ fn set_nonblocking(fd: RawFd) -> io::Result<()> {
 /// has its other end open, so leaving the device present costs nothing until a
 /// reader such as gpsd arrives.
 fn has_subscriber(args: &Args, peers: &[Peer]) -> bool {
-    args.always_on
-        || peers
-            .iter()
-            .any(|peer| if peer.persistent { peer.attached } else { true })
+    !PAUSED.load(Ordering::Acquire)
+        && (args.always_on
+            || peers
+                .iter()
+                .any(|peer| if peer.persistent { peer.attached } else { true }))
 }
 
 fn pollfd(fd: RawFd, events: libc::c_short) -> libc::pollfd {
@@ -907,10 +930,30 @@ fn run_loop(
     let mut mems_dropped: u64 = 0;
     let mut cache_saved = false;
     let mut last_census = Instant::now();
+    let mut paused_seen = false;
     while !STOP.load(Ordering::Acquire) {
         dump_drain.check()?;
         let now = Instant::now();
         handle_output(protocol.tick(now), chpp, peers, args.verbose)?;
+        let paused = PAUSED.load(Ordering::Acquire);
+        if paused != paused_seen {
+            paused_seen = paused;
+            handle_output(
+                protocol.set_wanted(has_subscriber(args, peers), now),
+                chpp,
+                peers,
+                args.verbose,
+            )?;
+            if paused {
+                let _ = std::fs::write(PAUSED_MARKER, b"");
+            } else {
+                let _ = std::fs::remove_file(PAUSED_MARKER);
+            }
+            eprintln!(
+                "kepler-gnssd: navigation {} for system sleep",
+                if paused { "paused" } else { "resumed" }
+            );
+        }
         if args.log_records {
             for (midsid, proto, len) in protocol.take_new_records() {
                 eprintln!(
@@ -1261,7 +1304,29 @@ fn main() {
     install_signal_handlers();
     if let Err(e) = run(args) {
         eprintln!("kepler-gnssd: {e}");
+        if e.kind() == io::ErrorKind::TimedOut {
+            restart_receiver();
+        }
         exit(1);
+    }
+}
+
+/// Reset a receiver that stopped answering, through the modem driver's
+/// `gnss_codeload` attribute: it tears the receiver down, stages the image
+/// again and starts it. Without it the receiver stays silent across every
+/// restart of this daemon -- and across AP reboots, since the CP owns it.
+fn restart_receiver() {
+    let Ok(dir) = std::fs::read_dir("/sys/bus/pci/drivers/s5xxx-modem") else {
+        return;
+    };
+    for entry in dir.flatten() {
+        let attr = entry.path().join("gnss_codeload");
+        if attr.exists() {
+            match std::fs::write(&attr, b"1") {
+                Ok(()) => eprintln!("kepler-gnssd: receiver not answering, restarted it"),
+                Err(e) => eprintln!("kepler-gnssd: cannot restart the receiver: {e}"),
+            }
+        }
     }
 }
 
