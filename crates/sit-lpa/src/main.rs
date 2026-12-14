@@ -29,7 +29,7 @@ Options:
   --port N        logical SIT stack 0 or 1 (bypass physical-slot discovery)
   --socket PATH   explicit sit-proxy socket (never a raw device)
   --lpac PATH     lpac executable (default: /usr/bin/lpac)
-  --timeout SEC   each SIT response timeout (default: 10)
+  --timeout SEC   each SIT response timeout (default: 60)
   --authorize     request interactive polkit access (separate 130s timeout)
   --check-access  use polkit without opening an authentication dialog
   --session       serve sequential JSON commands over stdin/stdout until EOF
@@ -40,6 +40,8 @@ SIT_LPA_SLOT selects a physical slot (1-based). For lpa-gtk's slot discovery,
 LPAC_APDU_QMI_UIM_SLOT or its older name UIM_SLOT supplies the same selection.
 SIT_LPA_LPAC overrides the default lpac executable; it must not name this wrapper.
 SIT_LPA_AUTH=polkit is equivalent to --authorize; none is the default.
+SIT_LPA_DEBUG=1 logs every SIT exchange with its round-trip time, and every APDU
+with its response length and status word, to stderr.
 
 lpac handles profile operations and HTTPS. This bridge forces LPAC_APDU=stdio
 and LPAC_HTTP=curl. Diagnostics go to stderr; stdout keeps lpac's JSON format.
@@ -73,7 +75,11 @@ fn args() -> Result<Option<Args>> {
     use lexopt::prelude::*;
     let mut socket = None;
     let mut lpac = std::env::var_os("SIT_LPA_LPAC").unwrap_or_else(|| "/usr/bin/lpac".into());
-    let mut timeout = Duration::from_secs(10);
+    // An ES10 response over 256 bytes is chained (GET RESPONSE) between the CP
+    // and the eUICC at the SIM interface's default rate, inside a single SIT
+    // transaction: GetProfilesInfo with one icon (~0.9 KB) takes 2.5 s on an
+    // idle CP and 18-30 s on a busy one. Downloads move far more.
+    let mut timeout = Duration::from_secs(60);
     let mut command = Vec::new();
     let mut session = false;
     let mut authorize = match std::env::var("SIT_LPA_AUTH").as_deref() {
@@ -307,7 +313,17 @@ impl Session<'_> {
             .as_mut()
             .ok_or("APDU session is not connected")?;
         let request = build(client.next_token())?;
+        let started = std::time::Instant::now();
         let result = client.command(&request, self.args.timeout);
+        if std::env::var_os("SIT_LPA_DEBUG").is_some() {
+            let id = request.get(2..4).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+            let head: String = request.iter().skip(8).take(24).map(|b| format!("{b:02x}")).collect();
+            eprintln!(
+                "sit-lpa: SIT {id:#06x} {:>6} ms {} [{head}]",
+                started.elapsed().as_millis(),
+                if result.is_ok() { "ok" } else { "ERR" }
+            );
+        }
         // MM receives its own copy of indications. This short-lived bridge
         // has no state machine consuming them, so avoid accumulating them.
         client.take_indications();
@@ -380,6 +396,15 @@ impl Session<'_> {
                 let apdu = short_apdu(&tx, self.channel.ok_or("no APDU channel is open")?)?;
                 let frame = self.command(|t| Ok(sit::build_sim_transmit_apdu(t, &apdu)?))?;
                 let reply = sit::parse_sim_transmit_apdu(&frame)?;
+                if std::env::var_os("SIT_LPA_DEBUG").is_some() {
+                    eprintln!(
+                        "sit-lpa: APDU {} -> {} B, SW {:02x}{:02x}",
+                        hex_encode(&tx),
+                        reply.data.len(),
+                        reply.sw1,
+                        reply.sw2
+                    );
+                }
                 let mut rx = reply.data;
                 rx.extend_from_slice(&[reply.sw1, reply.sw2]);
                 return Ok(json!({"ecode": 0, "data": hex_encode(&rx)}));
