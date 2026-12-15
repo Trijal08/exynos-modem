@@ -922,8 +922,8 @@ fn run_loop(
     let mut setup_generation = protocol.setup_generation();
     let mut setup_deadline = (!was_ready).then(|| Instant::now() + SETUP_TIMEOUT);
     // The sensor feed is opened once navigation is actually running: the
-    // receiver has no use for samples before then, and holding the IIO buffers
-    // open while idle would spin the sensor hub for nothing.
+    // receiver has no use for samples before then, and reading the sensors
+    // while idle would spin the sensor hub for nothing.
     let mut sensors: Option<mems::Mems> = None;
     let mut mems_failed = false;
     let mut mems_sent: u64 = 0;
@@ -1072,7 +1072,10 @@ fn run_loop(
             fds.push(pollfd(peer.io.as_raw_fd(), events));
             polled.push(index);
         }
-        let deadline = [protocol.next_deadline(), setup_deadline]
+        // Sensor samples arrive on a channel poll() cannot see, so come back
+        // for each batch instead of waiting for the receiver to say something.
+        let mems_deadline = sensors.as_ref().map(|m| Instant::now() + m.batch_period());
+        let deadline = [protocol.next_deadline(), setup_deadline, mems_deadline]
             .into_iter()
             .flatten()
             .min();
