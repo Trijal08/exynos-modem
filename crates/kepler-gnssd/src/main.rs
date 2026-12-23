@@ -21,7 +21,7 @@ use std::ffi::{CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -449,6 +449,17 @@ fn open_pty(path: &Path, group: Option<&str>) -> io::Result<(File, PtyGuard)> {
         chown_group(Path::new(&slave), gid)?;
     }
     std::fs::set_permissions(&slave, std::fs::Permissions::from_mode(0o660))?;
+
+    // A master reports POLLHUP only once its slave has been opened and closed
+    // again. Until then it looks as if a reader were attached, which would
+    // keep the receiver navigating from boot with nobody listening.
+    drop(
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(&slave)?,
+    );
 
     let _ = std::fs::remove_file(path);
     std::os::unix::fs::symlink(&slave, path)?;
