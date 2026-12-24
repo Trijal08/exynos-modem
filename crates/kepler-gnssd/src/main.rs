@@ -2,10 +2,10 @@
 //
 //! Long-running userspace owner of the Samsung KEPLER GNSS receiver.
 //!
-//! The receiver is already codeloaded before this process starts. This daemon
-//! owns both runtime transports, establishes the CHPP/BETP session, drains and
-//! decodes the SHMIPC diagnostics, and serves NMEA to every client connected to
-//! /run/gnss-share.sock. Navigation starts on the first client and stops on the
+//! The kernel boots the receiver when its device is opened. This daemon owns the
+//! runtime transport, establishes the CHPP/BETP session, and serves NMEA to every
+//! client connected to /run/gnss-share.sock. Where there is a diagnostic channel
+//! (downstream's /dev/gnss_dump) it can drain and decode that too. Navigation starts on the first client and stops on the
 //! last without tearing down the receiver's warm state.
 
 mod mems;
@@ -31,7 +31,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const DEFAULT_CHPP: &str = "/dev/gnss0";
-const DEFAULT_DUMP: &str = "/dev/gnss_dump0";
+/// How long to wait for the modem, which boots the receiver
+const OPEN_TIMEOUT: Duration = Duration::from_secs(60);
 const DEFAULT_SOCKET: &str = "/run/gnss-share.sock";
 const DEFAULT_PROLOGUE: &str = "/etc/kepler-gnssd/session-prologue.bin";
 /// Where the session-open batch that last produced a fix is kept.  State the
@@ -76,7 +77,7 @@ The receiver must have been started by gnss-codeload once this boot.
 
 Options:
       --device PATH          CHPP device (default: /dev/gnss0)
-      --dump-device PATH     SHMIPC diagnostic device (default: /dev/gnss_dump0)
+      --dump-device PATH     SHMIPC diagnostic device (default: none)
       --prologue PATH        Board session profile (default:
                              /etc/kepler-gnssd/session-prologue.bin)
       --session-cache PATH   Where to keep the session-open batch that last
@@ -125,7 +126,7 @@ Options:
 #[derive(Debug)]
 struct Args {
     chpp: PathBuf,
-    dump: PathBuf,
+    dump: Option<PathBuf>,
     prologue: PathBuf,
     session_cache: Option<PathBuf>,
     dcxo_cache: Option<PathBuf>,
@@ -149,7 +150,7 @@ fn parse_args() -> Result<Args, String> {
 
     let mut args = Args {
         chpp: DEFAULT_CHPP.into(),
-        dump: DEFAULT_DUMP.into(),
+        dump: None,
         prologue: DEFAULT_PROLOGUE.into(),
         session_cache: Some(DEFAULT_SESSION_CACHE.into()),
         dcxo_cache: Some(DEFAULT_DCXO_CACHE.into()),
@@ -171,7 +172,9 @@ fn parse_args() -> Result<Args, String> {
     while let Some(arg) = parser.next().map_err(|e| e.to_string())? {
         match arg {
             Long("device") => args.chpp = parser.value().map_err(|e| e.to_string())?.into(),
-            Long("dump-device") => args.dump = parser.value().map_err(|e| e.to_string())?.into(),
+            Long("dump-device") => {
+                args.dump = Some(parser.value().map_err(|e| e.to_string())?.into())
+            }
             Long("prologue") => args.prologue = parser.value().map_err(|e| e.to_string())?.into(),
             Long("session-cache") => {
                 args.session_cache = Some(parser.value().map_err(|e| e.to_string())?.into())
@@ -749,8 +752,8 @@ impl DumpDrain {
     /// everything already queued. CHPP writes can block for the driver's
     /// five-second handshake timeout, so draining this high-volume channel in
     /// the main poll loop is not continuous enough.
-    fn start(args: &Args) -> io::Result<Self> {
-        let mut dump = OpenOptions::new().read(true).write(true).open(&args.dump)?;
+    fn start(path: &Path, args: &Args) -> io::Result<Self> {
+        let mut dump = OpenOptions::new().read(true).write(true).open(path)?;
         set_nonblocking(dump.as_raw_fd())?;
         let mut capture = match &args.dump_capture {
             Some(path) => Some(File::create(path)?),
@@ -924,7 +927,7 @@ fn run_loop(
     args: &Args,
     listener: &UnixListener,
     chpp: &mut File,
-    dump_drain: &mut DumpDrain,
+    dump_drain: &mut Option<DumpDrain>,
     protocol: &mut Protocol,
     chpp_decoder: &mut ChppDecoder,
     peers: &mut Vec<Peer>,
@@ -943,7 +946,9 @@ fn run_loop(
     let mut last_census = Instant::now();
     let mut paused_seen = false;
     while !STOP.load(Ordering::Acquire) {
-        dump_drain.check()?;
+        if let Some(drain) = dump_drain {
+            drain.check()?;
+        }
         let now = Instant::now();
         handle_output(protocol.tick(now), chpp, peers, args.verbose)?;
         let paused = PAUSED.load(Ordering::Acquire);
@@ -1159,6 +1164,25 @@ fn run_loop(
     Ok(())
 }
 
+/// Open the receiver, which makes the kernel boot it. That fails with EAGAIN
+/// until the modem is up, because the modem loads the firmware. A receiver that
+/// already runs is left alone, unless it stopped answering in the last session.
+fn open_receiver(path: &Path) -> io::Result<File> {
+    let deadline = Instant::now() + OPEN_TIMEOUT;
+    loop {
+        match OpenOptions::new().read(true).write(true).open(path) {
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    && Instant::now() < deadline
+                    && !STOP.load(Ordering::Acquire) =>
+            {
+                std::thread::sleep(Duration::from_millis(200))
+            }
+            result => return result,
+        }
+    }
+}
+
 fn run(args: Args) -> io::Result<()> {
     /*
      * A board profile is optional. Stock rebuilds these records from gps.cfg at
@@ -1233,14 +1257,16 @@ fn run(args: Args) -> io::Result<()> {
         });
     }
     let _ = &pty_guard;
-    let mut chpp = OpenOptions::new().read(true).write(true).open(&args.chpp)?;
-    let mut dump_drain = DumpDrain::start(&args)?;
+    let mut chpp = open_receiver(&args.chpp)?;
+    let mut dump_drain = match &args.dump {
+        Some(path) => Some(DumpDrain::start(path, &args)?),
+        None => None,
+    };
 
     eprintln!(
-        "kepler-gnssd: serving {} from {} and {}, profile {}",
+        "kepler-gnssd: serving {} from {}, profile {}",
         args.socket.display(),
         args.chpp.display(),
-        args.dump.display(),
         if prologue.is_empty() {
             "none".into()
         } else {
@@ -1287,7 +1313,7 @@ fn run(args: Args) -> io::Result<()> {
         args.verbose,
     );
     std::thread::sleep(Duration::from_millis(200));
-    let dump_result = dump_drain.finish();
+    let dump_result = dump_drain.map(DumpDrain::finish).transpose();
 
     if let Err(primary) = loop_result {
         if let Err(cleanup) = stop_result {
@@ -1300,9 +1326,10 @@ fn run(args: Args) -> io::Result<()> {
     }
 
     stop_result?;
-    let summary = dump_result?;
-    if args.verbose || args.dump_log || args.dump_capture.is_some() {
-        dump_summary(&summary);
+    if let Some(summary) = dump_result? {
+        if args.verbose || args.dump_log || args.dump_capture.is_some() {
+            dump_summary(&summary);
+        }
     }
     Ok(())
 }
@@ -1318,29 +1345,7 @@ fn main() {
     install_signal_handlers();
     if let Err(e) = run(args) {
         eprintln!("kepler-gnssd: {e}");
-        if e.kind() == io::ErrorKind::TimedOut {
-            restart_receiver();
-        }
         exit(1);
-    }
-}
-
-/// Reset a receiver that stopped answering, through the modem driver's
-/// `gnss_codeload` attribute: it tears the receiver down, stages the image
-/// again and starts it. Without it the receiver stays silent across every
-/// restart of this daemon -- and across AP reboots, since the CP owns it.
-fn restart_receiver() {
-    let Ok(dir) = std::fs::read_dir("/sys/bus/pci/drivers/s5xxx-modem") else {
-        return;
-    };
-    for entry in dir.flatten() {
-        let attr = entry.path().join("gnss_codeload");
-        if attr.exists() {
-            match std::fs::write(&attr, b"1") {
-                Ok(()) => eprintln!("kepler-gnssd: receiver not answering, restarted it"),
-                Err(e) => eprintln!("kepler-gnssd: cannot restart the receiver: {e}"),
-            }
-        }
     }
 }
 
