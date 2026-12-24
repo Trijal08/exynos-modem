@@ -6,9 +6,11 @@
 //! Both `nv_*.bin` (RFS) and `dds.bin` (the GDDS NV backup, which the CP
 //! explicitly restores from) worked that way.
 //!
-//! So: **our copy wins, the vendor partition is the fallback.** A file the CP
-//! has written is served back to it; one it has never written comes from the
-//! read-only factory image, which is also what happens on a fresh install. The
+//! So: **the newest copy wins.** A file the CP has written is served back to it;
+//! one it has never written comes from the read-only vendor image, which is also
+//! what happens on a fresh install, and after Android has run and written a
+//! newer one. The initramfs hook that stages the CP's boot files applies the
+//! same rule, so what the CP boots from and what we serve is the same image. The
 //! vendor partitions are mounted `ro` (both `/mnt/vendor/efs` and
 //! `/mnt/vendor/modem_userdata` are f2fs, read-only), so our copy has to live
 //! elsewhere regardless.
@@ -101,24 +103,23 @@ impl Store {
         self.root.join(kind.subdir()).join(name)
     }
 
-    /// The file to serve the CP: our copy if we have one, else the vendor
-    /// original. None when neither exists.
+    /// The file to serve the CP: our copy, unless the vendor one is newer. None
+    /// when neither exists.
     pub fn read_path(&self, kind: Kind, name: &str) -> Option<PathBuf> {
-        let own = self.own(kind, name);
-        if own.is_file() {
-            return Some(own);
-        }
-        kind.vendor()
+        let own = Some(self.own(kind, name)).filter(|p| p.is_file());
+        let vendor = kind
+            .vendor()
             .iter()
             .map(|root| Path::new(root).join(name))
-            .find(|p| p.is_file())
+            .find(|p| p.is_file());
+        newest(own, vendor)
     }
 
     /// True if the path we would serve is the read-only vendor original --
     /// worth saying once in the log, since it means the CP's own updates have
     /// not been seen yet.
     pub fn is_vendor(&self, kind: Kind, name: &str) -> bool {
-        !self.own(kind, name).is_file()
+        self.read_path(kind, name) != Some(self.own(kind, name))
     }
 
     /// The in-progress file for a write. Renamed over the real one by
@@ -129,10 +130,26 @@ impl Store {
 
     /// Publish a completed write. Atomic: readers see the old file or the new
     /// one, never a half-written mixture.
+    ///
+    /// The data goes to the disk first. The CP boots from this file, so after a
+    /// power loss it must not have the new name and none of the contents.
     pub fn commit(&self, kind: Kind, name: &str) -> io::Result<PathBuf> {
         let dest = self.dir(kind)?.join(name);
-        fs::rename(self.part(kind, name)?, &dest)?;
+        let part = self.part(kind, name)?;
+        fs::File::open(&part)?.sync_all()?;
+        fs::rename(part, &dest)?;
         Ok(dest)
+    }
+}
+
+/// @own, unless @vendor has been written later.
+fn newest(own: Option<PathBuf>, vendor: Option<PathBuf>) -> Option<PathBuf> {
+    let mtime = |p: &PathBuf| fs::metadata(p).and_then(|m| m.modified()).ok();
+
+    match (own, vendor) {
+        (Some(o), Some(v)) if mtime(&v) > mtime(&o) => Some(v),
+        (Some(o), _) => Some(o),
+        (None, v) => v,
     }
 }
 
@@ -178,6 +195,26 @@ mod tests {
             b"half"
         );
         assert!(!part.exists(), "the .part is consumed by the rename");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn the_newest_copy_wins() {
+        let root = tmp("newest");
+        fs::create_dir_all(&root).unwrap();
+        let (own, vendor) = (root.join("own"), root.join("vendor"));
+        let t = std::time::SystemTime::now();
+        let old = t - std::time::Duration::from_secs(60);
+        let write = |p: &PathBuf, t| fs::File::create(p).unwrap().set_modified(t).unwrap();
+
+        write(&own, t);
+        write(&vendor, old);
+        assert_eq!(newest(Some(own.clone()), Some(vendor.clone())), Some(own.clone()));
+        write(&vendor, t);
+        write(&own, old);
+        assert_eq!(newest(Some(own.clone()), Some(vendor.clone())), Some(vendor.clone()));
+        assert_eq!(newest(None, Some(vendor.clone())), Some(vendor));
+        assert_eq!(newest(Some(own.clone()), None), Some(own));
         fs::remove_dir_all(&root).ok();
     }
 }
