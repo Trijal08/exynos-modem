@@ -6,7 +6,7 @@
 //! `write()` sends exactly one. Only the schema on top differs, so the loop
 //! lives here and each channel supplies a [`Handler`].
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -34,6 +34,27 @@ pub trait Handler {
     }
 }
 
+/// How often to look for a device node that is not there yet.  The driver holds
+/// the CP's boot until the RFS port is open, so this adds to the boot time.
+const OPEN_POLL: Duration = Duration::from_millis(20);
+
+/// Open a channel, and wait for its device node if the CP is still booting.
+pub fn open_dev(name: &str, dev: &Path) -> io::Result<File> {
+    let mut waiting = false;
+    loop {
+        match OpenOptions::new().read(true).write(true).open(dev) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if !waiting {
+                    eprintln!("{}: waiting for {}", name, dev.display());
+                    waiting = true;
+                }
+                std::thread::sleep(OPEN_POLL);
+            }
+            r => return r,
+        }
+    }
+}
+
 /// Serve a channel forever, reopening on error.  The device node exists from
 /// s5300 probe but only carries traffic once the CP is ONLINE; a read/write
 /// error (e.g. a CP crash+reboot cycle) just reopens and resumes.
@@ -48,7 +69,7 @@ pub fn run(dev: &Path, handler: &dyn Handler) {
 }
 
 fn serve(dev: &Path, handler: &dyn Handler) -> io::Result<()> {
-    let mut f = OpenOptions::new().read(true).write(true).open(dev)?;
+    let mut f = open_dev(handler.name(), dev)?;
     let mut buf = vec![0u8; MAX_MSG];
 
     let prologue = handler.prologue();

@@ -25,6 +25,7 @@ use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use crate::chan::open_dev;
 use crate::store::{Kind, Store};
 
 const RFS_READ: u16 = 0x0001;
@@ -485,7 +486,7 @@ fn poll_in(fd: std::os::unix::io::RawFd, ms: i32) -> i32 {
 pub fn run(dev: &Path, state_dir: PathBuf, verbose: bool) {
     eprintln!("rfs: serving {}", dev.display());
     loop {
-        match OpenOptions::new().read(true).write(true).open(dev) {
+        match open_dev("rfs", dev) {
             Ok(f) => serve(Rfs::new(f, Store::new(state_dir.clone()), verbose)),
             Err(e) => eprintln!("rfs: {}: {}, retrying", dev.display(), e),
         }
