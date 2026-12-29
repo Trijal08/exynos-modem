@@ -142,12 +142,12 @@ pub fn hold(pcm: Option<&str>) -> io::Result<()> {
     let mut params = HwParams::refine_template(16000, 1);
     // SAFETY: `params` is a correctly-sized #[repr(C)] snd_pcm_hw_params and the
     // fd is an open ALSA PCM playback node.
-    let rc = unsafe { libc::ioctl(fd, hw_params_ioctl(), &mut params as *mut HwParams) };
+    let rc = unsafe { libc::ioctl(fd, hw_params_ioctl() as _, &mut params as *mut HwParams) };
     if rc < 0 {
         return Err(io::Error::last_os_error())
             .map_err(|e| io::Error::new(e.kind(), format!("SNDRV_PCM_IOCTL_HW_PARAMS: {e}")));
     }
-    let rc = unsafe { libc::ioctl(fd, prepare_ioctl()) };
+    let rc = unsafe { libc::ioctl(fd, prepare_ioctl() as _) };
     if rc < 0 {
         return Err(io::Error::last_os_error())
             .map_err(|e| io::Error::new(e.kind(), format!("SNDRV_PCM_IOCTL_PREPARE: {e}")));
