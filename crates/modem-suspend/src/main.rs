@@ -50,7 +50,7 @@ const MODEM_DRIVER: &str = "s5xxx-modem";
 
 /// Indications the modem sends on its own while it is camped on a cell. What
 /// runs as a system service still gets them before the system sleeps again.
-const QUIET_INDICATIONS: [u16; 12] = [
+const QUIET_INDICATIONS: [u16; 13] = [
     0x000d, // EMERGENCY_CALL_LIST_IND
     0x0303, // SIM toolkit, from the background applet of the SIM
     0x0306, // SIM toolkit, same
@@ -63,6 +63,7 @@ const QUIET_INDICATIONS: [u16; 12] = [
     0x0906, // SIGNAL_STRENGTH_CHANGED
     0x0945, // no name, sent when the radio goes idle
     0x0c14, // SIT_SET_GPS_SUPL_NI_READY
+    0x0d05, // AIMS_REGISTRATION, renewed every hour
 ];
 
 /// How long the modem gets to say why it woke the system. A reason to wake up
@@ -302,6 +303,7 @@ mod tests {
         let save = names(&["bluetooth", SAVE_LOCK]);
         assert!(quiet(&save, &[0x0906, 0x0604], false));
         assert!(quiet(&[], &[0x0306, 0x0303], false));
+        assert!(quiet(&[], &[0x0d05], false));
         // A call and messages, also together with a save
         assert!(!quiet(&save, &[0x0906, 0x010c], false));
         assert!(!quiet(&[], &[0x0306, 0x0d1e], false));
